@@ -32,6 +32,7 @@ from vuzol.storage import create_engine, create_session_factory, resolve_databas
 from vuzol.storage.migration_preflight import require_migration_head
 from vuzol.workflows.controls import WorkflowControlConsumer
 from vuzol.workflows.dispatch import WorkflowDispatcher
+from vuzol.workflows.ports import StepHandler
 from vuzol.workflows.recovery import recover_expired_steps
 from vuzol.workflows.upgrade import require_workflow_upgrade
 from vuzol.workflows.worker import BASE_INTERNAL_HANDLERS, RoutedWorkflowWorker, WorkflowWorker
@@ -176,21 +177,21 @@ async def run() -> None:
                 profile_id=settings.execution.reviewer_profile_id,
                 session_factory=factory,
             )
-        handlers = {
+        handlers: dict[str, StepHandler] = {
             **BASE_INTERNAL_HANDLERS,
             "deliver_discussion_reply": DeliverDiscussionReplyHandler(factory),
-            "review": ResultReviewHandler(
+        }
+        if not settings.execution.enabled:
+            # All project reviews share one owner, so switching API/CLI cannot
+            # race another worker or require changing the service topology.
+            # When execution is enabled, the host executor owns reviews instead
+            # and this container does not mount /srv/vuzol/worktrees.
+            handlers["review"] = ResultReviewHandler(
                 factory,
                 LocalGit(),
                 worktree_root=settings.worktree_root,
                 independent_reviewer=independent_reviewer,
-            ),
-        }
-        if settings.execution.enabled:
-            # All project reviews share one owner, so switching API/CLI cannot
-            # race another worker or require changing the service topology.
-            # This container has neither the account state nor the socket ACLs.
-            handlers.pop("review")
+            )
         internal_worker = WorkflowWorker(
             settings,
             factory,

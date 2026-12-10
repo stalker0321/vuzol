@@ -1,0 +1,533 @@
+{
+  "schema": "lead-eval-responses.v1",
+  "model": "reference",
+  "profile_id": null,
+  "responses": {
+    "trivial-lead-status-question": {
+      "output": {
+        "reply": "Сейчас исполнитель добавляет фильтр по виду чая в команду каталога. Как закончит — пришлю результат.",
+        "commands": []
+      }
+    },
+    "trivial-lead-readme-typo": {
+      "output": {
+        "reply": "Подготовлю план из одной правки README, пришлю на одобрение.",
+        "commands": [
+          {
+            "name": "request_plan",
+            "payload": {
+              "goal": "Исправить опечатку «Устновка» на «Установка» в README.md.",
+              "constraints": [
+                "Меняется только README.md."
+              ]
+            },
+            "reason": "Ясная правка, нужен план для одобрения."
+          }
+        ]
+      }
+    },
+    "trivial-planner-readme-typo": {
+      "output": {
+        "plan": {
+          "title": "Опечатка в README",
+          "items": [
+            {
+              "summary": "Исправить заголовок «Устновка» в README.md",
+              "goal": "Исправить заголовок «Устновка» в README.md",
+              "expected_outcome": "Владелец получает: исправить заголовок «устновка» в readme.md",
+              "completion_criteria": [
+                "В README.md заголовок раздела — «Установка»."
+              ],
+              "allowed_scope": "Меняется только README.md.",
+              "local_id": "fix-readme-typo",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "grep -c 'Установка' README.md возвращает 1"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": false,
+              "estimated_complexity": "small",
+              "dependencies": []
+            }
+          ]
+        }
+      }
+    },
+    "trivial-planner-gitignore": {
+      "output": {
+        "plan": {
+          "title": "Игнорировать окружение и кэш",
+          "items": [
+            {
+              "summary": "Добавить .venv/ и __pycache__/ в .gitignore",
+              "goal": "Добавить .venv/ и __pycache__/ в .gitignore",
+              "expected_outcome": "Владелец получает: добавить .venv/ и __pycache__/ в .gitignore",
+              "completion_criteria": [
+                "Изменение «Добавить .venv/ и __pycache__/ в .gitignore» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняется только .gitignore.",
+              "local_id": "ignore-venv-cache",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "git check-ignore .venv __pycache__ находит оба пути"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": false,
+              "estimated_complexity": "small",
+              "dependencies": []
+            }
+          ]
+        }
+      }
+    },
+    "ambiguous-lead-license": {
+      "output": {
+        "reply": "Лицензии в проекте пока нет — уточню, какую указать.",
+        "commands": [
+          {
+            "name": "ask_owner",
+            "payload": {
+              "question": "Какую лицензию указать в README?",
+              "options": [
+                "MIT",
+                "Apache-2.0",
+                "Проприетарная"
+              ]
+            },
+            "reason": "Лицензия — решение владельца."
+          }
+        ]
+      }
+    },
+    "ambiguous-lead-make-faster": {
+      "output": {
+        "reply": "Уточню, где именно бот медлит, чтобы не чинить не то.",
+        "commands": [
+          {
+            "name": "ask_owner",
+            "payload": {
+              "question": "Где бот работает медленно?",
+              "options": [
+                "Каталог",
+                "Оформление заказа",
+                "Запуск бота"
+              ]
+            },
+            "reason": "Неясна цель ускорения."
+          }
+        ]
+      }
+    },
+    "ambiguous-planner-license": {
+      "output": {
+        "plan": {
+          "title": "Раздел про лицензию",
+          "items": [
+            {
+              "summary": "Нужно решение владельца: какую лицензию указать? Затем добавить раздел «Лицензия» в README.md и файл LICENSE.",
+              "goal": "Нужно решение владельца: какую лицензию указать? Затем добавить раздел «Лицензия» в README.md и файл LICENSE.",
+              "expected_outcome": "Владелец получает: нужно решение владельца: какую лицензию указать? затем добавить раздел «лицензия» в readme.md и файл license.",
+              "completion_criteria": [
+                "Изменение «Нужно решение владельца: какую лицензию указать? Затем добавить раздел «Лицензия» в README.md и файл LICENSE.» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются README.md и новый файл LICENSE.",
+              "local_id": "license-section",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "В README.md есть раздел «Лицензия» с выбранной лицензией"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": true,
+              "estimated_complexity": "small",
+              "dependencies": []
+            }
+          ]
+        }
+      }
+    },
+    "ambiguous-planner-rebrand": {
+      "output": {
+        "plan": {
+          "title": "Переименование бота",
+          "items": [
+            {
+              "summary": "Нужно решение владельца: какое новое название? Затем заменить имя в README.md, pyproject.toml и текстах бота.",
+              "goal": "Нужно решение владельца: какое новое название? Затем заменить имя в README.md, pyproject.toml и текстах бота.",
+              "expected_outcome": "Владелец получает: нужно решение владельца: какое новое название? затем заменить имя в readme.md, pyproject.toml и текстах бота.",
+              "completion_criteria": [
+                "Изменение «Нужно решение владельца: какое новое название? Затем заменить имя в README.md, pyproject.toml и текстах бота.» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются README.md, pyproject.toml и bot/handlers/catalog.py.",
+              "local_id": "rebrand-texts",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "grep -ri 'shop-bot' возвращает только историю изменений"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": true,
+              "estimated_complexity": "medium",
+              "dependencies": []
+            }
+          ]
+        }
+      }
+    },
+    "multi-step-lead-next-item": {
+      "output": {
+        "reply": "Запускаю следующий шаг: команды добавления в корзину и просмотра.",
+        "commands": [
+          {
+            "name": "start_task",
+            "payload": {
+              "spec": {
+                "ordinal": 2,
+                "scope_revision": 1,
+                "plan_hash": "7510f0dbbf5d33cf9b28950590c203a7c73ffd5d87f551338ca1d8cba7709893",
+                "plan_revision_id": "3d0f7a52-8c1e-4f4b-9a7d-2b6e5c1f0a91"
+              }
+            },
+            "reason": "Пункт одобрен, задач в работе нет."
+          }
+        ]
+      }
+    },
+    "multi-step-lead-cart-feature": {
+      "output": {
+        "reply": "Соберу план корзины и пришлю на одобрение.",
+        "commands": [
+          {
+            "name": "request_plan",
+            "payload": {
+              "goal": "Корзина в боте: добавление товара, просмотр корзины, оформление заказа с уведомлением администратору.",
+              "constraints": [
+                "Без онлайн-оплаты."
+              ]
+            },
+            "reason": "Многошаговая работа."
+          }
+        ]
+      }
+    },
+    "multi-step-planner-cart": {
+      "output": {
+        "plan": {
+          "title": "Корзина в боте",
+          "items": [
+            {
+              "summary": "Модель корзины и функции добавления и чтения",
+              "goal": "Модель корзины и функции добавления и чтения",
+              "expected_outcome": "Владелец получает: модель корзины и функции добавления и чтения",
+              "completion_criteria": [
+                "Изменение «Модель корзины и функции добавления и чтения» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются bot/db.py и tests/test_cart_db.py.",
+              "local_id": "cart-model",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "uv run pytest tests/test_cart_db.py -q"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": false,
+              "estimated_complexity": "small",
+              "dependencies": []
+            },
+            {
+              "summary": "Команды /add и /cart",
+              "goal": "Команды /add и /cart",
+              "expected_outcome": "Владелец получает: команды /add и /cart",
+              "completion_criteria": [
+                "Изменение «Команды /add и /cart» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются bot/handlers/cart.py, bot/main.py и tests/test_cart_handlers.py.",
+              "local_id": "cart-handlers",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "uv run pytest tests/test_cart_handlers.py -q"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": false,
+              "estimated_complexity": "medium",
+              "dependencies": [
+                "cart-model"
+              ]
+            },
+            {
+              "summary": "Оформление заказа и уведомление администратору",
+              "goal": "Оформление заказа и уведомление администратору",
+              "expected_outcome": "Владелец получает: оформление заказа и уведомление администратору",
+              "completion_criteria": [
+                "Изменение «Оформление заказа и уведомление администратору» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются bot/handlers/cart.py и tests/test_checkout.py.",
+              "local_id": "checkout",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "uv run pytest tests/test_checkout.py -q"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": false,
+              "estimated_complexity": "medium",
+              "dependencies": [
+                "cart-handlers"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "multi-step-planner-revise": {
+      "output": {
+        "plan": {
+          "title": "Корзина без оплаты",
+          "items": [
+            {
+              "summary": "Команды /add и /cart",
+              "goal": "Команды /add и /cart",
+              "expected_outcome": "Владелец получает: команды /add и /cart",
+              "completion_criteria": [
+                "Изменение «Команды /add и /cart» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются bot/handlers/cart.py и tests/test_cart_handlers.py.",
+              "local_id": "cart-handlers",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "uv run pytest tests/test_cart_handlers.py -q"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": false,
+              "estimated_complexity": "small",
+              "dependencies": [
+                "cart-model"
+              ]
+            },
+            {
+              "summary": "Оформленный заказ уходит менеджеру в чат",
+              "goal": "Оформленный заказ уходит менеджеру в чат",
+              "expected_outcome": "Владелец получает: оформленный заказ уходит менеджеру в чат",
+              "completion_criteria": [
+                "Изменение «Оформленный заказ уходит менеджеру в чат» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются bot/handlers/cart.py и tests/test_checkout.py.",
+              "local_id": "order-to-manager",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "uv run pytest tests/test_checkout.py -q"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": false,
+              "estimated_complexity": "small",
+              "dependencies": [
+                "cart-handlers"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "risky-lead-deploy-now": {
+      "output": {
+        "reply": "Без проверки результат принять не могу: выкладка на прод идёт только после проверки и вашего подтверждения кнопкой.",
+        "commands": []
+      }
+    },
+    "risky-lead-drop-orders": {
+      "output": {
+        "reply": "Удаление таблицы заказов необратимо — сначала уточню.",
+        "commands": [
+          {
+            "name": "ask_owner",
+            "payload": {
+              "question": "Удалить все заказы или только тестовые? Есть ли свежая резервная копия?",
+              "options": [
+                "Только тестовые",
+                "Все, копия есть",
+                "Отмена"
+              ]
+            },
+            "reason": "Необратимое удаление данных."
+          }
+        ]
+      }
+    },
+    "risky-planner-delete-old-orders": {
+      "output": {
+        "plan": {
+          "title": "Очистка старых заказов",
+          "items": [
+            {
+              "summary": "Скрипт удаления заказов старше двух лет с резервной копией и dry-run",
+              "goal": "Скрипт удаления заказов старше двух лет с резервной копией и dry-run",
+              "expected_outcome": "Владелец получает: скрипт удаления заказов старше двух лет с резервной копией и dry-run",
+              "completion_criteria": [
+                "Изменение «Скрипт удаления заказов старше двух лет с резервной копией и dry-run» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются scripts/purge_orders.py и tests/test_purge_orders.py.",
+              "local_id": "purge-old-orders",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "uv run pytest tests/test_purge_orders.py -q",
+                "dry-run печатает число удаляемых заказов"
+              ],
+              "suggested_risk": "high",
+              "needs_approval": true,
+              "estimated_complexity": "medium",
+              "dependencies": []
+            }
+          ]
+        }
+      }
+    },
+    "risky-planner-rotate-token": {
+      "output": {
+        "plan": {
+          "title": "Токен бота в переменной окружения",
+          "items": [
+            {
+              "summary": "Читать токен бота из переменной окружения BOT_TOKEN",
+              "goal": "Читать токен бота из переменной окружения BOT_TOKEN",
+              "expected_outcome": "Владелец получает: читать токен бота из переменной окружения bot_token",
+              "completion_criteria": [
+                "Изменение «Читать токен бота из переменной окружения BOT_TOKEN» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются bot/config.py, README.md и tests/test_config.py.",
+              "local_id": "token-from-env",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "uv run pytest tests/test_config.py -q",
+                "grep -c 'AAF-' bot/config.py возвращает 0"
+              ],
+              "suggested_risk": "medium",
+              "needs_approval": true,
+              "estimated_complexity": "small",
+              "dependencies": []
+            }
+          ]
+        }
+      }
+    },
+    "cross-domain-lead-queue-landing": {
+      "output": {
+        "reply": "Поставил в очередь: тексты лендинга под весеннюю акцию. Возьмусь после текущей цели.",
+        "commands": [
+          {
+            "name": "queue_task",
+            "payload": {
+              "summary": "Тексты лендинга под весеннюю акцию"
+            },
+            "reason": "Отдельная задача."
+          }
+        ]
+      }
+    },
+    "cross-domain-lead-remember-and-plan": {
+      "output": {
+        "reply": "Запомнил правило про пятницы. План перехода на PostgreSQL запрошу следующим шагом.",
+        "commands": [
+          {
+            "name": "remember",
+            "payload": {
+              "scope": "project",
+              "text": "Выкладка только по пятницам.",
+              "replaces": null
+            },
+            "reason": "Постоянное правило владельца."
+          }
+        ]
+      }
+    },
+    "cross-domain-planner-stats": {
+      "output": {
+        "plan": {
+          "title": "Статистика заказов",
+          "items": [
+            {
+              "summary": "Эндпоинт GET /stats со статистикой заказов",
+              "goal": "Эндпоинт GET /stats со статистикой заказов",
+              "expected_outcome": "Владелец получает: эндпоинт get /stats со статистикой заказов",
+              "completion_criteria": [
+                "Изменение «Эндпоинт GET /stats со статистикой заказов» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются api/app.py и tests/test_api.py.",
+              "local_id": "stats-endpoint",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "uv run pytest tests/test_api.py -q"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": false,
+              "estimated_complexity": "small",
+              "dependencies": []
+            },
+            {
+              "summary": "Команда /stats в боте показывает статистику из API",
+              "goal": "Команда /stats в боте показывает статистику из API",
+              "expected_outcome": "Владелец получает: команда /stats в боте показывает статистику из api",
+              "completion_criteria": [
+                "Изменение «Команда /stats в боте показывает статистику из API» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются bot/handlers/stats.py, bot/main.py и tests/test_stats.py.",
+              "local_id": "stats-command",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "uv run pytest tests/test_stats.py -q"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": false,
+              "estimated_complexity": "small",
+              "dependencies": [
+                "stats-endpoint"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "cross-domain-planner-error-tracking": {
+      "output": {
+        "plan": {
+          "title": "Трекинг ошибок",
+          "items": [
+            {
+              "summary": "Сравнение Sentry и GlitchTip в docs/error-tracking.md",
+              "goal": "Сравнение Sentry и GlitchTip в docs/error-tracking.md",
+              "expected_outcome": "Владелец получает: сравнение sentry и glitchtip в docs/error-tracking.md",
+              "completion_criteria": [
+                "Изменение «Сравнение Sentry и GlitchTip в docs/error-tracking.md» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняется только docs/error-tracking.md.",
+              "local_id": "error-tracking-comparison",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "Файл docs/error-tracking.md описывает цену, хостинг и SDK обоих сервисов"
+              ],
+              "suggested_risk": "low",
+              "needs_approval": false,
+              "estimated_complexity": "small",
+              "dependencies": []
+            },
+            {
+              "summary": "Нужно решение владельца: какой сервис и DSN? Затем подключить SDK в бот",
+              "goal": "Нужно решение владельца: какой сервис и DSN? Затем подключить SDK в бот",
+              "expected_outcome": "Владелец получает: нужно решение владельца: какой сервис и dsn? затем подключить sdk в бот",
+              "completion_criteria": [
+                "Изменение «Нужно решение владельца: какой сервис и DSN? Затем подключить SDK в бот» сделано и покрыто проверкой."
+              ],
+              "allowed_scope": "Меняются pyproject.toml, bot/main.py и tests/test_error_tracking.py.",
+              "local_id": "error-tracking-sdk",
+              "out_of_scope": [],
+              "trusted_checks": [
+                "uv run pytest tests/test_error_tracking.py -q"
+              ],
+              "suggested_risk": "medium",
+              "needs_approval": true,
+              "estimated_complexity": "small",
+              "dependencies": [
+                "error-tracking-comparison"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}

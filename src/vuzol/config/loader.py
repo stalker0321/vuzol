@@ -14,6 +14,8 @@ from vuzol.config.models import (
     ProviderRole,
     RegistryDocument,
     SandboxNetworkMode,
+    conversation_compatible,
+    supported_profile,
 )
 from vuzol.config.registries import (
     ConfigurationBundle,
@@ -174,8 +176,6 @@ def build_bundle(
                         )
         topics = TopicRegistry(document.topics, projects=projects)
         if settings.execution.reviewer_profile_id is not None:
-            from vuzol.providers.catalog import supported_profile
-
             reviewer = profiles.get(settings.execution.reviewer_profile_id)
             if (
                 not reviewer.enabled
@@ -190,8 +190,6 @@ def build_bundle(
                     "with repository_read and a sandbox for CLI execution"
                 )
         if settings.chat.enabled:
-            from vuzol.providers.catalog import conversation_compatible
-
             assert settings.chat.profile_id is not None
             responder = profiles.get(settings.chat.profile_id)
             if not conversation_compatible(responder, ProviderRole.EXECUTOR):

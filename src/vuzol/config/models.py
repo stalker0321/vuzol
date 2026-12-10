@@ -522,3 +522,26 @@ class RegistryDocument(FrozenModel):
     profiles: tuple[ProviderProfileConfig, ...] = ()
     topics: tuple[TopicConfig, ...] = ()
     sandboxes: tuple[SandboxProfileConfig, ...] = ()
+
+
+SUPPORTED_CLI_PROVIDERS: frozenset[str] = frozenset({"codex", "grok", "kimi", "pi"})
+
+
+def supported_profile(profile: ProviderProfileConfig) -> bool:
+    """Whether a profile targets a transport implemented by this platform."""
+    return (
+        profile.launch_mode is LaunchMode.CLI and profile.provider in SUPPORTED_CLI_PROVIDERS
+    ) or (profile.launch_mode is LaunchMode.API and profile.provider == "openai-compatible")
+
+
+def conversation_compatible(profile: ProviderProfileConfig, role: ProviderRole) -> bool:
+    """Read-only conversation is a role/transport capability, not an execution task type."""
+    return (
+        profile.enabled
+        and supported_profile(profile)
+        and profile.launch_mode is LaunchMode.CLI
+        and profile.sandbox_required
+        and role in {ProviderRole.EXECUTOR, ProviderRole.LEAD}
+        and role in profile.roles
+        and Capability.REPOSITORY_READ in profile.capabilities
+    )

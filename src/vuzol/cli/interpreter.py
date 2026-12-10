@@ -479,17 +479,57 @@ def build_monitor_worker(
 
 
 async def _poll(
-    process_one: Callable[[], Awaitable[bool]], stop_event: asyncio.Event, interval: float
+    process_one: Callable[[], Awaitable[bool]],
+    stop_event: asyncio.Event,
+    interval: float,
+    *,
+    name: str = "inbox",
 ) -> None:
     while not stop_event.is_set():
         try:
             processed = await process_one()
         except Exception:  # a loop must survive one bad item
-            get_logger(__name__).exception("inbox loop error", extra={"event": "inbox.loop_error"})
+            get_logger(__name__).exception(
+                "%s loop error", name, extra={"event": f"{name}.loop_error"}
+            )
             processed = False
         if not processed:
             with suppress(TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=interval)
+
+
+async def _drain_loops(
+    loops: list[asyncio.Task[None]],
+    stop_event: asyncio.Event,
+    *,
+    cancel: bool,
+) -> None:
+    stop_event.set()
+    if cancel:
+        for task in loops:
+            if not task.done():
+                task.cancel()
+    if loops:
+        await asyncio.gather(*loops, return_exceptions=True)
+
+
+async def _run_with_background_loops(
+    primary: Callable[[], Awaitable[bool]],
+    *,
+    background: list[asyncio.Task[None]],
+    stop_event: asyncio.Event,
+    poll_interval_seconds: float,
+) -> None:
+    """Run the primary interpreter loop and drain background loops on every exit path."""
+
+    abnormal = False
+    try:
+        await _poll(primary, stop_event, poll_interval_seconds, name="interpreter")
+    except BaseException:
+        abnormal = True
+        raise
+    finally:
+        await _drain_loops(background, stop_event, cancel=abnormal)
 
 
 async def run() -> None:
@@ -596,49 +636,68 @@ async def run() -> None:
                 transcriber=transcriber,
                 owner=owner,
             )
-            loops = []
-            if settings.inbox.enabled:
-                inbox = build_inbox_worker(
-                    runtime,
-                    resolver,
-                    create_session_factory(engine),
-                    bot,
-                    transcriber,
-                    owner,
-                )
-                loops.append(
-                    asyncio.create_task(
-                        _poll(inbox.process_one, stop_event, config.poll_interval_seconds)
+            loops: list[asyncio.Task[None]] = []
+            try:
+                if settings.inbox.enabled:
+                    inbox = build_inbox_worker(
+                        runtime,
+                        resolver,
+                        create_session_factory(engine),
+                        bot,
+                        transcriber,
+                        owner,
                     )
-                )
-            if settings.assistant.enabled:
-                assistant = build_assistant_worker(
-                    runtime,
-                    resolver,
-                    create_session_factory(engine),
-                    bot,
-                    transcriber,
-                    owner,
-                )
-                await assistant.start_mail_watch()
-                loops.append(
-                    asyncio.create_task(
-                        _poll(assistant.process_one, stop_event, config.poll_interval_seconds)
-                    )
-                )
-            if settings.monitor.enabled:
-                monitor = build_monitor_worker(
-                    runtime, resolver, create_session_factory(engine), bot
-                )
-                loops.append(asyncio.create_task(_poll(monitor.process_one, stop_event, 60)))
-            while not stop_event.is_set():
-                processed = await pipeline.process_one()
-                if not processed:
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            stop_event.wait(), timeout=config.poll_interval_seconds
+                    loops.append(
+                        asyncio.create_task(
+                            _poll(
+                                inbox.process_one,
+                                stop_event,
+                                config.poll_interval_seconds,
+                                name="inbox",
+                            ),
+                            name="vuzol-inbox-loop",
                         )
-            await asyncio.gather(*loops, return_exceptions=True)
+                    )
+                if settings.assistant.enabled:
+                    assistant = build_assistant_worker(
+                        runtime,
+                        resolver,
+                        create_session_factory(engine),
+                        bot,
+                        transcriber,
+                        owner,
+                    )
+                    await assistant.start_mail_watch()
+                    loops.append(
+                        asyncio.create_task(
+                            _poll(
+                                assistant.process_one,
+                                stop_event,
+                                config.poll_interval_seconds,
+                                name="assistant",
+                            ),
+                            name="vuzol-assistant-loop",
+                        )
+                    )
+                if settings.monitor.enabled:
+                    monitor = build_monitor_worker(
+                        runtime, resolver, create_session_factory(engine), bot
+                    )
+                    loops.append(
+                        asyncio.create_task(
+                            _poll(monitor.process_one, stop_event, 60, name="monitor"),
+                            name="vuzol-monitor-loop",
+                        )
+                    )
+                await _run_with_background_loops(
+                    pipeline.process_one,
+                    background=loops,
+                    stop_event=stop_event,
+                    poll_interval_seconds=config.poll_interval_seconds,
+                )
+            except BaseException:
+                await _drain_loops(loops, stop_event, cancel=True)
+                raise
     finally:
         await engine.dispose()
 

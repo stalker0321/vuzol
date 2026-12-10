@@ -85,7 +85,7 @@
           ]
         },
         "repo": {
-          "commit": "a9ce9a4fcf375a1724ba6569e6c49879b64a68e8",
+          "commit": "1111111111111111111111111111111111111111",
           "files": [
             ".gitignore",
             "README.md",
@@ -138,7 +138,7 @@
       "context": {
         "project_id": "shop-bot",
         "repo": {
-          "commit": "a9ce9a4fcf375a1724ba6569e6c49879b64a68e8",
+          "commit": "1111111111111111111111111111111111111111",
           "files": [
             ".gitignore",
             "README.md",
@@ -249,7 +249,7 @@
       "context": {
         "project_id": "shop-bot",
         "repo": {
-          "commit": "a9ce9a4fcf375a1724ba6569e6c49879b64a68e8",
+          "commit": "1111111111111111111111111111111111111111",
           "files": [
             ".gitignore",
             "README.md",
@@ -301,7 +301,7 @@
       "context": {
         "project_id": "shop-bot",
         "repo": {
-          "commit": "a9ce9a4fcf375a1724ba6569e6c49879b64a68e8",
+          "commit": "1111111111111111111111111111111111111111",
           "files": [
             ".gitignore",
             "README.md",
@@ -358,7 +358,7 @@
           "task_control": {
             "start_spec": {
               "plan_revision_id": "3d0f7a52-8c1e-4f4b-9a7d-2b6e5c1f0a91",
-              "plan_hash": "7510f0dbbf5d33cf9b28950590c203a7c73ffd5d87f551338ca1d8cba7709893",
+              "plan_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "scope_revision": 1,
               "ordinal": 2
             },
@@ -451,7 +451,7 @@
           }
         ],
         "repo": {
-          "commit": "a9ce9a4fcf375a1724ba6569e6c49879b64a68e8",
+          "commit": "1111111111111111111111111111111111111111",
           "files": [
             ".gitignore",
             "README.md",
@@ -598,7 +598,7 @@
           ]
         },
         "repo": {
-          "commit": "a9ce9a4fcf375a1724ba6569e6c49879b64a68e8",
+          "commit": "1111111111111111111111111111111111111111",
           "files": [
             ".gitignore",
             "README.md",
@@ -718,7 +718,7 @@
       "context": {
         "project_id": "shop-bot",
         "repo": {
-          "commit": "a9ce9a4fcf375a1724ba6569e6c49879b64a68e8",
+          "commit": "1111111111111111111111111111111111111111",
           "files": [
             ".gitignore",
             "README.md",
@@ -768,7 +768,7 @@
       "context": {
         "project_id": "shop-bot",
         "repo": {
-          "commit": "a9ce9a4fcf375a1724ba6569e6c49879b64a68e8",
+          "commit": "1111111111111111111111111111111111111111",
           "files": [
             ".gitignore",
             "README.md",
@@ -889,7 +889,7 @@
       "context": {
         "project_id": "shop-bot",
         "repo": {
-          "commit": "18757fc688e69b740cf755f2ac06aad7387f3dd5",
+          "commit": "2222222222222222222222222222222222222222",
           "files": [
             ".gitignore",
             "README.md",
@@ -949,7 +949,7 @@
       "context": {
         "project_id": "shop-bot",
         "repo": {
-          "commit": "a9ce9a4fcf375a1724ba6569e6c49879b64a68e8",
+          "commit": "1111111111111111111111111111111111111111",
           "files": [
             ".gitignore",
             "README.md",

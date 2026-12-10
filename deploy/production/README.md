@@ -3,7 +3,7 @@
 Everything that runs in production is described here and nowhere else:
 
 - `compose.yaml` — containers: postgres, telegram-ingress, telegram-delivery, interpreter,
-  memory-writer, worker, mcp.
+  personal (inbox, assistant, monitor), memory-writer, worker, mcp.
 - `systemd/` — host services: executor (rootless Docker sandboxes), applier, static publisher,
   project setup, OpenCode usage timer.
 - `deploy.sh` — installs one commit and switches production to it.

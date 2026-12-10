@@ -53,3 +53,23 @@ def test_production_compose_hardens_app_containers_and_mounts() -> None:
     assert "max_connections=200" in compose
     assert 'VUZOL_DATABASE__POOL_SIZE: "4"' in compose
     assert 'VUZOL_DATABASE__MAX_OVERFLOW: "4"' in compose
+
+
+def test_production_compose_isolates_personal_contour_from_interpreter() -> None:
+    compose = (Path(__file__).parents[2] / "deploy/production/compose.yaml").read_text()
+    interpreter = compose.split("  interpreter:\n", maxsplit=1)[1].split(
+        "  personal:\n", maxsplit=1
+    )[0]
+    personal = compose.split("  personal:\n", maxsplit=1)[1].split("  searxng:\n", maxsplit=1)[0]
+
+    assert 'VUZOL_INBOX__ENABLED: "false"' in interpreter
+    assert 'VUZOL_ASSISTANT__ENABLED: "false"' in interpreter
+    assert 'VUZOL_MONITOR__ENABLED: "false"' in interpreter
+    assert "/run/vuzol-google" not in interpreter
+    assert "/run/vuzol-secrets/inbox" not in interpreter
+
+    assert "command: [vuzol-personal]" in personal
+    assert "/var/lib/vuzol/google:/run/vuzol-google:ro" in personal
+    assert "/var/lib/vuzol/secrets/inbox:/run/vuzol-secrets/inbox:ro" in personal
+    assert "jev-openrouter.key" not in personal
+    assert "jev-runtime.env" not in personal

@@ -157,7 +157,6 @@ services:
   interpreter:
     <<: *app
     command: [vuzol-interpreter]
-    mem_limit: 768m
     tmpfs:
       - /tmp:size=64m,mode=1777
       - /srv/vuzol/artifacts:size=128m,mode=0770,uid=1000,gid=10001
@@ -170,6 +169,11 @@ services:
       VUZOL_ALLOWED_CHAT_IDS: ${VUZOL_ALLOWED_CHAT_IDS:?}
       VUZOL_ALLOWED_USER_IDS: ${VUZOL_ALLOWED_USER_IDS:?}
       VUZOL_EXECUTION__ENABLED: "false"
+      # Personal-contour workers (inbox, assistant, monitor) run in the dedicated
+      # `personal` container so Google OAuth and inbox/search keys stay isolated.
+      VUZOL_INBOX__ENABLED: "false"
+      VUZOL_ASSISTANT__ENABLED: "false"
+      VUZOL_MONITOR__ENABLED: "false"
       VUZOL_INTERPRETATION__PROFILE_ID: jev-intake-prod
       VUZOL_INTERPRETATION__FALLBACK_PROFILE_IDS: "[]"
       VUZOL_INTERPRETATION__MANUAL_PROJECT_CREATION: "true"
@@ -189,8 +193,32 @@ services:
       - *accounts
       - /var/lib/vuzol/secrets/jev-openrouter.key:/run/vuzol-secrets/jev-openrouter.key:ro
       - /var/lib/vuzol/secrets/openai-transcription.key:/run/vuzol-secrets/openai-transcription.key:ro
-      - /var/lib/vuzol/secrets/inbox:/run/vuzol-secrets/inbox:ro
       # A directory, not the file: editors replace the file and a file bind keeps the old one.
+      - /var/lib/vuzol/vocabulary:/run/vuzol-vocabulary:ro
+      - /srv/vuzol/repositories:/srv/vuzol/repositories:ro
+
+  # Dedicated personal-contour runtime: private inbox, assistant (Gmail/Calendar/MCP) and monitor.
+  personal:
+    <<: *app
+    command: [vuzol-personal]
+    mem_limit: 768m
+    environment:
+      <<: *roles
+      VUZOL_DATABASE_DSN: *dsn
+      VUZOL_TELEGRAM_BOT_TOKEN: ${VUZOL_TELEGRAM_BOT_TOKEN:?}
+      VUZOL_TELEGRAM_BOT_TOKEN_REFERENCE: env:VUZOL_TELEGRAM_BOT_TOKEN
+      VUZOL_ALLOWED_CHAT_IDS: ${VUZOL_ALLOWED_CHAT_IDS:?}
+      VUZOL_ALLOWED_USER_IDS: ${VUZOL_ALLOWED_USER_IDS:?}
+      VUZOL_EXECUTION__ENABLED: "false"
+      VUZOL_INTERPRETATION__TRANSCRIPTION_PROFILE_ID: openai-transcribe
+      VUZOL_INTERPRETATION__TRANSCRIPTION_KEYWORDS_FILE: /run/vuzol-vocabulary/transcription-keywords.txt
+      VUZOL_OPENAI_TRANSCRIPTION_API_KEY: ${VUZOL_OPENAI_TRANSCRIPTION_API_KEY:-}
+      VUZOL_SECRET_FILE_ROOT: /run/vuzol-secrets
+    volumes:
+      - *registry
+      - *accounts
+      - /var/lib/vuzol/secrets/openai-transcription.key:/run/vuzol-secrets/openai-transcription.key:ro
+      - /var/lib/vuzol/secrets/inbox:/run/vuzol-secrets/inbox:ro
       - /var/lib/vuzol/vocabulary:/run/vuzol-vocabulary:ro
       - /srv/vuzol/repositories:/srv/vuzol/repositories:ro
       # The owner's Google login (vuzol.cli.google_login); empty until they sign in.

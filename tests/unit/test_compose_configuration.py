@@ -32,3 +32,24 @@ def test_workflow_worker_receives_database_and_registry_configuration() -> None:
     assert "VUZOL_REGISTRY_FILE: /app/config/registries.toml" in worker
     assert ":/app/config/registries.toml:ro" in worker
     assert "condition: service_healthy" in worker
+
+
+def test_production_compose_hardens_app_containers_and_mounts() -> None:
+    compose = (Path(__file__).parents[2] / "deploy/production/compose.yaml").read_text()
+
+    assert "/srv/vuzol/worktrees" not in compose
+    for line in compose.splitlines():
+        if "/srv/vuzol/repositories:" in line:
+            assert line.strip().endswith(":ro"), f"repository mount must be read-only: {line}"
+
+    app_block = compose.split("x-app: &app\n", maxsplit=1)[1].split("\nx-registry:", maxsplit=1)[0]
+    assert "read_only: true" in app_block
+    assert "cap_drop: [ALL]" in app_block
+    assert "security_opt: [no-new-privileges:true]" in app_block
+    assert "mem_limit:" in app_block
+    assert "pids_limit:" in app_block
+    assert "tmpfs:" in app_block
+
+    assert "max_connections=200" in compose
+    assert 'VUZOL_DATABASE__POOL_SIZE: "4"' in compose
+    assert 'VUZOL_DATABASE__MAX_OVERFLOW: "4"' in compose

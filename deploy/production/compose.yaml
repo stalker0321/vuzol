@@ -14,6 +14,8 @@ x-logging: &logging
 
 x-roles: &roles
   VUZOL_DATABASE_DSN_REFERENCE: env:VUZOL_DATABASE_DSN
+  VUZOL_DATABASE__POOL_SIZE: "4"
+  VUZOL_DATABASE__MAX_OVERFLOW: "4"
   VUZOL_ENVIRONMENT: production
   VUZOL_SERVICE_NAME: vuzol
   VUZOL_REGISTRY_FILE: /app/config/registries.toml
@@ -73,6 +75,13 @@ x-app: &app
   init: true
   restart: unless-stopped
   user: "1000:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  mem_limit: 512m
+  pids_limit: 128
+  tmpfs:
+    - /tmp:size=64m,mode=1777
   logging: *logging
   depends_on:
     postgres:
@@ -93,6 +102,8 @@ x-accounts: &accounts
 services:
   postgres:
     image: postgres:16.13-bookworm
+    # Headroom for ~10 long-running services + scheduled timers.
+    command: ["postgres", "-c", "max_connections=200"]
     restart: unless-stopped
     logging: *logging
     environment:
@@ -123,8 +134,7 @@ services:
     volumes:
       - *registry
       - *accounts
-      - /srv/vuzol/repositories:/srv/vuzol/repositories
-      - /srv/vuzol/worktrees:/srv/vuzol/worktrees
+      - /srv/vuzol/repositories:/srv/vuzol/repositories:ro
 
   telegram-delivery:
     <<: *app
@@ -141,13 +151,16 @@ services:
     volumes:
       - *registry
       - *accounts
-      - /srv/vuzol/repositories:/srv/vuzol/repositories
-      - /srv/vuzol/worktrees:/srv/vuzol/worktrees
+      - /srv/vuzol/repositories:/srv/vuzol/repositories:ro
       - /srv/vuzol/artifacts:/srv/vuzol/artifacts:ro
 
   interpreter:
     <<: *app
     command: [vuzol-interpreter]
+    mem_limit: 768m
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /srv/vuzol/artifacts:size=128m,mode=0770,uid=1000,gid=10001
     env_file:
       - /etc/vuzol/jev-runtime.env
     environment:
@@ -210,6 +223,9 @@ services:
   worker:
     <<: *app
     command: [vuzol-worker]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /srv/vuzol/artifacts:size=128m,mode=0770,uid=1000,gid=10001
     environment:
       <<: *roles
       VUZOL_DATABASE_DSN: *dsn
@@ -221,8 +237,7 @@ services:
     volumes:
       - *registry
       - *accounts
-      - /srv/vuzol/repositories:/srv/vuzol/repositories
-      - /srv/vuzol/worktrees:/srv/vuzol/worktrees
+      - /srv/vuzol/repositories:/srv/vuzol/repositories:ro
       - /etc/vuzol/sandbox-seccomp.json:/etc/vuzol/sandbox-seccomp.json:ro
 
   # Public MCP endpoint, reverse-proxied by Caddy at https://<public host>/mcp.
@@ -242,6 +257,8 @@ services:
     environment:
       VUZOL_DATABASE_DSN: *dsn
       VUZOL_DATABASE_DSN_REFERENCE: env:VUZOL_DATABASE_DSN
+      VUZOL_DATABASE__POOL_SIZE: "2"
+      VUZOL_DATABASE__MAX_OVERFLOW: "2"
       VUZOL_ENVIRONMENT: production
       VUZOL_LOG_LEVEL: INFO
       VUZOL_ALLOWED_CHAT_IDS: ${VUZOL_ALLOWED_CHAT_IDS:?}
@@ -251,9 +268,6 @@ services:
       VUZOL_REGISTRY_OVERLAY_FILE: /app/config/account-profiles.toml
     ports:
       - 127.0.0.1:8093:8093
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
     mem_limit: 384m
     pids_limit: 64
     tmpfs:

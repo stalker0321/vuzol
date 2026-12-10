@@ -6,8 +6,10 @@ import json
 import os
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -19,8 +21,9 @@ from vuzol.discussion.agent import (
     schedule_discussion_agent,
 )
 from vuzol.discussion.context_budget import ChatContextError, context_failure_text
+from vuzol.discussion.memory import MemoryPack
 from vuzol.discussion.memory_service import DiscussionMemoryService
-from vuzol.discussion.work_context import freeze_work_context
+from vuzol.discussion.work_context import ChatWorkContext, freeze_work_context
 from vuzol.experiments.intake_shadow import IntakeEffect
 from vuzol.interpretation.chat_documents import (
     DocumentsPending,
@@ -41,7 +44,7 @@ from vuzol.interpretation.domain import (
     TranscriptionInput,
 )
 from vuzol.interpretation.jev import JevDecisionsInterpreter
-from vuzol.interpretation.policy import enforce_interpretation_policy
+from vuzol.interpretation.policy import PolicyResult, enforce_interpretation_policy
 from vuzol.interpretation.ports import (
     AttachmentDownloader,
     InterpreterUnavailable,
@@ -261,6 +264,32 @@ def _tokens_or_one(usage: NormalizedUsage | None, field: str) -> int:
     return value if isinstance(value, int) else 1
 
 
+@dataclass(frozen=True, slots=True)
+class _ChatScope:
+    """A validated discussion turn with the task context Jev classifies against."""
+
+    item: TransactionalOutbox
+    intake: TelegramIntakeMessage
+    session_id: uuid.UUID
+    project_id: str
+    raw: str
+    request: InterpretationInput
+    context_lines: list[str]
+    think_only: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _ChatDecision:
+    """Jev's single classification of the turn and what it lets the turn do."""
+
+    result: InterpretationResult
+    receipt: dict[str, Any]
+    effect: IntakeEffect
+    work: bool
+    policy: PolicyResult | None
+    mode: InteractionMode
+
+
 class InterpretationPipeline:
     def __init__(
         self,
@@ -450,17 +479,7 @@ class InterpretationPipeline:
     async def _process_chat(self, token: OutboxLeaseToken) -> None:
         """One Jev intake, then either a hidden RO answer or ordinary approved work."""
 
-        try:
-            # Leave headroom for classification/persistence inside the existing
-            # outbox lease; a large set cannot occupy it indefinitely.
-            async with asyncio.timeout(
-                min(120, self._runtime.settings.interpretation.lease_seconds / 2)
-            ):
-                prepared = await prepare_chat_documents(
-                    self._factory, self._runtime, token, self._downloader, self._persist_attachment
-                )
-        except TimeoutError:
-            raise DocumentError("document_parser_limit") from None
+        prepared = await self._prepare_chat_documents(token)
         if prepared is None:
             return
         async with self._factory() as session:
@@ -470,43 +489,72 @@ class InterpretationPipeline:
         # With the lead on, /think is a read-only answer from its own model; all else is the lead's.
         think_only = self._runtime.settings.project_lead.enabled and route_mode == "think"
         if self._runtime.settings.project_lead.enabled and not think_only:
-            from vuzol.leadership.events import ProjectEventService
-            from vuzol.leadership.provenance import RequestOrigin
-            from vuzol.workflows.application import Principal
-
-            async with UnitOfWork(self._factory) as uow:
-                assert uow.session is not None
-                item = await uow.session.get(TransactionalOutbox, token.item_id)
-                assert item is not None
-                intake = await uow.session.get(TelegramIntakeMessage, item.linked_entity_id)
-                if intake is None or intake.affinity_kind != "discussion" or not prepared["turn"]:
-                    raise PermanentPipelineError("chat_intake_invalid")
-                from vuzol.leadership.goal_documents import lead_turn, store_goal_documents
-
-                turn, kept = lead_turn(prepared)
-                event_receipt = await ProjectEventService(self._runtime).submit_event(
-                    uow,
-                    Principal(user_id=intake.user_id, ingress_source="telegram"),
-                    project_id=_required_string(item.payload, "project_id"),
-                    session_id=_required_uuid(item.payload, "discussion_session_id"),
-                    idempotency_key=f"lead:message:{intake.chat_id}:{intake.message_id}",
-                    text=turn,
-                    intake=intake,
-                    reply_to_message_id=item.payload.get("reply_to_message_id"),
-                    origin=RequestOrigin(channel="telegram", display_name="Telegram"),
-                )
-                if kept and event_receipt.goal_id is not None:
-                    await store_goal_documents(uow.session, event_receipt.goal_id, kept)
-                await complete_outbox_item(uow.session, token)
+            await self._submit_lead_chat(token, prepared)
             return
         if not isinstance(self._interpreter, JevDecisionsInterpreter):
             raise InterpreterUnavailable("chat_requires_jev_intake")
+        jev = self._interpreter
+        scope = await self._load_chat_scope(token, prepared, think_only=think_only)
+        request, expected_version, work_prior = await self._load_chat_memory(scope, prepared)
+        decision = await self._classify_chat(jev, scope, request, prepared)
+        await self._commit_chat_turn(
+            token,
+            jev,
+            scope,
+            decision,
+            prepared,
+            expected_version=expected_version,
+            work_prior=work_prior,
+        )
+
+    async def _prepare_chat_documents(self, token: OutboxLeaseToken) -> dict[str, Any] | None:
+        try:
+            # Leave headroom for classification/persistence inside the existing
+            # outbox lease; a large set cannot occupy it indefinitely.
+            async with asyncio.timeout(
+                min(120, self._runtime.settings.interpretation.lease_seconds / 2)
+            ):
+                return await prepare_chat_documents(
+                    self._factory, self._runtime, token, self._downloader, self._persist_attachment
+                )
+        except TimeoutError:
+            raise DocumentError("document_parser_limit") from None
+
+    async def _submit_lead_chat(self, token: OutboxLeaseToken, prepared: dict[str, Any]) -> None:
+        from vuzol.leadership.events import ProjectEventService
+        from vuzol.leadership.provenance import RequestOrigin
+        from vuzol.workflows.application import Principal
+
+        async with UnitOfWork(self._factory) as uow:
+            assert uow.session is not None
+            item = await uow.session.get(TransactionalOutbox, token.item_id)
+            assert item is not None
+            intake = await _chat_intake(uow.session, item, prepared)
+            from vuzol.leadership.goal_documents import lead_turn, store_goal_documents
+
+            turn, kept = lead_turn(prepared)
+            event_receipt = await ProjectEventService(self._runtime).submit_event(
+                uow,
+                Principal(user_id=intake.user_id, ingress_source="telegram"),
+                project_id=_required_string(item.payload, "project_id"),
+                session_id=_required_uuid(item.payload, "discussion_session_id"),
+                idempotency_key=f"lead:message:{intake.chat_id}:{intake.message_id}",
+                text=turn,
+                intake=intake,
+                reply_to_message_id=item.payload.get("reply_to_message_id"),
+                origin=RequestOrigin(channel="telegram", display_name="Telegram"),
+            )
+            if kept and event_receipt.goal_id is not None:
+                await store_goal_documents(uow.session, event_receipt.goal_id, kept)
+            await complete_outbox_item(uow.session, token)
+
+    async def _load_chat_scope(
+        self, token: OutboxLeaseToken, prepared: dict[str, Any], *, think_only: bool
+    ) -> _ChatScope:
         async with self._factory() as session:
             item = await session.get(TransactionalOutbox, token.item_id)
             assert item is not None
-            intake = await session.get(TelegramIntakeMessage, item.linked_entity_id)
-            if intake is None or intake.affinity_kind != "discussion" or not prepared["turn"]:
-                raise PermanentPipelineError("chat_intake_invalid")
+            intake = await _chat_intake(session, item, prepared)
             session_id = _required_uuid(item.payload, "discussion_session_id")
             project_id = _required_string(item.payload, "project_id")
             if (
@@ -516,98 +564,9 @@ class InterpretationPipeline:
                 or _required_int(item.payload, "user_id") != intake.user_id
             ):
                 raise PermanentPipelineError("chat_context_mismatch")
-            unfinished = await session.scalar(
-                select(TransactionalOutbox.id)
-                .join(
-                    TelegramIntakeMessage,
-                    TelegramIntakeMessage.id == TransactionalOutbox.linked_entity_id,
-                )
-                .where(
-                    TransactionalOutbox.destination == DISCUSSION_CLASSIFY_DESTINATION,
-                    TransactionalOutbox.id != item.id,
-                    TransactionalOutbox.status.in_(
-                        [DeliveryStatus.PENDING, DeliveryStatus.LEASED, DeliveryStatus.AMBIGUOUS]
-                    ),
-                    TelegramIntakeMessage.chat_id == intake.chat_id,
-                    TelegramIntakeMessage.message_thread_id == intake.message_thread_id,
-                    TelegramIntakeMessage.message_id < intake.message_id,
-                )
-                .limit(1)
-            )
-            active = await session.scalar(
-                select(Task.id)
-                .where(
-                    Task.task_type == DISCUSSION_INTERNAL_TASK_TYPE,
-                    Task.task_draft["discussion_session_id"].as_string() == str(session_id),
-                    Task.status.not_in((*USER_TERMINAL_TASK_STATUSES, TaskStatus.QUOTA_EXHAUSTED)),
-                )
-                .limit(1)
-            )
-            if unfinished is not None or active is not None:
-                raise DiscussionContextChanged
-            scope = (
-                Task.project_id == project_id,
-                Task.user_id == intake.user_id,
-                Task.source_chat_id == intake.chat_id,
-                Task.source_thread_id == intake.message_thread_id,
-                Task.task_type != DISCUSSION_INTERNAL_TASK_TYPE,
-            )
-            tasks = tuple(
-                (
-                    await session.scalars(
-                        select(Task).where(*scope).order_by(Task.created_at.desc()).limit(20)
-                    )
-                ).all()
-            )
-            reply_task = None
-            reply_message_id = item.payload.get("reply_to_message_id")
-            if isinstance(reply_message_id, int):
-                reply_task = await session.scalar(
-                    select(Task)
-                    .join(TelegramMessageLink, TelegramMessageLink.task_id == Task.id)
-                    .where(
-                        *scope,
-                        TelegramMessageLink.chat_id == intake.chat_id,
-                        TelegramMessageLink.message_id == reply_message_id,
-                    )
-                )
-            if reply_task is not None and reply_task not in tasks:
-                tasks = (reply_task, *tasks[:19])
-            context_lines = []
-            if self._runtime.settings.project_lead.enabled:
-                from vuzol.leadership.chat import conversation_goal_context
-
-                context_lines.append(
-                    await conversation_goal_context(
-                        session,
-                        project_id=project_id,
-                        user_id=intake.user_id,
-                        chat_id=intake.chat_id,
-                        thread_id=intake.message_thread_id,
-                    )
-                )
-            for task in tasks:
-                context_lines.append(
-                    f"Task {task.id}, number {task.public_task_number}, "
-                    f"status {task.status.value}: {task.original_text[:1000]}"
-                )
-                outputs = tuple(
-                    (
-                        await session.scalars(
-                            select(Step)
-                            .join(Run, Run.id == Step.run_id)
-                            .where(
-                                Run.task_id == task.id,
-                                Step.result.is_not(None),
-                                Step.step_type.in_(["execute_agent", "execute_code"]),
-                            )
-                            .order_by(Step.created_at.desc())
-                            .limit(1)
-                        )
-                    ).all()
-                )
-                for step in outputs:
-                    context_lines.append("Recorded result (bounded): " + str(step.result)[:2000])
+            await _ensure_chat_turn_is_next(session, item, intake, session_id)
+            tasks, reply_task = await _chat_tasks(session, item, intake, project_id)
+            context_lines = await self._chat_task_context(session, project_id, intake, tasks)
             raw = str(prepared["turn"])
             caption = str(prepared["caption"] or "Прикладываю документы для контекста.")
             request = InterpretationInput(
@@ -626,78 +585,111 @@ class InterpretationPipeline:
                 project_summaries=tuple(self._project_summaries()),
                 capability_vocabulary=frozenset(Capability),
             )
+        return _ChatScope(
+            item=item,
+            intake=intake,
+            session_id=session_id,
+            project_id=project_id,
+            raw=raw,
+            request=request,
+            context_lines=context_lines,
+            think_only=think_only,
+        )
+
+    async def _chat_task_context(
+        self,
+        session: AsyncSession,
+        project_id: str,
+        intake: TelegramIntakeMessage,
+        tasks: Sequence[Task],
+    ) -> list[str]:
+        context_lines = []
+        if self._runtime.settings.project_lead.enabled:
+            from vuzol.leadership.chat import conversation_goal_context
+
+            context_lines.append(
+                await conversation_goal_context(
+                    session,
+                    project_id=project_id,
+                    user_id=intake.user_id,
+                    chat_id=intake.chat_id,
+                    thread_id=intake.message_thread_id,
+                )
+            )
+        for task in tasks:
+            context_lines.append(
+                f"Task {task.id}, number {task.public_task_number}, "
+                f"status {task.status.value}: {task.original_text[:1000]}"
+            )
+            outputs = tuple(
+                (
+                    await session.scalars(
+                        select(Step)
+                        .join(Run, Run.id == Step.run_id)
+                        .where(
+                            Run.task_id == task.id,
+                            Step.result.is_not(None),
+                            Step.step_type.in_(["execute_agent", "execute_code"]),
+                        )
+                        .order_by(Step.created_at.desc())
+                        .limit(1)
+                    )
+                ).all()
+            )
+            for step in outputs:
+                context_lines.append("Recorded result (bounded): " + str(step.result)[:2000])
+        return context_lines
+
+    async def _load_chat_memory(
+        self, scope: _ChatScope, prepared: dict[str, Any]
+    ) -> tuple[InterpretationInput, int, MemoryPack]:
+        intake = scope.intake
         async with UnitOfWork(self._factory) as uow:
-            discussion = await uow.discussions.get_session(session_id)
+            discussion = await uow.discussions.get_session(scope.session_id)
             if (discussion.project_id, discussion.chat_id, discussion.message_thread_id) != (
-                project_id,
+                scope.project_id,
                 intake.chat_id,
                 intake.message_thread_id,
             ):
                 raise PermanentPipelineError("chat_session_mismatch")
             expected_version = discussion.version
             prior = await DiscussionMemoryService(uow).load_context(
-                session_id=session_id,
+                session_id=scope.session_id,
                 chat_memory=self._runtime.settings.chat.memory_enabled,
                 chat_context=True,
-                query=raw,
+                query=scope.raw,
             )
             # Preserve legacy read-only chat behavior, but unpublished assistant
             # drafts may never become an implementation specification.
             work_prior = prior
             if not self._runtime.settings.chat.memory_enabled:
                 work_prior = await DiscussionMemoryService(uow).load_context(
-                    session_id=session_id,
+                    session_id=scope.session_id,
                     chat_context=True,
                     delivered_only=True,
                 )
-            request = request.model_copy(
-                update={
-                    "discussion_context": json.dumps(
-                        {
-                            **(
-                                {
-                                    "attached_documents": [
-                                        {
-                                            k: v
-                                            for k, v in d.items()
-                                            if k not in {"content_uri", "bytes"}
-                                        }
-                                        for d in prepared["documents"]
-                                    ]
-                                }
-                                if prepared["documents"]
-                                else {}
-                            ),
-                            "summary": prior.summary.body if prior.summary is not None else None,
-                            "accepted_decisions": [d.statement for d in prior.decisions],
-                            "turns": [
-                                {
-                                    "role": t.role.value,
-                                    "content": t.chat_text,
-                                    "document_context": t.document_context,
-                                }
-                                for t in prior.turns
-                            ],
-                            "bounded": prior.raw_turns_truncated,
-                            "recalled_memory": [
-                                {"id": str(m.id), "text": m.text, "status": m.status}
-                                for m in prior.recalled
-                            ],
-                        },
-                        ensure_ascii=False,
-                    )
-                }
+            request = scope.request.model_copy(
+                update={"discussion_context": _discussion_context(prepared, prior)}
             )
+        return request, expected_version, work_prior
+
+    async def _classify_chat(
+        self,
+        jev: JevDecisionsInterpreter,
+        scope: _ChatScope,
+        request: InterpretationInput,
+        prepared: dict[str, Any],
+    ) -> _ChatDecision:
         # No generative repair/fallback here: Jev classifies the complete turn once.
         try:
-            result = await self._interpreter.interpret(request)
+            result = await jev.interpret(request)
         except InvalidInterpreterOutput:
             raise InterpreterUnavailable("chat_invalid_jev_output") from None
         finally:
-            observer = self._attempt_observer(task_id=None, intake_id=intake.id)
-            for attempt in self._interpreter.drain_attempts():
+            observer = self._attempt_observer(task_id=None, intake_id=scope.intake.id)
+            for attempt in jev.drain_attempts():
                 await observer(attempt_kind="initial", **attempt)
-        receipt = self._interpreter.receipt
+        receipt = jev.receipt
         if receipt is None:
             raise PermanentPipelineError("chat_receipt_missing")
         effect = IntakeEffect(receipt["effect"])
@@ -705,13 +697,13 @@ class InterpretationPipeline:
             receipt.get("selected_choices", {}).get("target") == "unresolved"
             and not receipt["abstain"]
         ):
-            context_lines.append(
+            scope.context_lines.append(
                 "The referenced object could not be bound. This is a read-only reply: "
                 "use only supplied conversation/document/task evidence, never invent the object "
                 "or its state. If necessary ask a focused question about the missing reference."
             )
         work = (
-            not think_only
+            not scope.think_only
             and effect is IntakeEffect.EXECUTE_REQUEST
             and not receipt["abstain"]
             and bool(str(prepared["caption"] or "").strip())
@@ -739,106 +731,60 @@ class InterpretationPipeline:
                 else InteractionMode.DISCUSSION
             )
         )
+        return _ChatDecision(result, receipt, effect, work, policy, mode)
+
+    async def _commit_chat_turn(
+        self,
+        token: OutboxLeaseToken,
+        jev: JevDecisionsInterpreter,
+        scope: _ChatScope,
+        decision: _ChatDecision,
+        prepared: dict[str, Any],
+        *,
+        expected_version: int,
+        work_prior: MemoryPack,
+    ) -> None:
+        intake, result = scope.intake, decision.result
         async with UnitOfWork(self._factory) as uow:
-            if work and self._runtime.settings.project_lead.enabled:
+            if decision.work and self._runtime.settings.project_lead.enabled:
                 from vuzol.leadership.fence import lock_project_admission
 
                 assert uow.session is not None
                 # Same order as goal/package admission: project before discussion.
-                await lock_project_admission(uow.session, project_id)
-            discussion = await uow.discussions.get_session(session_id, for_update=True)
+                await lock_project_admission(uow.session, scope.project_id)
+            discussion = await uow.discussions.get_session(scope.session_id, for_update=True)
             if discussion.version != expected_version:
                 raise DiscussionContextChanged
             assert uow.session is not None
             session = uow.session
             memory = DiscussionMemoryService(uow)
             user_turn_id, _ = await memory.append_turn(
-                session_id=session_id,
+                session_id=scope.session_id,
                 role=ConversationTurnRole.USER,
                 source=ConversationTurnSource.TELEGRAM_USER,
-                content=raw,
-                classifier_mode=mode,
+                content=scope.raw,
+                classifier_mode=decision.mode,
                 classifier_prompt_version=result.prompt_version,
-                should_create_task=policy is not None and not policy.draft.needs_clarification,
+                should_create_task=decision.policy is not None
+                and not decision.policy.draft.needs_clarification,
                 intake_message_id=intake.id,
             )
-            _record_jev_receipt(session, self._interpreter, intake.id)
+            _record_jev_receipt(session, jev, intake.id)
             current_intake = await session.get(
                 TelegramIntakeMessage, intake.id, with_for_update=True
             )
             assert current_intake is not None
-            work_context = None
-            context_failure = None
-            if (
-                work
-                and not result.draft.needs_clarification
-                and receipt.get("selected_choices", {}).get("target") == "conversation_context"
-            ):
-                try:
-                    work_context = await freeze_work_context(
-                        session,
-                        prior=work_prior,
-                        source_turn_id=user_turn_id,
-                        project_id=project_id,
-                        current_document_text_chars=sum(
-                            len(d["text"]) for d in prepared["documents"]
-                        ),
-                    )
-                except ChatContextError as error:
-                    context_failure = (
-                        "В этом обсуждении пока нет контекста для реализации. "  # noqa: RUF001
-                        "Уточни, что нужно сделать; ничего не запущено."
-                        if error.category == "chat_work_context_missing"
-                        else context_failure_text(error.category)
-                    )
-                    source_turn = await session.get(ConversationTurn, user_turn_id)
-                    assert source_turn is not None
-                    source_turn.should_create_task = False
-            if not think_only and (
-                (
-                    result.draft.action is TaskAction.CONTINUE_TASK
-                    and not result.draft.needs_clarification
-                    and context_failure is None
-                )
-                or (
-                    effect is IntakeEffect.CONTROL_REQUEST
-                    and receipt.get("target_id") is not None
-                    and not receipt.get("abstain")
-                )
-            ):
-                target_id = result.draft.referenced_task_id
-                if target_id is None and isinstance(receipt.get("target_id"), str):
-                    target_id = uuid.UUID(receipt["target_id"])
-                target = await session.get(Task, target_id) if target_id is not None else None
-                sent = target is not None and await enqueue_task_control_snapshot(
-                    session,
-                    task=target,
-                    chat_id=intake.chat_id,
-                    thread_id=intake.message_thread_id,
-                    user_id=intake.user_id,
-                    key=f"chat:controls:{intake.id}",
-                )
-                if not sent:
-                    await enqueue_chat_notice(
-                        session,
-                        chat_id=intake.chat_id,
-                        thread_id=intake.message_thread_id,
-                        key=f"chat:clarify:{intake.id}",
-                        text=(
-                            "Не удалось подготовить безопасное продолжение задачи в этом топике. "  # noqa: RUF001
-                            "Ничего не запущено."
-                        ),
-                    )
-            elif not think_only and (
-                context_failure is not None
-                or result.draft.needs_clarification
-                or effect
-                in {
-                    IntakeEffect.MIXED,
-                    IntakeEffect.CONTROL_REQUEST,
-                }
-                or result.draft.action is TaskAction.CONTINUE_TASK
-            ):
+            work_context, context_failure = await _freeze_chat_work_context(
+                session,
+                scope,
+                decision,
+                prepared,
+                prior=work_prior,
+                user_turn_id=user_turn_id,
+            )
+            if not scope.think_only and _continues_task(decision, context_failure):
+                await _send_task_controls(session, intake, decision)
+            elif not scope.think_only and _needs_chat_clarification(decision, context_failure):
                 await enqueue_chat_notice(
                     session,
                     chat_id=intake.chat_id,
@@ -851,147 +797,181 @@ class InterpretationPipeline:
                         "Уточни запрос; ничего не запущено."
                     ),
                 )
-            elif work:
-                assert policy is not None
-                if policy.draft.needs_clarification:
-                    await enqueue_chat_notice(
-                        session,
-                        chat_id=intake.chat_id,
-                        thread_id=intake.message_thread_id,
-                        key=f"chat:clarify:{intake.id}",
-                        text=policy.draft.clarification_question
-                        or "Уточни запрос; ничего не запущено.",
-                    )
-                else:
-                    created = await uow.tasks.create(
-                        user_id=intake.user_id,
-                        chat_id=intake.chat_id,
-                        thread_id=intake.message_thread_id,
-                        project_id=project_id,
-                        original_text=raw,
-                        task_type=policy.draft.task_type.value,
-                        task_draft=policy.draft.model_dump(mode="json"),
-                        ingress_source="chat_work",
-                        source_turn_id=user_turn_id,
-                    )
-                    loaded_task = await session.get(Task, created.id)
-                    assert loaded_task is not None
-                    task = loaded_task
-                    task.status = TaskStatus.INTERPRETED
-                    await attach_document_artifacts(
-                        session,
-                        task,
-                        user_turn_id,
-                        retention_days=self._runtime.settings.retention.voice_days,
-                    )
-                    if work_context is not None:
-                        for historical_source in work_context.sources:
-                            await attach_document_artifacts(
-                                session,
-                                task,
-                                historical_source.id,
-                                retention_days=self._runtime.settings.retention.voice_days,
-                            )
-                    task.risk = policy.draft.suggested_risk
-                    task.interpreter_profile = result.profile_id
-                    task.prompt_version = result.prompt_version
-                    task.draft_schema_version = result.schema_version
-                    interpretation = Interpretation(
-                        task_id=task.id,
-                        original_input_hash=hashlib.sha256(raw.encode()).hexdigest(),
-                        transcript=None,
-                        task_draft=dict(task.task_draft),
-                        profile_id=result.profile_id,
-                        model=result.model,
-                        prompt_version=result.prompt_version,
-                        schema_version=result.schema_version,
-                    )
-                    session.add(interpretation)
-                    await session.flush()
-                    await snapshot_task_spec(
-                        session,
-                        task,
-                        source_turn_id=user_turn_id,
-                        chat_work_context=work_context.model_dump(mode="json")
-                        if work_context is not None
-                        else None,
-                    )
-                    current_intake.task_id = task.id
-                    current_intake.affinity_kind = "new_task"
-                    session.add(
-                        TelegramMessageLink(
-                            chat_id=intake.chat_id,
-                            message_thread_id=intake.message_thread_id,
-                            message_id=intake.message_id,
-                            task_id=task.id,
-                            message_role="source_request",
-                        )
-                    )
-                    session.add(
-                        TransactionalOutbox(
-                            destination="workflow_dispatch",
-                            operation_type="dispatch_interpretation",
-                            linked_entity_type="interpretation",
-                            linked_entity_id=interpretation.id,
-                            idempotency_key=f"workflow:dispatch:{interpretation.id}",
-                            payload={"task_id": str(task.id)},
-                        )
-                    )
-            else:
-                from vuzol.discussion.conversation import (
-                    ConversationRoute,
-                    select_conversation_route,
-                )
-                from vuzol.projects.executor_preference import ExecutorPreferenceError
-
-                route_error = item.payload.get("conversation_route_error")
-                try:
-                    if route_error:
-                        raise ExecutorPreferenceError(str(route_error))
-                    raw_route = item.payload.get("conversation_route")
-                    conversation_route = (
-                        ConversationRoute.model_validate(raw_route)
-                        if raw_route is not None
-                        else await select_conversation_route(
-                            session, self._runtime, project_id=project_id, mode="think"
-                        )
-                    )
-                    conversation_route.validate_profile(self._runtime, project_id=project_id)
-                except (ValueError, ExecutorPreferenceError) as error:
-                    await enqueue_chat_notice(
-                        session,
-                        chat_id=intake.chat_id,
-                        thread_id=intake.message_thread_id,
-                        key=f"chat:responder:{intake.id}",
-                        text=f"Выбранный собеседник недоступен: {error}. Проверь /model. "
-                        "Ответ другой моделью не подменён; ничего не запущено.",
-                    )
-                    current_intake.status = IntakeStatus.COMPLETED
-                    await complete_outbox_item(session, token)
-                    return
-                await schedule_discussion_agent(
+            elif decision.work:
+                await self._start_chat_work(
+                    uow,
                     session,
-                    runtime=self._runtime,
-                    session_id=session_id,
-                    source_turn_id=user_turn_id,
-                    project_id=project_id,
-                    chat_id=intake.chat_id,
-                    thread_id=intake.message_thread_id,
-                    user_id=intake.user_id,
-                    interaction_mode=mode,
-                    classifier_confidence=1.0,
-                    memory_pack=await memory.load_context(
-                        session_id=session_id,
-                        chat_memory=self._runtime.settings.chat.memory_enabled,
-                        chat_context=True,
-                        query=raw,
-                    ),
-                    current_turn=raw,
-                    task_context="\n".join(context_lines),
-                    conversation_route=conversation_route,
+                    scope,
+                    decision,
+                    current_intake,
+                    user_turn_id=user_turn_id,
+                    work_context=work_context,
+                )
+            else:
+                await self._schedule_chat_reply(
+                    session, memory, scope, decision.mode, user_turn_id=user_turn_id
                 )
             current_intake.status = IntakeStatus.COMPLETED
             await complete_outbox_item(session, token)
+
+    async def _start_chat_work(
+        self,
+        uow: UnitOfWork,
+        session: AsyncSession,
+        scope: _ChatScope,
+        decision: _ChatDecision,
+        current_intake: TelegramIntakeMessage,
+        *,
+        user_turn_id: uuid.UUID,
+        work_context: ChatWorkContext | None,
+    ) -> None:
+        intake, policy, result = scope.intake, decision.policy, decision.result
+        assert policy is not None
+        if policy.draft.needs_clarification:
+            await enqueue_chat_notice(
+                session,
+                chat_id=intake.chat_id,
+                thread_id=intake.message_thread_id,
+                key=f"chat:clarify:{intake.id}",
+                text=policy.draft.clarification_question or "Уточни запрос; ничего не запущено.",
+            )
+            return
+        created = await uow.tasks.create(
+            user_id=intake.user_id,
+            chat_id=intake.chat_id,
+            thread_id=intake.message_thread_id,
+            project_id=scope.project_id,
+            original_text=scope.raw,
+            task_type=policy.draft.task_type.value,
+            task_draft=policy.draft.model_dump(mode="json"),
+            ingress_source="chat_work",
+            source_turn_id=user_turn_id,
+        )
+        loaded_task = await session.get(Task, created.id)
+        assert loaded_task is not None
+        task = loaded_task
+        task.status = TaskStatus.INTERPRETED
+        await attach_document_artifacts(
+            session,
+            task,
+            user_turn_id,
+            retention_days=self._runtime.settings.retention.voice_days,
+        )
+        if work_context is not None:
+            for historical_source in work_context.sources:
+                await attach_document_artifacts(
+                    session,
+                    task,
+                    historical_source.id,
+                    retention_days=self._runtime.settings.retention.voice_days,
+                )
+        task.risk = policy.draft.suggested_risk
+        task.interpreter_profile = result.profile_id
+        task.prompt_version = result.prompt_version
+        task.draft_schema_version = result.schema_version
+        interpretation = Interpretation(
+            task_id=task.id,
+            original_input_hash=hashlib.sha256(scope.raw.encode()).hexdigest(),
+            transcript=None,
+            task_draft=dict(task.task_draft),
+            profile_id=result.profile_id,
+            model=result.model,
+            prompt_version=result.prompt_version,
+            schema_version=result.schema_version,
+        )
+        session.add(interpretation)
+        await session.flush()
+        await snapshot_task_spec(
+            session,
+            task,
+            source_turn_id=user_turn_id,
+            chat_work_context=work_context.model_dump(mode="json")
+            if work_context is not None
+            else None,
+        )
+        current_intake.task_id = task.id
+        current_intake.affinity_kind = "new_task"
+        session.add(
+            TelegramMessageLink(
+                chat_id=intake.chat_id,
+                message_thread_id=intake.message_thread_id,
+                message_id=intake.message_id,
+                task_id=task.id,
+                message_role="source_request",
+            )
+        )
+        session.add(
+            TransactionalOutbox(
+                destination="workflow_dispatch",
+                operation_type="dispatch_interpretation",
+                linked_entity_type="interpretation",
+                linked_entity_id=interpretation.id,
+                idempotency_key=f"workflow:dispatch:{interpretation.id}",
+                payload={"task_id": str(task.id)},
+            )
+        )
+
+    async def _schedule_chat_reply(
+        self,
+        session: AsyncSession,
+        memory: DiscussionMemoryService,
+        scope: _ChatScope,
+        mode: InteractionMode,
+        *,
+        user_turn_id: uuid.UUID,
+    ) -> None:
+        """Schedule the read-only answer; an unusable responder only explains itself."""
+        from vuzol.discussion.conversation import (
+            ConversationRoute,
+            select_conversation_route,
+        )
+        from vuzol.projects.executor_preference import ExecutorPreferenceError
+
+        item, intake, project_id = scope.item, scope.intake, scope.project_id
+        route_error = item.payload.get("conversation_route_error")
+        try:
+            if route_error:
+                raise ExecutorPreferenceError(str(route_error))
+            raw_route = item.payload.get("conversation_route")
+            conversation_route = (
+                ConversationRoute.model_validate(raw_route)
+                if raw_route is not None
+                else await select_conversation_route(
+                    session, self._runtime, project_id=project_id, mode="think"
+                )
+            )
+            conversation_route.validate_profile(self._runtime, project_id=project_id)
+        except (ValueError, ExecutorPreferenceError) as error:
+            await enqueue_chat_notice(
+                session,
+                chat_id=intake.chat_id,
+                thread_id=intake.message_thread_id,
+                key=f"chat:responder:{intake.id}",
+                text=f"Выбранный собеседник недоступен: {error}. Проверь /model. "
+                "Ответ другой моделью не подменён; ничего не запущено.",
+            )
+            return
+        await schedule_discussion_agent(
+            session,
+            runtime=self._runtime,
+            session_id=scope.session_id,
+            source_turn_id=user_turn_id,
+            project_id=project_id,
+            chat_id=intake.chat_id,
+            thread_id=intake.message_thread_id,
+            user_id=intake.user_id,
+            interaction_mode=mode,
+            classifier_confidence=1.0,
+            memory_pack=await memory.load_context(
+                session_id=scope.session_id,
+                chat_memory=self._runtime.settings.chat.memory_enabled,
+                chat_context=True,
+                query=scope.raw,
+            ),
+            current_turn=scope.raw,
+            task_context="\n".join(scope.context_lines),
+            conversation_route=conversation_route,
+        )
 
     async def _process_discussion(self, token: OutboxLeaseToken) -> None:
         if not self._runtime.settings.chat.enabled:
@@ -1581,6 +1561,213 @@ class InterpretationPipeline:
                         )
                     )
             await dead_letter_outbox_item(session, token, error_category=category)
+
+
+async def _chat_intake(
+    session: AsyncSession, item: TransactionalOutbox, prepared: dict[str, Any]
+) -> TelegramIntakeMessage:
+    intake = await session.get(TelegramIntakeMessage, item.linked_entity_id)
+    if intake is None or intake.affinity_kind != "discussion" or not prepared["turn"]:
+        raise PermanentPipelineError("chat_intake_invalid")
+    return intake
+
+
+async def _ensure_chat_turn_is_next(
+    session: AsyncSession,
+    item: TransactionalOutbox,
+    intake: TelegramIntakeMessage,
+    session_id: uuid.UUID,
+) -> None:
+    """Defer while an earlier turn or a live discussion answer can still change memory."""
+    unfinished = await session.scalar(
+        select(TransactionalOutbox.id)
+        .join(
+            TelegramIntakeMessage,
+            TelegramIntakeMessage.id == TransactionalOutbox.linked_entity_id,
+        )
+        .where(
+            TransactionalOutbox.destination == DISCUSSION_CLASSIFY_DESTINATION,
+            TransactionalOutbox.id != item.id,
+            TransactionalOutbox.status.in_(
+                [DeliveryStatus.PENDING, DeliveryStatus.LEASED, DeliveryStatus.AMBIGUOUS]
+            ),
+            TelegramIntakeMessage.chat_id == intake.chat_id,
+            TelegramIntakeMessage.message_thread_id == intake.message_thread_id,
+            TelegramIntakeMessage.message_id < intake.message_id,
+        )
+        .limit(1)
+    )
+    active = await session.scalar(
+        select(Task.id)
+        .where(
+            Task.task_type == DISCUSSION_INTERNAL_TASK_TYPE,
+            Task.task_draft["discussion_session_id"].as_string() == str(session_id),
+            Task.status.not_in((*USER_TERMINAL_TASK_STATUSES, TaskStatus.QUOTA_EXHAUSTED)),
+        )
+        .limit(1)
+    )
+    if unfinished is not None or active is not None:
+        raise DiscussionContextChanged
+
+
+async def _chat_tasks(
+    session: AsyncSession,
+    item: TransactionalOutbox,
+    intake: TelegramIntakeMessage,
+    project_id: str,
+) -> tuple[tuple[Task, ...], Task | None]:
+    """Recent topic tasks, with the replied-to task kept in view."""
+    scope = (
+        Task.project_id == project_id,
+        Task.user_id == intake.user_id,
+        Task.source_chat_id == intake.chat_id,
+        Task.source_thread_id == intake.message_thread_id,
+        Task.task_type != DISCUSSION_INTERNAL_TASK_TYPE,
+    )
+    tasks = tuple(
+        (
+            await session.scalars(
+                select(Task).where(*scope).order_by(Task.created_at.desc()).limit(20)
+            )
+        ).all()
+    )
+    reply_task = None
+    reply_message_id = item.payload.get("reply_to_message_id")
+    if isinstance(reply_message_id, int):
+        reply_task = await session.scalar(
+            select(Task)
+            .join(TelegramMessageLink, TelegramMessageLink.task_id == Task.id)
+            .where(
+                *scope,
+                TelegramMessageLink.chat_id == intake.chat_id,
+                TelegramMessageLink.message_id == reply_message_id,
+            )
+        )
+    if reply_task is not None and reply_task not in tasks:
+        tasks = (reply_task, *tasks[:19])
+    return tasks, reply_task
+
+
+def _discussion_context(prepared: dict[str, Any], prior: MemoryPack) -> str:
+    return json.dumps(
+        {
+            **(
+                {
+                    "attached_documents": [
+                        {k: v for k, v in d.items() if k not in {"content_uri", "bytes"}}
+                        for d in prepared["documents"]
+                    ]
+                }
+                if prepared["documents"]
+                else {}
+            ),
+            "summary": prior.summary.body if prior.summary is not None else None,
+            "accepted_decisions": [d.statement for d in prior.decisions],
+            "turns": [
+                {
+                    "role": t.role.value,
+                    "content": t.chat_text,
+                    "document_context": t.document_context,
+                }
+                for t in prior.turns
+            ],
+            "bounded": prior.raw_turns_truncated,
+            "recalled_memory": [
+                {"id": str(m.id), "text": m.text, "status": m.status} for m in prior.recalled
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+
+async def _freeze_chat_work_context(
+    session: AsyncSession,
+    scope: _ChatScope,
+    decision: _ChatDecision,
+    prepared: dict[str, Any],
+    *,
+    prior: MemoryPack,
+    user_turn_id: uuid.UUID,
+) -> tuple[ChatWorkContext | None, str | None]:
+    """Freeze conversation context for work; a failure explains why nothing runs."""
+    if not (
+        decision.work
+        and not decision.result.draft.needs_clarification
+        and decision.receipt.get("selected_choices", {}).get("target") == "conversation_context"
+    ):
+        return None, None
+    try:
+        work_context = await freeze_work_context(
+            session,
+            prior=prior,
+            source_turn_id=user_turn_id,
+            project_id=scope.project_id,
+            current_document_text_chars=sum(len(d["text"]) for d in prepared["documents"]),
+        )
+    except ChatContextError as error:
+        context_failure = (
+            "В этом обсуждении пока нет контекста для реализации. "  # noqa: RUF001
+            "Уточни, что нужно сделать; ничего не запущено."
+            if error.category == "chat_work_context_missing"
+            else context_failure_text(error.category)
+        )
+        source_turn = await session.get(ConversationTurn, user_turn_id)
+        assert source_turn is not None
+        source_turn.should_create_task = False
+        return None, context_failure
+    return work_context, None
+
+
+def _continues_task(decision: _ChatDecision, context_failure: str | None) -> bool:
+    draft, receipt = decision.result.draft, decision.receipt
+    return (
+        draft.action is TaskAction.CONTINUE_TASK
+        and not draft.needs_clarification
+        and context_failure is None
+    ) or (
+        decision.effect is IntakeEffect.CONTROL_REQUEST
+        and receipt.get("target_id") is not None
+        and not receipt.get("abstain")
+    )
+
+
+def _needs_chat_clarification(decision: _ChatDecision, context_failure: str | None) -> bool:
+    draft = decision.result.draft
+    return (
+        context_failure is not None
+        or draft.needs_clarification
+        or decision.effect in {IntakeEffect.MIXED, IntakeEffect.CONTROL_REQUEST}
+        or draft.action is TaskAction.CONTINUE_TASK
+    )
+
+
+async def _send_task_controls(
+    session: AsyncSession, intake: TelegramIntakeMessage, decision: _ChatDecision
+) -> None:
+    receipt = decision.receipt
+    target_id = decision.result.draft.referenced_task_id
+    if target_id is None and isinstance(receipt.get("target_id"), str):
+        target_id = uuid.UUID(receipt["target_id"])
+    target = await session.get(Task, target_id) if target_id is not None else None
+    sent = target is not None and await enqueue_task_control_snapshot(
+        session,
+        task=target,
+        chat_id=intake.chat_id,
+        thread_id=intake.message_thread_id,
+        user_id=intake.user_id,
+        key=f"chat:controls:{intake.id}",
+    )
+    if not sent:
+        await enqueue_chat_notice(
+            session,
+            chat_id=intake.chat_id,
+            thread_id=intake.message_thread_id,
+            key=f"chat:clarify:{intake.id}",
+            text=(
+                "Не удалось подготовить безопасное продолжение задачи в этом топике. "  # noqa: RUF001
+                "Ничего не запущено."
+            ),
+        )
 
 
 def _required_string(payload: dict[str, object], key: str) -> str:

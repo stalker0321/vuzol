@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
@@ -251,6 +251,14 @@ class _Response(BaseModel):
     ] = Field(default_factory=list, max_length=8)
 
 
+# Command names a lead decision may carry, read from the response contract itself.
+LEAD_DECISION_COMMANDS = frozenset(
+    name
+    for command in get_args(get_args(_Response.model_fields["commands"].annotation)[0])
+    for name in get_args(command.model_fields["name"].annotation)
+)
+
+
 def parse_lead_response(payload: object) -> LeadDecision:
     """Validate a provider object. An invalid object is not a plan."""
 
@@ -441,15 +449,7 @@ class ProviderLeadModel:
             )
 
     def _final_request(self, request: ProviderRequest) -> ProviderRequest:
-        return request.model_copy(
-            update={
-                "original_input": (request.original_input or "")
-                + "\nRead limit reached: decide now. "
-                "Return a final decision; tools are disallowed.",
-                "output_json_schema": decision_schema(tools_allowed=False),
-                "task_draft": {**request.task_draft, "lead_tools_exhausted": True},
-            }
-        )
+        return final_request(request)
 
     def _nudge_request(
         self, request: ProviderRequest, root_id: uuid.UUID, round: int
@@ -471,31 +471,54 @@ class ProviderLeadModel:
         )
 
     def _prepare(self, request: ProviderRequest) -> ProviderRequest:
-        context_bytes = sum(len(item.content.encode()) for item in request.context)
-        input_tokens = (
-            len((request.original_input or "").encode()) + context_bytes + 2
-        ) // 3 + 1500
-        output_tokens = min(
-            self._profile.output_limit or self._limits.provider_call_output_tokens,
-            self._limits.provider_call_output_tokens,
-            2000,
+        return prepare_request(
+            request, self._profile, self._limits, timeout_seconds=self._timeout_seconds
         )
-        if (
-            input_tokens > self._limits.provider_call_input_tokens
-            or input_tokens + output_tokens
-            > (
-                self._profile.context_limit
-                or self._limits.provider_call_input_tokens + output_tokens
-            )
-        ):
-            raise LeadModelUnavailable("lead_context_limit")
-        return request.model_copy(
-            update={
-                "max_input_tokens": input_tokens,
-                "max_output_tokens": output_tokens,
-                "timeout_seconds": self._timeout_seconds,
-            }
-        )
+
+
+def final_request(request: ProviderRequest) -> ProviderRequest:
+    """The no-tools request a lead must answer with a final decision."""
+    return request.model_copy(
+        update={
+            "original_input": (request.original_input or "") + "\nRead limit reached: decide now. "
+            "Return a final decision; tools are disallowed.",
+            "output_json_schema": decision_schema(tools_allowed=False),
+            "task_draft": {**request.task_draft, "lead_tools_exhausted": True},
+        }
+    )
+
+
+def prepare_request(
+    request: ProviderRequest,
+    profile: ProviderProfileConfig,
+    limits: HardLimits,
+    *,
+    timeout_seconds: int,
+) -> ProviderRequest:
+    """Bound one lead call by the profile and hard limits."""
+    context_bytes = sum(len(item.content.encode()) for item in request.context)
+    input_tokens = (len((request.original_input or "").encode()) + context_bytes + 2) // 3 + 1500
+    output_tokens = min(
+        profile.output_limit or limits.provider_call_output_tokens,
+        limits.provider_call_output_tokens,
+        2000,
+    )
+    if input_tokens > limits.provider_call_input_tokens or input_tokens + output_tokens > (
+        profile.context_limit or limits.provider_call_input_tokens + output_tokens
+    ):
+        raise LeadModelUnavailable("lead_context_limit")
+    return request.model_copy(
+        update={
+            "max_input_tokens": input_tokens,
+            "max_output_tokens": output_tokens,
+            "timeout_seconds": timeout_seconds,
+        }
+    )
+
+
+def lead_request(snapshot: LeadSnapshot, invocation_id: uuid.UUID) -> ProviderRequest:
+    """The production first-round lead request for one snapshot."""
+    return _request(snapshot, invocation_id)
 
 
 _NUDGE = (

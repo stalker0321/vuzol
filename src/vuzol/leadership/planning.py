@@ -279,12 +279,8 @@ async def generate_plan(
             )
         if result.finish_reason in {"length", "max_tokens", "incomplete"}:
             raise LeadModelUnavailable("planner_output_truncated")
-        parsed = _PlanPayload.model_validate(result.structured_output).model_dump()
         data = request.task_draft
-        parsed["plan"]["items"] = data["immutable_prefix"] + parsed["plan"]["items"]
-        from vuzol.leadership.service import plan_draft_from_payload
-
-        plan_draft_from_payload(parsed)
+        parsed = parse_plan_response(result.structured_output, data["immutable_prefix"])
         return outcome_decision(
             snapshot,
             {
@@ -319,6 +315,32 @@ async def generate_plan(
         )
 
 
+def parse_plan_response(payload: object, immutable_prefix: list[dict[str, Any]]) -> dict[str, Any]:
+    """Validate planner output; raises ValueError or DomainError. Invalid output is no plan."""
+    parsed = _PlanPayload.model_validate(payload).model_dump()
+    parsed["plan"]["items"] = immutable_prefix + parsed["plan"]["items"]
+    from vuzol.leadership.service import plan_draft_from_payload
+
+    plan_draft_from_payload(parsed)
+    return parsed
+
+
+def repo_context(commit: str, observed: dict[str, object]) -> tuple[ContextItem, ...]:
+    """A read_repo observation as bounded planner context items."""
+    encoded = json.dumps(observed, ensure_ascii=False)
+    # ContextItem is bounded independently of the aggregate token budget.
+    parts = [(offset, encoded[offset : offset + 19000]) for offset in range(0, len(encoded), 19000)]
+    return tuple(
+        ContextItem(
+            source="read_repo",
+            reference=f"{commit}:{offset}",
+            content=part,
+            content_hash=hashlib.sha256(part.encode()).hexdigest(),
+        )
+        for offset, part in parts
+    )
+
+
 async def _request(
     invocation_id: uuid.UUID,
     data: dict[str, Any],
@@ -327,22 +349,23 @@ async def _request(
     limits: HardLimits,
     timeout_seconds: int,
 ) -> ProviderRequest:
-    contents: list[ContextItem] = []
+    contents: tuple[ContextItem, ...] = ()
     if profile.launch_mode is not LaunchMode.CLI:
         assert repository is not None
         observed = await read_repo(repository, data["source_repo_commit"])
-        encoded = json.dumps(observed, ensure_ascii=False)
-        # ContextItem is bounded independently of the aggregate token budget.
-        for offset in range(0, len(encoded), 19000):
-            part = encoded[offset : offset + 19000]
-            contents.append(
-                ContextItem(
-                    source="read_repo",
-                    reference=f"{data['source_repo_commit']}:{offset}",
-                    content=part,
-                    content_hash=hashlib.sha256(part.encode()).hexdigest(),
-                )
-            )
+        contents = repo_context(data["source_repo_commit"], observed)
+    return planner_request(invocation_id, data, contents, profile, limits, timeout_seconds)
+
+
+def planner_request(
+    invocation_id: uuid.UUID,
+    data: dict[str, Any],
+    contents: tuple[ContextItem, ...],
+    profile: ProviderProfileConfig,
+    limits: HardLimits,
+    timeout_seconds: int,
+) -> ProviderRequest:
+    """The production planner request for prepared planning data and repository context."""
     prompt = (
         "Write concrete future task contracts for flash-model workers. "
         "Return only the plan object. "
@@ -400,7 +423,7 @@ async def _request(
         role=ProviderRole.PLANNER,
         original_input=prompt,
         task_draft=data,
-        context=tuple(contents),
+        context=contents,
         output_schema_name="managed_plan",
         output_schema_version=PROMPT_REVISION,
         output_json_schema=strict_response_schema(_PlanPayload),

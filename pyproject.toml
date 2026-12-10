@@ -46,6 +46,7 @@ vuzol-static-publisher = "vuzol.ops.static_publish:main"
 vuzol-static-publisher-worker = "vuzol.cli.static_publisher_worker:main"
 vuzol-task = "vuzol.cli.task:main"
 vuzol-health-report = "vuzol.cli.health_report:main"
+vuzol-lead-eval = "vuzol.cli.lead_eval:main"
 
 [dependency-groups]
 dev = [

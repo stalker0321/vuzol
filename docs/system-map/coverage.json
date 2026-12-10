@@ -473,6 +473,15 @@
       "scenario": "intake"
     },
     {
+      "id": "cli:vuzol-lead-eval",
+      "sources": [
+        "src/vuzol/cli/lead_eval.py:1"
+      ],
+      "producers": [],
+      "consumers": [],
+      "scenario": "goal"
+    },
+    {
       "id": "cli:vuzol-mcp",
       "sources": [
         "src/vuzol/cli/mcp.py:1"
@@ -629,7 +638,7 @@
       "id": "dynamic-outbox:src/vuzol/telegram/delivery.py:item.destination",
       "sources": [],
       "producers": [
-        "src/vuzol/telegram/delivery.py:2010"
+        "src/vuzol/telegram/delivery.py:2120"
       ],
       "consumers": [],
       "scenario": "delivery"
@@ -719,7 +728,7 @@
     {
       "id": "job:src/vuzol/cli/worker.py:_recovery_loop",
       "sources": [
-        "src/vuzol/cli/worker.py:324"
+        "src/vuzol/cli/worker.py:325"
       ],
       "producers": [],
       "consumers": [],
@@ -870,6 +879,15 @@
       "scenario": "intake"
     },
     {
+      "id": "module:vuzol.cli.lead_eval",
+      "sources": [
+        "src/vuzol/cli/lead_eval.py:42"
+      ],
+      "producers": [],
+      "consumers": [],
+      "scenario": "goal"
+    },
+    {
       "id": "module:vuzol.cli.mcp",
       "sources": [
         "src/vuzol/cli/mcp.py:7"
@@ -989,7 +1007,7 @@
     {
       "id": "module:vuzol.cli.worker",
       "sources": [
-        "src/vuzol/cli/worker.py:65"
+        "src/vuzol/cli/worker.py:66"
       ],
       "producers": [],
       "consumers": [],
@@ -1002,7 +1020,7 @@
         "src/vuzol/telegram/ingress.py:976"
       ],
       "consumers": [
-        "src/vuzol/interpretation/service.py:409"
+        "src/vuzol/interpretation/service.py:438"
       ],
       "scenario": "intake"
     },
@@ -1031,12 +1049,12 @@
       "id": "outbox:interpretation",
       "sources": [],
       "producers": [
-        "src/vuzol/interpretation/service.py:1617",
+        "src/vuzol/interpretation/service.py:1804",
         "src/vuzol/projects/naming.py:96",
         "src/vuzol/telegram/ingress.py:377"
       ],
       "consumers": [
-        "src/vuzol/interpretation/service.py:409"
+        "src/vuzol/interpretation/service.py:438"
       ],
       "scenario": "intake"
     },
@@ -1067,7 +1085,7 @@
         "src/vuzol/leadership/events.py:409",
         "src/vuzol/leadership/handoff.py:138",
         "src/vuzol/leadership/planning.py:121",
-        "src/vuzol/leadership/planning.py:504",
+        "src/vuzol/leadership/planning.py:527",
         "src/vuzol/leadership/quota_wait.py:114",
         "src/vuzol/leadership/task_queue.py:185",
         "src/vuzol/leadership/wakeups.py:52",
@@ -1126,9 +1144,9 @@
         "src/vuzol/discussion/handoff.py:149",
         "src/vuzol/discussion/sequencer.py:801",
         "src/vuzol/execution/artifact_production.py:331",
-        "src/vuzol/interpretation/service.py:1635",
-        "src/vuzol/interpretation/service.py:1425",
-        "src/vuzol/interpretation/service.py:1569",
+        "src/vuzol/interpretation/service.py:1822",
+        "src/vuzol/interpretation/service.py:1405",
+        "src/vuzol/interpretation/service.py:1549",
         "src/vuzol/leadership/worker.py:797",
         "src/vuzol/projects/naming.py:86",
         "src/vuzol/projects/naming.py:180",
@@ -1137,9 +1155,9 @@
         "src/vuzol/projects/provisioning.py:452",
         "src/vuzol/telegram/attention.py:103",
         "src/vuzol/telegram/controls.py:278",
-        "src/vuzol/telegram/delivery.py:221",
-        "src/vuzol/telegram/delivery.py:1001",
-        "src/vuzol/telegram/delivery.py:1870",
+        "src/vuzol/telegram/delivery.py:222",
+        "src/vuzol/telegram/delivery.py:1111",
+        "src/vuzol/telegram/delivery.py:1980",
         "src/vuzol/telegram/ingress.py:356",
         "src/vuzol/telegram/ingress.py:471",
         "src/vuzol/telegram/ingress.py:577",
@@ -1165,7 +1183,7 @@
         "src/vuzol/workflows/dispatch.py:340"
       ],
       "consumers": [
-        "src/vuzol/telegram/delivery.py:1637"
+        "src/vuzol/telegram/delivery.py:1747"
       ],
       "scenario": "delivery"
     },
@@ -1177,7 +1195,7 @@
         "src/vuzol/telegram/ingress.py:832"
       ],
       "consumers": [
-        "src/vuzol/interpretation/service.py:409"
+        "src/vuzol/interpretation/service.py:438"
       ],
       "scenario": "intake"
     },
@@ -1202,7 +1220,7 @@
         "src/vuzol/discussion/sequencer.py:773",
         "src/vuzol/discussion/service.py:1061",
         "src/vuzol/discussion/service.py:1194",
-        "src/vuzol/leadership/service.py:1348",
+        "src/vuzol/leadership/service.py:1491",
         "src/vuzol/leadership/worker.py:1237",
         "src/vuzol/telegram/controls.py:558",
         "src/vuzol/telegram/controls.py:670",
@@ -1218,7 +1236,7 @@
         "src/vuzol/workflows/corrective.py:59"
       ],
       "consumers": [
-        "src/vuzol/telegram/delivery.py:1637"
+        "src/vuzol/telegram/delivery.py:1747"
       ],
       "scenario": "delivery"
     },
@@ -1250,8 +1268,8 @@
       "producers": [
         "src/vuzol/discussion/sequencer.py:563",
         "src/vuzol/discussion/sequencer.py:735",
-        "src/vuzol/interpretation/service.py:1328",
-        "src/vuzol/interpretation/service.py:931"
+        "src/vuzol/interpretation/service.py:904",
+        "src/vuzol/interpretation/service.py:1308"
       ],
       "consumers": [
         "src/vuzol/workflows/dispatch.py:70"

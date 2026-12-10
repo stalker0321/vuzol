@@ -12,6 +12,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from vuzol.storage.errors import DomainError as DomainError
 from vuzol.storage.types import EstimatedComplexity, RiskLevel, WorkPackageStatus
 
 _SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -57,14 +58,6 @@ class PackageControlAction(StrEnum):
     RESTART_PACKAGE = "restart_package"
     REQUEST_REPLAN = "request_replan"
     APPROVE_ITEM = "approve_item"
-
-
-class DomainError(RuntimeError):
-    """Stable, fail-closed domain rejection suitable for application mapping."""
-
-    def __init__(self, code: str, message: str | None = None) -> None:
-        self.code = code
-        super().__init__(message or code)
 
 
 class ComponentKind(StrEnum):

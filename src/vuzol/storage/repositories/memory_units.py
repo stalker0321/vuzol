@@ -11,18 +11,21 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from vuzol.storage.memory_policy import (
+    RECALLABLE_STATUSES,
+    RecallQuery,
+    check_status_transition,
+    clamp_recall_limit,
+)
 from vuzol.storage.models import MemoryUnit, ProjectProvisioning
 from vuzol.storage.types import MemoryScope, MemoryUnitStatus
-
-if TYPE_CHECKING:  # pragma: no cover
-    from vuzol.discussion.memory_units import RecallQuery
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,8 +258,6 @@ class MemoryUnitRepository:
     ) -> tuple[MemoryUnit, ...]:
         """Live (recallable) units sharing one supersession chain key."""
 
-        from vuzol.discussion.memory_units import RECALLABLE_STATUSES
-
         statement = select(MemoryUnit).where(
             MemoryUnit.project_id == project_id,
             MemoryUnit.session_id == session_id,
@@ -269,8 +270,6 @@ class MemoryUnitRepository:
     async def mark_superseded(
         self, unit: MemoryUnit, *, superseded_by: uuid.UUID, superseded_at: datetime
     ) -> None:
-        from vuzol.discussion.memory_units import check_status_transition
-
         check_status_transition(source=unit.status, target=MemoryUnitStatus.SUPERSEDED)
         unit.status = MemoryUnitStatus.SUPERSEDED
         unit.superseded_by = superseded_by
@@ -288,8 +287,6 @@ class MemoryUnitRepository:
     ) -> None:
         """Retract or tombstone a unit; the row and provenance survive."""
 
-        from vuzol.discussion.memory_units import check_status_transition
-
         check_status_transition(source=unit.status, target=status)
         unit.status = status
         if text is not None:
@@ -303,8 +300,6 @@ class MemoryUnitRepository:
     async def recall(self, query: RecallQuery) -> tuple[MemoryUnit, ...]:
         """Bounded recall over active statuses only (retracted/superseded/
         tombstoned/hypothesis rows are never returned)."""
-
-        from vuzol.discussion.memory_units import RECALLABLE_STATUSES, clamp_recall_limit
 
         conditions: list[Any] = [
             MemoryUnit.status.in_(tuple(member.value for member in RECALLABLE_STATUSES)),
@@ -406,8 +401,6 @@ class MemoryUnitRepository:
 
     async def active_units_for_decision(self, decision_id: uuid.UUID) -> tuple[MemoryUnit, ...]:
         """Live units derived from one accepted decision (retraction fan-out)."""
-
-        from vuzol.discussion.memory_units import RECALLABLE_STATUSES
 
         statement = select(MemoryUnit).where(
             MemoryUnit.source_decision_id == decision_id,

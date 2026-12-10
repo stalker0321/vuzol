@@ -7,7 +7,7 @@ from sqlalchemy import CursorResult, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.config.settings import Settings
-from vuzol.ops.disk_pressure import (
+from vuzol.storage.disk_pressure import (
     FreeSpaceProbe,
     assess_heavy_claim_gate,
     report_claim_disk_pressure_deferred,

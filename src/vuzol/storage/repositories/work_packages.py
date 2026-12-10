@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, cast
+from typing import Protocol, cast
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vuzol.storage.errors import DomainError
 from vuzol.storage.models import (
     EditSession,
     MaterializationLink,
@@ -21,8 +22,13 @@ from vuzol.storage.models import (
 )
 from vuzol.storage.types import EditSessionStatus, WorkPackageStatus
 
-if TYPE_CHECKING:
-    from vuzol.discussion.domain import PlanItemDraft
+
+class PlanItemIdentity(Protocol):
+    @property
+    def item_id(self) -> uuid.UUID | None: ...
+
+    @property
+    def local_id(self) -> str | None: ...
 
 
 class WorkPackageRepository:
@@ -79,7 +85,7 @@ class WorkPackageRepository:
         return item.id
 
     async def resolve_item_identities(
-        self, package_id: uuid.UUID, items: Sequence[PlanItemDraft]
+        self, package_id: uuid.UUID, items: Sequence[PlanItemIdentity]
     ) -> tuple[uuid.UUID, ...]:
         """Resolve stable IDs, reusing an explicit UUID or package-local slug when present."""
         resolved: list[uuid.UUID] = []
@@ -104,8 +110,6 @@ class WorkPackageRepository:
                     )
                 )
             if row is not None and local_id is not None and row.local_id != local_id:
-                from vuzol.discussion.domain import DomainError
-
                 raise DomainError("revision_conflict", "local_id cannot rename a stable item")
             if row is None:
                 row = WorkItemDraft(work_package_id=package_id, local_id=local_id)

@@ -2,6 +2,7 @@
 
 import asyncio
 import uuid
+from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -313,250 +314,32 @@ async def _prepare_delivery(
     artifacts: ArtifactStore | None = None,
     project_lead_enabled: bool = False,
 ) -> PreparedDelivery:
-    if item.payload.get("role") == "attention":
+    role = item.payload.get("role")
+    if role == "attention":
         return await _prepare_attention(session, item, topics, projects)
     if getattr(item, "destination", "telegram") == WORK_PACKAGE_PROJECTION_DESTINATION:
         return await _prepare_work_package_projection(session, item)
-    if (
-        item.operation_type == "edit_reply_markup"
-        and item.payload.get("role") == "think_handoff_confirmation"
-    ):
-        return PreparedDelivery(
-            DeliveryAction.EDIT_REPLY_MARKUP,
-            chat_id=int(item.payload["chat_id"]),
-            thread_id=int(item.payload["message_thread_id"]),
-            message_id=int(item.payload["message_id"]),
-            callback_buttons=tuple(
-                tuple((str(label), str(data)) for label, data in row)
-                for row in item.payload["callback_buttons"]
-            ),
-        )
+    if item.operation_type == "edit_reply_markup" and role == "think_handoff_confirmation":
+        return _prepare_think_handoff_markup(item)
     if item.operation_type not in {"send_message", "delete_message"}:
         raise PermanentDeliveryError("unsupported_telegram_operation")
-    if item.payload.get("role") == "task_result_archive":
-        artifact = await session.get(Artifact, item.linked_entity_id)
-        task = None if artifact is None else await session.get(Task, artifact.task_id)
-        worktree = (
-            None
-            if artifact is None
-            else await session.scalar(
-                select(Worktree).where(
-                    Worktree.task_id == artifact.task_id, Worktree.run_id == artifact.run_id
-                )
-            )
-        )
-        if (
-            artifacts is None
-            or item.linked_entity_type != "artifact"
-            or artifact is None
-            or artifact.artifact_type != "candidate_source_archive"
-            or artifact.media_type != "application/zip"
-            or artifact.storage_state is not ArtifactStorageState.AVAILABLE
-            or task is None
-            or task.ingress_source != "chat_work"
-            or task.source_chat_id is None
-            or task.source_thread_id is None
-            or str(task.id) != item.payload.get("task_id")
-            or worktree is None
-            or worktree.result_commit != item.payload.get("source_commit")
-        ):
-            raise PermanentDeliveryError("candidate_archive_binding_invalid")
-        try:
-            content = artifacts.read_verified(artifact.content_uri, artifact.content_hash)
-            if len(content) != artifact.size_bytes or len(content) > artifacts.max_bytes:
-                raise ArtifactError("candidate archive size differs")
-        except (ArtifactError, PathViolation, OSError):
-            raise PermanentDeliveryError("candidate_archive_bytes_invalid") from None
-        return PreparedDelivery(
-            DeliveryAction.SEND_DOCUMENT,
-            chat_id=task.source_chat_id,
-            thread_id=task.source_thread_id,
-            task_id=task.id,
-            run_id=artifact.run_id,
-            step_id=artifact.step_id,
-            message_role="task_result_archive",
-            html="Сделано: подготовлен кандидат сайта после независимых проверок и ревью.",
-            document_content=content,
-            document_filename=f"candidate-{task.public_task_number or task.id}.zip",
-        )
-    if (
-        item.operation_type == "delete_message"
-        and item.payload.get("role") == "user_command_delete"
-    ):
-        try:
-            chat_id = int(item.payload["chat_id"])
-            message_id = int(item.payload["message_id"])
-        except (KeyError, TypeError, ValueError) as error:
-            raise PermanentDeliveryError("invalid_command_delete_payload") from error
-        thread_id = item.payload.get("message_thread_id")
-        return PreparedDelivery(
-            DeliveryAction.DELETE_MESSAGE,
-            chat_id=chat_id,
-            thread_id=int(thread_id) if thread_id is not None else None,
-            message_id=message_id,
-        )
-    if item.payload.get("role") == HELP_CARD_ROLE:
-        try:
-            chat_id = int(item.payload["chat_id"])
-            thread_id = int(item.payload["message_thread_id"])
-            topic_kind = TopicKind(str(item.payload["topic_kind"]))
-        except (KeyError, TypeError, ValueError) as error:
-            raise PermanentDeliveryError("invalid_help_payload") from error
-        return PreparedDelivery(
-            DeliveryAction.SEND_HELP,
-            chat_id=chat_id,
-            thread_id=thread_id,
-            html=build_help_card(topic_kind),
-            message_role=HELP_CARD_ROLE,
-        )
-    if item.payload.get("role") == "chat_failure":
-        from vuzol.discussion.chat_recovery import failure_role
-
-        task = await session.get(Task, item.linked_entity_id)
-        if task is None or task.task_type != "discussion_agent_internal":
-            raise PermanentDeliveryError("chat_failure_target_invalid")
-        return PreparedDelivery(
-            DeliveryAction.SEND_DISCUSSION_REPLY,
-            chat_id=int(item.payload["chat_id"]),
-            thread_id=int(item.payload["message_thread_id"]),
-            html=str(item.payload["html"]),
-            task_id=task.id,
-            message_role=failure_role(task.id),
-            callback_buttons=((("Ещё раз", f"v1:chat_retry:{task.id}"),),)
-            if item.payload.get("retry_allowed")
-            else (),
-        )
-    if item.payload.get("role") == "task_control_snapshot":
-        task = await session.get(Task, item.linked_entity_id)
-        if (
-            task is None
-            or task.source_chat_id is None
-            or task.source_thread_id is None
-            or (task.user_id, task.source_chat_id, task.source_thread_id)
-            != (
-                item.payload.get("user_id"),
-                item.payload.get("chat_id"),
-                item.payload.get("message_thread_id"),
-            )
-        ):
-            raise PermanentDeliveryError("task_control_snapshot_scope_mismatch")
-        card = await build_status_card(session, task.id)
-        return PreparedDelivery(
-            DeliveryAction.SEND_STATUS,
-            chat_id=task.source_chat_id,
-            thread_id=task.source_thread_id,
-            html=TASK_CONTROL_SNAPSHOT_NOTE + card.html,
-            task_id=task.id,
-            revision=card.revision,
-            buttons=card.buttons,
-            approval_id=card.approval_id,
-            callback_buttons=card.callback_buttons,
-            message_role="task_control_snapshot",
-            work_package_id=card.work_package_id,
-            plan_revision_id=card.plan_revision_id,
-            control_status_generation=card.control_status_generation,
-        )
-    if item.payload.get("role") in {
-        "project_import_prompt",
-        "project_source_confirmation",
-        "chat_notice",
-    }:
-        try:
-            chat_id = int(item.payload["chat_id"])
-            thread_id = int(item.payload["message_thread_id"])
-            html_body = str(item.payload["html"])
-        except (KeyError, TypeError, ValueError) as error:
-            raise PermanentDeliveryError("invalid_project_import_prompt") from error
-        parts: tuple[tuple[str, str], ...] = ()
-        part_index = 0
-        fallback = None
-        if item.payload.get("role") == "chat_notice" and "reply_parts" in item.payload:
-            parts = _stored_message_parts(item.payload["reply_parts"], "chat_notice_part_invalid")
-            part_index = item.payload.get("reply_part_index", 0)
-            if type(part_index) is not int or not 0 <= part_index < len(parts):
-                raise PermanentDeliveryError("chat_notice_part_invalid")
-            html_body, fallback = parts[part_index]
-        projection_role = item.payload.get("projection_role")
-        link = None
-        notice_revision = int(item.payload.get("revision", 0))
-        if projection_role and projection_role.startswith(("ls:", "la:", "lf:", "lm:")):
-            # Earlier versions must finish before another worker edits/sends this projection.
-            earlier = await session.scalar(
-                select(TransactionalOutbox)
-                .where(
-                    TransactionalOutbox.destination == "telegram",
-                    TransactionalOutbox.payload["projection_role"].astext == projection_role,
-                    TransactionalOutbox.payload["chat_id"].astext == str(chat_id),
-                    TransactionalOutbox.payload["message_thread_id"].astext == str(thread_id),
-                    TransactionalOutbox.payload["revision"].as_integer() < notice_revision,
-                    TransactionalOutbox.status.in_(
-                        (
-                            DeliveryStatus.PENDING,
-                            DeliveryStatus.LEASED,
-                            DeliveryStatus.AMBIGUOUS,
-                        )
-                    ),
-                )
-                .limit(1)
-            )
-            if earlier is not None:
-                if earlier.status == DeliveryStatus.AMBIGUOUS:
-                    raise PermanentDeliveryError("lead_projection_ambiguous")
-                # Backpressure must not spend the retry budget while another sender is working.
-                raise RetryAfter(1)
-            link = await session.scalar(
-                select(TelegramMessageLink)
-                .where(
-                    TelegramMessageLink.chat_id == chat_id,
-                    TelegramMessageLink.message_thread_id == thread_id,
-                    TelegramMessageLink.message_role == projection_role,
-                )
-                .order_by(TelegramMessageLink.projection_revision.desc())
-                .limit(1)
-            )
-            if link is not None and link.projection_revision >= notice_revision:
-                return PreparedDelivery(DeliveryAction.NOOP, chat_id=0, thread_id=None)
-        return PreparedDelivery(
-            (DeliveryAction.EDIT_STATUS if link else DeliveryAction.SEND_STATUS)
-            if projection_role
-            else DeliveryAction.SEND_HELP,
-            chat_id=chat_id,
-            thread_id=thread_id,
-            html=html_body,
-            message_id=link.message_id if link else None,
-            link_id=link.id if link else None,
-            revision=notice_revision,
-            callback_buttons=tuple(
-                tuple((str(label), str(data)) for label, data in row)
-                for row in item.payload.get("callback_buttons", ())
-            ),
-            message_role=projection_role or str(item.payload["role"]),
-            fallback_html=fallback,
-            discussion_parts=parts,
-            discussion_part_index=part_index,
-        )
-    if item.payload.get("role") in {PROJECT_MODEL_PICKER_ROLE, PROJECT_MODEL_CONFIRM_ROLE}:
+    if role == "task_result_archive":
+        return await _prepare_task_result_archive(session, item, artifacts)
+    if item.operation_type == "delete_message" and role == "user_command_delete":
+        return _prepare_command_delete(item)
+    if role == HELP_CARD_ROLE:
+        return _prepare_help_card(item)
+    if role == "chat_failure":
+        return await _prepare_chat_failure(session, item)
+    if role == "task_control_snapshot":
+        return await _prepare_task_control_snapshot(session, item)
+    if role in _NOTICE_ROLES:
+        return await _prepare_notice(session, item)
+    if role in {PROJECT_MODEL_PICKER_ROLE, PROJECT_MODEL_CONFIRM_ROLE}:
         return _prepare_project_model_message(item)
-    if item.payload.get("role") == "secret_ingress":
-        try:
-            chat_id = int(item.payload["chat_id"])
-            thread_id = int(item.payload["message_thread_id"])
-            html_body = str(item.payload["html"])
-            raw_buttons = item.payload["callback_buttons"]
-            buttons = tuple(
-                tuple((str(label), str(data)) for label, data in row) for row in raw_buttons
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise PermanentDeliveryError("invalid_secret_ingress_payload") from error
-        return PreparedDelivery(
-            DeliveryAction.SEND_STATUS,
-            chat_id=chat_id,
-            thread_id=thread_id,
-            html=html_body,
-            message_role="secret_ingress",
-            callback_buttons=buttons,
-        )
-    if item.payload.get("role") == PROJECT_STATUS_DASHBOARD_ROLE:
+    if role == "secret_ingress":
+        return _prepare_secret_ingress(item)
+    if role == PROJECT_STATUS_DASHBOARD_ROLE:
         return await _prepare_project_status_dashboard(
             session,
             item,
@@ -565,9 +348,9 @@ async def _prepare_delivery(
             profiles=profiles,
             rich_messages=rich_messages,
         )
-    if item.payload.get("role") == TASK_HISTORY_ROLE:
+    if role == TASK_HISTORY_ROLE:
         return await _prepare_task_history_report(session, item, topics=topics, projects=projects)
-    if item.payload.get("role") == ORCHESTRATION_TRACE_ROLE:
+    if role == ORCHESTRATION_TRACE_ROLE:
         return await _prepare_orchestration_trace(
             session,
             item,
@@ -576,189 +359,516 @@ async def _prepare_delivery(
             trace_sample_percent=trace_sample_percent,
             trace_always_include_anomalies=trace_always_include_anomalies,
         )
-    if item.payload.get("role") == DISCUSSION_REPLY_DESTINATION:
+    if role == DISCUSSION_REPLY_DESTINATION:
         return await _prepare_discussion_reply(
             session, item, rich_messages=rich_messages, project_lead_enabled=project_lead_enabled
         )
-    if item.payload.get("role") == DISCUSSION_THINKING_ROLE:
+    if role == DISCUSSION_THINKING_ROLE:
         return await _prepare_discussion_thinking(session, item)
     if item.linked_entity_type == "project_naming":
-        naming = await session.get(ProjectNamingRequest, item.linked_entity_id)
-        if naming is None:
-            raise PermanentDeliveryError("project_naming_missing")
-        link = await session.scalar(
-            select(TelegramMessageLink).where(
-                TelegramMessageLink.task_id == naming.task_id,
-                TelegramMessageLink.message_role == "project_naming",
+        return await _prepare_project_naming(session, item)
+    if item.linked_entity_type == "project_provisioning":
+        return await _prepare_project_welcome(session, item)
+    return await _prepare_task_projection(session, item, topics)
+
+
+_NOTICE_ROLES = frozenset({"project_import_prompt", "project_source_confirmation", "chat_notice"})
+_LEAD_PROJECTION_PREFIXES = ("ls:", "la:", "lf:", "lm:")
+_TASK_PROJECTION_ROLES = frozenset({"intake_ack", "approval_card"})
+
+_CallbackRows = tuple[tuple[tuple[str, str], ...], ...]
+
+
+def _callback_rows(rows: Iterable[Iterable[Sequence[object]]]) -> _CallbackRows:
+    return tuple(tuple((str(label), str(data)) for label, data in row) for row in rows)
+
+
+def _prepare_think_handoff_markup(item: TransactionalOutbox) -> PreparedDelivery:
+    return PreparedDelivery(
+        DeliveryAction.EDIT_REPLY_MARKUP,
+        chat_id=int(item.payload["chat_id"]),
+        thread_id=int(item.payload["message_thread_id"]),
+        message_id=int(item.payload["message_id"]),
+        callback_buttons=_callback_rows(item.payload["callback_buttons"]),
+    )
+
+
+async def _prepare_task_result_archive(
+    session: AsyncSession, item: TransactionalOutbox, artifacts: ArtifactStore | None
+) -> PreparedDelivery:
+    artifact = await session.get(Artifact, item.linked_entity_id)
+    task = None if artifact is None else await session.get(Task, artifact.task_id)
+    worktree = (
+        None
+        if artifact is None
+        else await session.scalar(
+            select(Worktree).where(
+                Worktree.task_id == artifact.task_id, Worktree.run_id == artifact.run_id
             )
         )
-        if item.operation_type == "delete_message":
-            if link is None:
-                return PreparedDelivery(
-                    DeliveryAction.NOOP,
-                    chat_id=naming.chat_id,
-                    thread_id=naming.source_thread_id,
+    )
+    if (
+        artifacts is None
+        or item.linked_entity_type != "artifact"
+        or artifact is None
+        or artifact.artifact_type != "candidate_source_archive"
+        or artifact.media_type != "application/zip"
+        or artifact.storage_state is not ArtifactStorageState.AVAILABLE
+        or task is None
+        or task.ingress_source != "chat_work"
+        or task.source_chat_id is None
+        or task.source_thread_id is None
+        or str(task.id) != item.payload.get("task_id")
+        or worktree is None
+        or worktree.result_commit != item.payload.get("source_commit")
+    ):
+        raise PermanentDeliveryError("candidate_archive_binding_invalid")
+    try:
+        content = artifacts.read_verified(artifact.content_uri, artifact.content_hash)
+        if len(content) != artifact.size_bytes or len(content) > artifacts.max_bytes:
+            raise ArtifactError("candidate archive size differs")
+    except (ArtifactError, PathViolation, OSError):
+        raise PermanentDeliveryError("candidate_archive_bytes_invalid") from None
+    return PreparedDelivery(
+        DeliveryAction.SEND_DOCUMENT,
+        chat_id=task.source_chat_id,
+        thread_id=task.source_thread_id,
+        task_id=task.id,
+        run_id=artifact.run_id,
+        step_id=artifact.step_id,
+        message_role="task_result_archive",
+        html="Сделано: подготовлен кандидат сайта после независимых проверок и ревью.",
+        document_content=content,
+        document_filename=f"candidate-{task.public_task_number or task.id}.zip",
+    )
+
+
+def _prepare_command_delete(item: TransactionalOutbox) -> PreparedDelivery:
+    try:
+        chat_id = int(item.payload["chat_id"])
+        message_id = int(item.payload["message_id"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise PermanentDeliveryError("invalid_command_delete_payload") from error
+    thread_id = item.payload.get("message_thread_id")
+    return PreparedDelivery(
+        DeliveryAction.DELETE_MESSAGE,
+        chat_id=chat_id,
+        thread_id=int(thread_id) if thread_id is not None else None,
+        message_id=message_id,
+    )
+
+
+def _prepare_help_card(item: TransactionalOutbox) -> PreparedDelivery:
+    try:
+        chat_id = int(item.payload["chat_id"])
+        thread_id = int(item.payload["message_thread_id"])
+        topic_kind = TopicKind(str(item.payload["topic_kind"]))
+    except (KeyError, TypeError, ValueError) as error:
+        raise PermanentDeliveryError("invalid_help_payload") from error
+    return PreparedDelivery(
+        DeliveryAction.SEND_HELP,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        html=build_help_card(topic_kind),
+        message_role=HELP_CARD_ROLE,
+    )
+
+
+async def _prepare_chat_failure(
+    session: AsyncSession, item: TransactionalOutbox
+) -> PreparedDelivery:
+    from vuzol.discussion.chat_recovery import failure_role
+
+    task = await session.get(Task, item.linked_entity_id)
+    if task is None or task.task_type != "discussion_agent_internal":
+        raise PermanentDeliveryError("chat_failure_target_invalid")
+    return PreparedDelivery(
+        DeliveryAction.SEND_DISCUSSION_REPLY,
+        chat_id=int(item.payload["chat_id"]),
+        thread_id=int(item.payload["message_thread_id"]),
+        html=str(item.payload["html"]),
+        task_id=task.id,
+        message_role=failure_role(task.id),
+        callback_buttons=((("Ещё раз", f"v1:chat_retry:{task.id}"),),)
+        if item.payload.get("retry_allowed")
+        else (),
+    )
+
+
+async def _prepare_task_control_snapshot(
+    session: AsyncSession, item: TransactionalOutbox
+) -> PreparedDelivery:
+    task = await session.get(Task, item.linked_entity_id)
+    if (
+        task is None
+        or task.source_chat_id is None
+        or task.source_thread_id is None
+        or (task.user_id, task.source_chat_id, task.source_thread_id)
+        != (
+            item.payload.get("user_id"),
+            item.payload.get("chat_id"),
+            item.payload.get("message_thread_id"),
+        )
+    ):
+        raise PermanentDeliveryError("task_control_snapshot_scope_mismatch")
+    card = await build_status_card(session, task.id)
+    return PreparedDelivery(
+        DeliveryAction.SEND_STATUS,
+        chat_id=task.source_chat_id,
+        thread_id=task.source_thread_id,
+        html=TASK_CONTROL_SNAPSHOT_NOTE + card.html,
+        task_id=task.id,
+        revision=card.revision,
+        buttons=card.buttons,
+        approval_id=card.approval_id,
+        callback_buttons=card.callback_buttons,
+        message_role="task_control_snapshot",
+        work_package_id=card.work_package_id,
+        plan_revision_id=card.plan_revision_id,
+        control_status_generation=card.control_status_generation,
+    )
+
+
+async def _prepare_notice(session: AsyncSession, item: TransactionalOutbox) -> PreparedDelivery:
+    try:
+        chat_id = int(item.payload["chat_id"])
+        thread_id = int(item.payload["message_thread_id"])
+        html_body = str(item.payload["html"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise PermanentDeliveryError("invalid_project_import_prompt") from error
+    parts: tuple[tuple[str, str], ...] = ()
+    part_index = 0
+    fallback = None
+    if item.payload.get("role") == "chat_notice" and "reply_parts" in item.payload:
+        parts = _stored_message_parts(item.payload["reply_parts"], "chat_notice_part_invalid")
+        part_index = item.payload.get("reply_part_index", 0)
+        if type(part_index) is not int or not 0 <= part_index < len(parts):
+            raise PermanentDeliveryError("chat_notice_part_invalid")
+        html_body, fallback = parts[part_index]
+    projection_role = item.payload.get("projection_role")
+    link = None
+    notice_revision = int(item.payload.get("revision", 0))
+    if projection_role and projection_role.startswith(_LEAD_PROJECTION_PREFIXES):
+        link = await _lead_projection_link(
+            session, projection_role, chat_id, thread_id, notice_revision
+        )
+        if link is not None and link.projection_revision >= notice_revision:
+            return PreparedDelivery(DeliveryAction.NOOP, chat_id=0, thread_id=None)
+    return PreparedDelivery(
+        (DeliveryAction.EDIT_STATUS if link else DeliveryAction.SEND_STATUS)
+        if projection_role
+        else DeliveryAction.SEND_HELP,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        html=html_body,
+        message_id=link.message_id if link else None,
+        link_id=link.id if link else None,
+        revision=notice_revision,
+        callback_buttons=_callback_rows(item.payload.get("callback_buttons", ())),
+        message_role=projection_role or str(item.payload["role"]),
+        fallback_html=fallback,
+        discussion_parts=parts,
+        discussion_part_index=part_index,
+    )
+
+
+async def _lead_projection_link(
+    session: AsyncSession,
+    projection_role: str,
+    chat_id: int,
+    thread_id: int,
+    notice_revision: int,
+) -> TelegramMessageLink | None:
+    """Latest link of an ordered lead projection once earlier revisions settled."""
+    # Earlier versions must finish before another worker edits/sends this projection.
+    earlier = await session.scalar(
+        select(TransactionalOutbox)
+        .where(
+            TransactionalOutbox.destination == "telegram",
+            TransactionalOutbox.payload["projection_role"].astext == projection_role,
+            TransactionalOutbox.payload["chat_id"].astext == str(chat_id),
+            TransactionalOutbox.payload["message_thread_id"].astext == str(thread_id),
+            TransactionalOutbox.payload["revision"].as_integer() < notice_revision,
+            TransactionalOutbox.status.in_(
+                (
+                    DeliveryStatus.PENDING,
+                    DeliveryStatus.LEASED,
+                    DeliveryStatus.AMBIGUOUS,
                 )
-            return PreparedDelivery(
-                DeliveryAction.DELETE_MESSAGE,
-                chat_id=link.chat_id,
-                thread_id=link.message_thread_id,
-                link_id=link.id,
-                message_id=link.message_id,
-            )
-        revision = item.payload.get("revision")
-        if (
-            item.payload.get("role") != "project_name_options"
-            or revision != naming.revision
-            or naming.status.value != "pending"
-            or len(naming.options) != 9
-        ):
-            raise PermanentDeliveryError("invalid_project_naming_delivery")
-        if link is not None and link.projection_revision >= naming.revision:
+            ),
+        )
+        .limit(1)
+    )
+    if earlier is not None:
+        if earlier.status == DeliveryStatus.AMBIGUOUS:
+            raise PermanentDeliveryError("lead_projection_ambiguous")
+        # Backpressure must not spend the retry budget while another sender is working.
+        raise RetryAfter(1)
+    link: TelegramMessageLink | None = await session.scalar(
+        select(TelegramMessageLink)
+        .where(
+            TelegramMessageLink.chat_id == chat_id,
+            TelegramMessageLink.message_thread_id == thread_id,
+            TelegramMessageLink.message_role == projection_role,
+        )
+        .order_by(TelegramMessageLink.projection_revision.desc())
+        .limit(1)
+    )
+    return link
+
+
+def _prepare_secret_ingress(item: TransactionalOutbox) -> PreparedDelivery:
+    try:
+        chat_id = int(item.payload["chat_id"])
+        thread_id = int(item.payload["message_thread_id"])
+        html_body = str(item.payload["html"])
+        buttons = _callback_rows(item.payload["callback_buttons"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise PermanentDeliveryError("invalid_secret_ingress_payload") from error
+    return PreparedDelivery(
+        DeliveryAction.SEND_STATUS,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        html=html_body,
+        message_role="secret_ingress",
+        callback_buttons=buttons,
+    )
+
+
+async def _prepare_project_naming(
+    session: AsyncSession, item: TransactionalOutbox
+) -> PreparedDelivery:
+    naming = await session.get(ProjectNamingRequest, item.linked_entity_id)
+    if naming is None:
+        raise PermanentDeliveryError("project_naming_missing")
+    link = await session.scalar(
+        select(TelegramMessageLink).where(
+            TelegramMessageLink.task_id == naming.task_id,
+            TelegramMessageLink.message_role == "project_naming",
+        )
+    )
+    if item.operation_type == "delete_message":
+        if link is None:
             return PreparedDelivery(
                 DeliveryAction.NOOP,
                 chat_id=naming.chat_id,
                 thread_id=naming.source_thread_id,
             )
-        rows: list[tuple[tuple[str, str], ...]] = []
-        for offset in range(0, 9, 3):
-            rows.append(
-                tuple(
-                    (
-                        str(option["display_name"]),
-                        f"v1:pn:{naming.id.hex}:{naming.revision}:{index}",
-                    )
-                    for index, option in enumerate(
-                        naming.options[offset : offset + 3], start=offset
-                    )
-                )
-            )
-        rows.append((("Другие варианты", f"v1:pn:{naming.id.hex}:{naming.revision}:r"),))
-        html = (
-            "<b>Выберите название проекта</b>\n"
-            "Каждый вариант включает безопасное имя репозитория.\n\n"
-            f"{telegram_html(naming.description)}"
-        )
         return PreparedDelivery(
-            DeliveryAction.SEND_PROJECT_NAMES,
+            DeliveryAction.DELETE_MESSAGE,
+            chat_id=link.chat_id,
+            thread_id=link.message_thread_id,
+            link_id=link.id,
+            message_id=link.message_id,
+        )
+    revision = item.payload.get("revision")
+    if (
+        item.payload.get("role") != "project_name_options"
+        or revision != naming.revision
+        or naming.status.value != "pending"
+        or len(naming.options) != 9
+    ):
+        raise PermanentDeliveryError("invalid_project_naming_delivery")
+    if link is not None and link.projection_revision >= naming.revision:
+        return PreparedDelivery(
+            DeliveryAction.NOOP,
             chat_id=naming.chat_id,
             thread_id=naming.source_thread_id,
-            html=html,
-            task_id=naming.task_id,
-            revision=naming.revision,
-            message_role="project_naming",
-            callback_buttons=tuple(rows),
         )
-    if item.linked_entity_type == "project_provisioning":
-        if item.payload.get("role") != "project_created":
-            raise PermanentDeliveryError("invalid_project_delivery_payload")
-        provisioning = await session.get(ProjectProvisioning, item.linked_entity_id)
-        if provisioning is None or provisioning.topic_thread_id is None:
-            raise PermanentDeliveryError("project_provisioning_missing")
-        html = (
-            f"<b>{telegram_html(provisioning.display_name)}</b>\n"
-            f"Проект создан: <code>{telegram_html(provisioning.project_id)}</code>\n\n"
-            f"{telegram_html(provisioning.description)}"
+    rows = _project_name_rows(naming)
+    html = (
+        "<b>Выберите название проекта</b>\n"
+        "Каждый вариант включает безопасное имя репозитория.\n\n"
+        f"{telegram_html(naming.description)}"
+    )
+    return PreparedDelivery(
+        DeliveryAction.SEND_PROJECT_NAMES,
+        chat_id=naming.chat_id,
+        thread_id=naming.source_thread_id,
+        html=html,
+        task_id=naming.task_id,
+        revision=naming.revision,
+        message_role="project_naming",
+        callback_buttons=rows,
+    )
+
+
+def _project_name_rows(naming: ProjectNamingRequest) -> _CallbackRows:
+    rows: list[tuple[tuple[str, str], ...]] = []
+    for offset in range(0, 9, 3):
+        rows.append(
+            tuple(
+                (
+                    str(option["display_name"]),
+                    f"v1:pn:{naming.id.hex}:{naming.revision}:{index}",
+                )
+                for index, option in enumerate(naming.options[offset : offset + 3], start=offset)
+            )
         )
-        return PreparedDelivery(
-            DeliveryAction.SEND_PROJECT_WELCOME,
-            chat_id=provisioning.chat_id,
-            thread_id=provisioning.topic_thread_id,
-            html=html,
-            task_id=provisioning.task_id,
-            message_role="project_welcome",
-        )
+    rows.append((("Другие варианты", f"v1:pn:{naming.id.hex}:{naming.revision}:r"),))
+    return tuple(rows)
+
+
+async def _prepare_project_welcome(
+    session: AsyncSession, item: TransactionalOutbox
+) -> PreparedDelivery:
+    if item.payload.get("role") != "project_created":
+        raise PermanentDeliveryError("invalid_project_delivery_payload")
+    provisioning = await session.get(ProjectProvisioning, item.linked_entity_id)
+    if provisioning is None or provisioning.topic_thread_id is None:
+        raise PermanentDeliveryError("project_provisioning_missing")
+    html = (
+        f"<b>{telegram_html(provisioning.display_name)}</b>\n"
+        f"Проект создан: <code>{telegram_html(provisioning.project_id)}</code>\n\n"
+        f"{telegram_html(provisioning.description)}"
+    )
+    return PreparedDelivery(
+        DeliveryAction.SEND_PROJECT_WELCOME,
+        chat_id=provisioning.chat_id,
+        thread_id=provisioning.topic_thread_id,
+        html=html,
+        task_id=provisioning.task_id,
+        message_role="project_welcome",
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _TaskProjectionTarget:
+    intake: TelegramIntakeMessage | None
+    task_id: uuid.UUID | None
+    chat_id: int
+    thread_id: int
+
+
+async def _prepare_task_projection(
+    session: AsyncSession, item: TransactionalOutbox, topics: TopicRegistry | None
+) -> PreparedDelivery:
     role = item.payload.get("role")
-    intake: TelegramIntakeMessage | None = None
+    target = await _task_projection_target(session, item, role)
+    if await _task_projection_hidden(session, target.task_id, role):
+        return PreparedDelivery(
+            DeliveryAction.NOOP, chat_id=target.chat_id, thread_id=target.thread_id
+        )
+    if role == "semantic_clarification":
+        assert target.intake is not None
+        return await _prepare_semantic_clarification(session, item, target.intake)
+    if role == "clarification":
+        assert target.intake is not None
+        return await _prepare_candidate_clarification(session, target.intake)
+    if role not in _TASK_PROJECTION_ROLES or target.task_id is None:
+        raise PermanentDeliveryError("invalid_telegram_payload")
+    return await _prepare_task_card(session, role, target, target.task_id, topics)
+
+
+async def _task_projection_target(
+    session: AsyncSession, item: TransactionalOutbox, role: object
+) -> _TaskProjectionTarget:
     if item.linked_entity_type == "telegram_intake":
         intake = await session.get(TelegramIntakeMessage, item.linked_entity_id)
         if intake is None:
             raise PermanentDeliveryError("telegram_intake_missing")
-        task_id = intake.task_id
-        chat_id = intake.chat_id
-        thread_id = intake.message_thread_id
-    elif item.linked_entity_type == "task" and role in {"intake_ack", "approval_card"}:
+        return _TaskProjectionTarget(
+            intake, intake.task_id, intake.chat_id, intake.message_thread_id
+        )
+    if item.linked_entity_type == "task" and role in _TASK_PROJECTION_ROLES:
         task = await session.get(Task, item.linked_entity_id)
         if task is None or task.source_chat_id is None or task.source_thread_id is None:
             raise PermanentDeliveryError("telegram_task_projection_missing")
-        task_id = task.id
-        chat_id = task.source_chat_id
-        thread_id = task.source_thread_id
-    else:
-        raise PermanentDeliveryError("unsupported_telegram_operation")
+        return _TaskProjectionTarget(None, task.id, task.source_chat_id, task.source_thread_id)
+    raise PermanentDeliveryError("unsupported_telegram_operation")
+
+
+async def _task_projection_hidden(
+    session: AsyncSession, task_id: uuid.UUID | None, role: object
+) -> bool:
     projection_task = await session.get(Task, task_id) if task_id is not None else None
     if projection_task is not None and projection_task.task_type == "discussion_agent_internal":
-        return PreparedDelivery(DeliveryAction.NOOP, chat_id=chat_id, thread_id=thread_id)
-    if projection_task is not None and role in {"intake_ack", "approval_card"}:
-        managed_goal_id = await session.scalar(
-            select(WorkPackage.managed_goal_id)
-            .join(MaterializationLink, MaterializationLink.work_package_id == WorkPackage.id)
-            .where(MaterializationLink.task_id == projection_task.id)
-        )
-        if managed_goal_id is not None:
-            from vuzol.leadership.persistence import ManagedGoal, lead_accepts_results
+        return True
+    if projection_task is None or role not in _TASK_PROJECTION_ROLES:
+        return False
+    managed_goal_id = await session.scalar(
+        select(WorkPackage.managed_goal_id)
+        .join(MaterializationLink, MaterializationLink.work_package_id == WorkPackage.id)
+        .where(MaterializationLink.task_id == projection_task.id)
+    )
+    if managed_goal_id is None:
+        return False
+    from vuzol.leadership.persistence import ManagedGoal, lead_accepts_results
 
-            shown = await session.scalar(
-                select(TelegramMessageLink.id).where(
-                    TelegramMessageLink.task_id == projection_task.id,
-                    TelegramMessageLink.message_role == "task_status",
-                )
-            )
-            goal = await session.get(ManagedGoal, managed_goal_id)
-            delegated = goal is not None and await lead_accepts_results(session, goal)
-            # A lead task shows its card only for an owner result decision; once shown,
-            # the card follows the task so a decided result loses its buttons (pilot
-            # 2026-10-24). With acceptance delegated the lead decides each item and the
-            # owner the goal (pilot 2026-10-25), so there is no per-item card.
-            decision = projection_task.status == TaskStatus.WAITING_APPROVAL and not delegated
-            if role == "approval_card" and delegated:
-                return PreparedDelivery(DeliveryAction.NOOP, chat_id=chat_id, thread_id=thread_id)
-            if role == "intake_ack" and shown is None and not decision:
-                return PreparedDelivery(DeliveryAction.NOOP, chat_id=chat_id, thread_id=thread_id)
-    if role == "semantic_clarification":
-        assert intake is not None
-        raw_id = item.payload.get("interpretation_id")
-        try:
-            interpretation_id = uuid.UUID(str(raw_id))
-        except ValueError as error:
-            raise PermanentDeliveryError("invalid_interpretation_id") from error
-        interpretation = await session.get(Interpretation, interpretation_id)
-        if interpretation is None or interpretation.task_id != intake.task_id:
-            raise PermanentDeliveryError("interpretation_missing")
-        question = interpretation.task_draft.get("clarification_question")
-        title = interpretation.task_draft.get("normalized_title")
-        if not isinstance(question, str) or not question:
-            raise PermanentDeliveryError("clarification_question_missing")
-        html = f"<b>{telegram_html(title or 'Clarification required')}</b>\n"
-        html += telegram_html(question)
-        return PreparedDelivery(
-            DeliveryAction.SEND_CLARIFICATION,
-            chat_id=intake.chat_id,
-            thread_id=intake.message_thread_id,
-            html=html,
-            task_id=intake.task_id,
+    shown = await session.scalar(
+        select(TelegramMessageLink.id).where(
+            TelegramMessageLink.task_id == projection_task.id,
+            TelegramMessageLink.message_role == "task_status",
         )
-    if role == "clarification":
-        assert intake is not None
-        try:
-            candidate_ids = [uuid.UUID(value) for value in intake.ambiguous_task_ids]
-        except ValueError as error:
-            raise PermanentDeliveryError("invalid_candidate_task_id") from error
-        candidates = (await session.scalars(select(Task).where(Task.id.in_(candidate_ids)))).all()
-        summaries = [
-            f"• <code>{task.id}</code> — {telegram_html(task.original_text.strip()[:80])}"
-            for task in candidates
-        ]
-        html = "Multiple active tasks matched. Reply to the intended task status card:\n"
-        html += "\n".join(summaries) if summaries else "No active candidates remain."
-        return PreparedDelivery(
-            DeliveryAction.SEND_CLARIFICATION,
-            chat_id=intake.chat_id,
-            thread_id=intake.message_thread_id,
-            html=html,
-        )
-    if role not in {"intake_ack", "approval_card"} or task_id is None:
-        raise PermanentDeliveryError("invalid_telegram_payload")
+    )
+    goal = await session.get(ManagedGoal, managed_goal_id)
+    delegated = goal is not None and await lead_accepts_results(session, goal)
+    # A lead task shows its card only for an owner result decision; once shown,
+    # the card follows the task so a decided result loses its buttons (pilot
+    # 2026-10-24). With acceptance delegated the lead decides each item and the
+    # owner the goal (pilot 2026-10-25), so there is no per-item card.
+    decision = projection_task.status == TaskStatus.WAITING_APPROVAL and not delegated
+    if role == "approval_card" and delegated:
+        return True
+    return role == "intake_ack" and shown is None and not decision
+
+
+async def _prepare_semantic_clarification(
+    session: AsyncSession, item: TransactionalOutbox, intake: TelegramIntakeMessage
+) -> PreparedDelivery:
+    raw_id = item.payload.get("interpretation_id")
+    try:
+        interpretation_id = uuid.UUID(str(raw_id))
+    except ValueError as error:
+        raise PermanentDeliveryError("invalid_interpretation_id") from error
+    interpretation = await session.get(Interpretation, interpretation_id)
+    if interpretation is None or interpretation.task_id != intake.task_id:
+        raise PermanentDeliveryError("interpretation_missing")
+    question = interpretation.task_draft.get("clarification_question")
+    title = interpretation.task_draft.get("normalized_title")
+    if not isinstance(question, str) or not question:
+        raise PermanentDeliveryError("clarification_question_missing")
+    html = f"<b>{telegram_html(title or 'Clarification required')}</b>\n"
+    html += telegram_html(question)
+    return PreparedDelivery(
+        DeliveryAction.SEND_CLARIFICATION,
+        chat_id=intake.chat_id,
+        thread_id=intake.message_thread_id,
+        html=html,
+        task_id=intake.task_id,
+    )
+
+
+async def _prepare_candidate_clarification(
+    session: AsyncSession, intake: TelegramIntakeMessage
+) -> PreparedDelivery:
+    try:
+        candidate_ids = [uuid.UUID(value) for value in intake.ambiguous_task_ids]
+    except ValueError as error:
+        raise PermanentDeliveryError("invalid_candidate_task_id") from error
+    candidates = (await session.scalars(select(Task).where(Task.id.in_(candidate_ids)))).all()
+    summaries = [
+        f"• <code>{task.id}</code> — {telegram_html(task.original_text.strip()[:80])}"
+        for task in candidates
+    ]
+    html = "Multiple active tasks matched. Reply to the intended task status card:\n"
+    html += "\n".join(summaries) if summaries else "No active candidates remain."
+    return PreparedDelivery(
+        DeliveryAction.SEND_CLARIFICATION,
+        chat_id=intake.chat_id,
+        thread_id=intake.message_thread_id,
+        html=html,
+    )
+
+
+async def _prepare_task_card(
+    session: AsyncSession,
+    role: object,
+    target: _TaskProjectionTarget,
+    task_id: uuid.UUID,
+    topics: TopicRegistry | None,
+) -> PreparedDelivery:
+    chat_id, thread_id = target.chat_id, target.thread_id
     approval_projection = role == "approval_card"
     if approval_projection:
         card = await build_approval_card(session, task_id)

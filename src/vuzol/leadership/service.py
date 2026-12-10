@@ -81,6 +81,57 @@ class _Outcome:
     goal: ManagedGoal | None
 
 
+@dataclass(frozen=True, slots=True)
+class _CommandContext:
+    """One admitted command against a locked goal and its delegation."""
+
+    uow: UnitOfWork
+    session: AsyncSession
+    actor: Actor
+    name: LeadCommandName
+    command: LeadCommand
+    goal: ManagedGoal
+    delegation: GoalDelegation
+    claim: TurnClaim | None
+
+
+_PAUSED_ADMITTED = (
+    READ_COMMANDS
+    | MEMORY_COMMANDS
+    | QUEUE_COMMANDS
+    | {
+        LeadCommandName.REQUEST_PLAN,
+        LeadCommandName.REVISE_PLAN,
+        LeadCommandName.AMEND_GOAL,
+        LeadCommandName.CANCEL_TASK,
+        LeadCommandName.SET_WORK_LIMITS,
+        LeadCommandName.RESUME_GOAL,
+        LeadCommandName.CANCEL_GOAL,
+        LeadCommandName.CLOSE_GOAL,
+        LeadCommandName.REVOKE_DELEGATION,
+        LeadCommandName.ANSWER_PERMISSION,
+        LeadCommandName.REQUEST_PERMISSION,
+    }
+)
+_WORK_ADMISSION_COMMANDS = frozenset(
+    {
+        LeadCommandName.START_BATCH,
+        LeadCommandName.START_TASK,
+        LeadCommandName.REQUEST_PLAN,
+        LeadCommandName.REVISE_PLAN,
+        LeadCommandName.WAIT_FOR,
+    }
+)
+_OWNER_DECISION_COMMANDS = frozenset(
+    {
+        LeadCommandName.ACCEPT_CRITERION,
+        LeadCommandName.ACCEPT_UNCERTAINTY,
+        LeadCommandName.ADMIT_CEILING,
+        LeadCommandName.RECONCILE_COST,
+    }
+)
+
+
 class LeadershipCommandService:
     """Apply one command atomically with its receipt. No second entry point."""
 
@@ -304,520 +355,359 @@ class LeadershipCommandService:
             return await self._enable(uow, actor, command)
         if goal is None or delegation is None:
             return _Outcome(CommandStatus.DENIED, "goal_not_found", {}, None)
-        handoff = goal.constraints.get("restart_handoff")
-        if (
-            name is LeadCommandName.CANCEL_GOAL
-            and isinstance(handoff, dict)
-            and handoff.get("source_event_id") == command.payload.get("restart_from_event_id")
-        ):
-            return _Outcome(CommandStatus.DUPLICATE, "duplicate", handoff, goal)
-        if goal.lifecycle == "parked" and name not in READ_COMMANDS:
-            return _Outcome(CommandStatus.DENIED, "goal_parked", {}, goal)
-        if goal.lifecycle in _TERMINAL and name not in READ_COMMANDS:
-            return _Outcome(CommandStatus.DENIED, "goal_terminal", {}, goal)
-        if goal.constraints.get("pending_close") and name not in READ_COMMANDS | {
-            LeadCommandName.CLOSE_GOAL
-        }:
-            return _Outcome(CommandStatus.WAITING, "pending_close", {}, goal)
-        if goal.lifecycle == "paused" and name not in READ_COMMANDS | MEMORY_COMMANDS | (
-            QUEUE_COMMANDS
-        ) | {
-            LeadCommandName.REQUEST_PLAN,
-            LeadCommandName.REVISE_PLAN,
-            LeadCommandName.AMEND_GOAL,
-            LeadCommandName.CANCEL_TASK,
-            LeadCommandName.SET_WORK_LIMITS,
-            LeadCommandName.RESUME_GOAL,
-            LeadCommandName.CANCEL_GOAL,
-            LeadCommandName.CLOSE_GOAL,
-            LeadCommandName.REVOKE_DELEGATION,
-            LeadCommandName.ANSWER_PERMISSION,
-            LeadCommandName.REQUEST_PERMISSION,
-        }:
-            return _Outcome(CommandStatus.DENIED, "goal_paused", {}, goal)
-        if name in READ_COMMANDS:
-            body = await read_projection(uow.session, name, goal, delegation)
-            return _Outcome(CommandStatus.APPLIED, None, body, goal)
-        if name in VOCABULARY_COMMANDS:
-            from vuzol.leadership.vocabulary import apply_vocabulary_command
-
-            changed = await apply_vocabulary_command(uow.session, goal, command)
-            _bump(goal, actor)
-            return _Outcome(CommandStatus.APPLIED, None, {**changed, "version": goal.version}, goal)
-        if name in MEMORY_COMMANDS:
-            from vuzol.leadership.notebooks import apply_memory_command
-
-            note = await apply_memory_command(uow.session, goal, command)
-            _bump(goal, actor)
-            return _Outcome(
-                CommandStatus.APPLIED,
-                None,
-                {"note_id": str(note.id), "version": goal.version},
-                goal,
-            )
-        if name in QUEUE_COMMANDS:
-            from vuzol.leadership.task_queue import drop_queued_task, queue_task
-            from vuzol.storage.models import TransactionalOutbox
-
-            if name is LeadCommandName.QUEUE_TASK:
-                chosen = command.payload.get("source_event_id")
-                key = uuid.UUID(str(chosen)) if chosen else claim.wakeup_id if claim else None
-                source = await uow.session.get(TransactionalOutbox, key) if key else None
-                item, place = await queue_task(
-                    uow.session, goal, source, str(command.payload.get("summary", ""))
-                )
-                body = {"queue_id": str(item.id), "place": place}
-            else:
-                item = await drop_queued_task(
-                    uow.session, goal, str(command.payload.get("queue_id", ""))
-                )
-                body = {"queue_id": str(item.id), "state": item.state}
-            return _Outcome(CommandStatus.APPLIED, None, body, goal)
-        if name in JOB_COMMANDS:
-            from vuzol.leadership.jobs import cancel_job, enqueue_job
-
-            if name is LeadCommandName.START_JOB:
-                job = await enqueue_job(
-                    uow.session,
-                    goal_id=goal.id,
-                    repository=self._repository_paths.get(goal.project_id),
-                    payload=command.payload,
-                )
-            else:
-                job = await cancel_job(
-                    uow.session,
-                    goal_id=goal.id,
-                    job_id=command.payload.get("job_id", ""),
-                )
-            _bump(goal, actor)
-            return _Outcome(
-                CommandStatus.APPLIED, None, {"job_id": str(job.id), "state": job.state}, goal
-            )
-        if name is LeadCommandName.PARK_GOAL:
-            from vuzol.leadership.parking import park_goal
-            from vuzol.storage.models import TransactionalOutbox
-
-            source = await uow.session.get(TransactionalOutbox, claim.wakeup_id) if claim else None
-            if actor.kind is not ActorKind.HUMAN and (
-                source is None or source.payload.get("wakeup_kind") != "owner_message"
-            ):
-                return _Outcome(CommandStatus.DENIED, "owner_request_required", {}, goal)
-            parked = await park_goal(uow, goal, actor_id=actor.subject)
-            return _Outcome(CommandStatus.APPLIED, None, {**parked, "version": goal.version}, goal)
-        if name is LeadCommandName.CLOSE_GOAL:
-            from vuzol.leadership.tasks import accepted_applies
-            from vuzol.storage.models import TransactionalOutbox
-            from vuzol.storage.types import USER_TERMINAL_TASK_STATUSES
-
-            source = await uow.session.get(TransactionalOutbox, claim.wakeup_id) if claim else None
-            if actor.kind is not ActorKind.HUMAN and (
-                source is None or source.payload.get("wakeup_kind") != "owner_message"
-            ):
-                return _Outcome(CommandStatus.DENIED, "owner_request_required", {}, goal)
-            applying = [
-                str(task.id)
-                for task, _ in await accepted_applies(uow.session, goal)
-                if task.status not in USER_TERMINAL_TASK_STATUSES
-            ]
-            if applying or goal.constraints.get("pending_close"):
-                # Live 2026-11-23: accept_result queues the apply; closing cancelled it.
-                if not goal.constraints.get("pending_close"):
-                    goal.constraints = {
-                        **goal.constraints,
-                        "pending_close": {"task_ids": applying, "reason": command.reason},
-                    }
-                goal.wakeup_condition = {
-                    "kind": "package",
-                    "package_id": str(goal.current_package_id),
-                }
-                return _transition(goal, actor, "waiting", "pending_close", CommandStatus.WAITING)
-            return await _finish_close(uow.session, goal, actor, reason=command.reason)
-        if name is LeadCommandName.SKIP_ITEM:
-            from vuzol.leadership.skip import skip_goal_item
-            from vuzol.storage.models import TransactionalOutbox
-
-            source = await uow.session.get(TransactionalOutbox, claim.wakeup_id) if claim else None
-            if actor.kind is not ActorKind.HUMAN and (
-                source is None or source.payload.get("wakeup_kind") != "owner_message"
-            ):
-                # Leaving work undone is the owner's call, never the lead's own.
-                return _Outcome(CommandStatus.DENIED, "owner_request_required", {}, goal)
-            skipped = await skip_goal_item(
-                uow, goal, actor_type=actor.kind.value, actor_id=actor.subject
-            )
-            _bump(goal, actor)
-            return _Outcome(CommandStatus.APPLIED, None, {**skipped, "version": goal.version}, goal)
-        if name is LeadCommandName.PROPOSE_COMPLETION and (
-            goal.constraints.get("pending_amendment") or goal.constraints.get("queued_amendment")
-        ):
-            return _Outcome(CommandStatus.DENIED, "amendment_pending", {}, goal)
-        if name in {
-            LeadCommandName.START_BATCH,
-            LeadCommandName.START_TASK,
-            LeadCommandName.REQUEST_PLAN,
-            LeadCommandName.REVISE_PLAN,
-            LeadCommandName.WAIT_FOR,
-        }:
-            if goal.lifecycle == "waiting" and name is LeadCommandName.WAIT_FOR:
-                # Already waiting: the lead agrees to wait. Denying it turned the
-                # wait into an owner question and lost the reason (pilot 2026-10-24).
-                return _Outcome(CommandStatus.WAITING, None, {"already_waiting": True}, goal)
-            if goal.lifecycle == "waiting":
-                planning = name in {LeadCommandName.REQUEST_PLAN, LeadCommandName.REVISE_PLAN}
-                from vuzol.storage.models import TransactionalOutbox
-
-                chosen = command.payload.get("source_event_id")
-                key = uuid.UUID(str(chosen)) if chosen else claim.wakeup_id if claim else None
-                source = await uow.session.get(TransactionalOutbox, key) if key else None
-                permitted = planning and (
-                    goal.waiting_reason == "plan_approval"
-                    or actor.kind is ActorKind.HUMAN
-                    or (
-                        source is not None
-                        and source.payload.get("wakeup_kind") in {"owner_message", "plan_requested"}
-                    )
-                )
-                if not permitted:
-                    return _Outcome(CommandStatus.DENIED, "goal_waiting", {}, goal)
-            if goal.constraints.get("pending_amendment"):
-                return _Outcome(CommandStatus.DENIED, "amendment_pending", {}, goal)
-        if name is LeadCommandName.SET_WORK_LIMITS:
-            from vuzol.leadership.limits import parse_work_limits
-
-            patch = parse_work_limits(command.payload.get("work_limits")).model_dump(
-                exclude_unset=True
-            )
-            limits = parse_work_limits({**goal.constraints.get("work_limits", {}), **patch})
-            goal.constraints = {**goal.constraints, "work_limits": limits.model_dump()}
-            # Changing a grant never resumes work or answers an outstanding question.
-            _bump(goal, actor)
-            return _Outcome(CommandStatus.APPLIED, None, {"work_limits": limits.model_dump()}, goal)
-        if name is LeadCommandName.PAUSE_GOAL:
-            await _settle_children(uow.session, goal, actor, stop=False)
-            # The owner's pause is quiet; a pause the lead decides asks for the owner.
-            reason = "owner_pause" if actor.kind is ActorKind.HUMAN else "lead_pause"
-            return _transition(goal, actor, "paused", reason, CommandStatus.APPLIED)
-        if name is LeadCommandName.RESUME_GOAL:
-            if goal.lifecycle != "paused":
-                return _Outcome(CommandStatus.DENIED, "goal_not_paused", {}, goal)
-            if (
-                delegation.revoked_at is not None
-                or delegation_is_expired(delegation.expires_at, now=datetime.now(UTC))
-                or delegation.policy_revision != POLICY_REVISION
-            ):
-                return _Outcome(CommandStatus.DENIED, "delegation_inactive", {}, goal)
-            try:
-                async with uow.session.begin_nested():
-                    await _resume_children(uow.session, goal, actor)
-            except (ValueError, DomainError) as error:
-                return _Outcome(CommandStatus.DENIED, str(error)[:120], {}, goal)
-            goal.wakeup_condition = None
-            outcome = _transition(
-                goal,
-                actor,
-                "active" if has_owner_mandate(goal) else "draft",
-                None,
-                CommandStatus.APPLIED,
-            )
-            await enqueue_goal_wakeup(
-                uow.session,
-                goal_id=goal.id,
-                idempotency_key=resume_wakeup_key(goal.id, goal.fence_epoch),
-                package_id=goal.current_package_id,
-                kind="resume",
-            )
-            return outcome
-        if name is LeadCommandName.CANCEL_GOAL:
-            from vuzol.leadership.handoff import confirmed_restart_source, restart_draft
-            from vuzol.leadership.retrospective import enqueue_retrospective
-
-            source_id = command.payload.get("restart_from_event_id")
-            source = (
-                await confirmed_restart_source(uow.session, goal, source_id)
-                if source_id is not None
-                else None
-            )
-            try:
-                async with uow.session.begin_nested():
-                    from vuzol.leadership.jobs import cancel_goal_jobs
-
-                    await cancel_goal_jobs(uow.session, goal_id=goal.id)
-                    await _settle_children(uow.session, goal, actor, stop=True)
-                    reason = "closed_for_new_task" if source is not None else "cancelled"
-                    outcome = _transition(goal, actor, "cancelled", reason, CommandStatus.APPLIED)
-                    await enqueue_retrospective(
-                        uow.session, goal, outcome="cancelled", reason=command.reason or reason
-                    )
-                    if source is not None:
-                        from vuzol.leadership.acceptance import queue_close
-
-                        # «Новая задача, текущую закрыть» keeps the accepted work too.
-                        queue_close(uow.session, goal)
-                        # Release both partial unique indexes before normal draft admission.
-                        await uow.session.flush()
-                        outcome.result.update(
-                            await restart_draft(
-                                uow.session,
-                                goal,
-                                source,
-                                branch_prefix=self._branch_prefix,
-                                default_goal_max_cost=self._default_goal_max_cost,
-                            )
-                        )
-            except (SQLAlchemyError, ValueError, PermissionError) as error:
-                if source is None:
-                    raise
-                raise DomainError("restart_draft_unavailable") from error
-            return outcome
-        if name is LeadCommandName.REVOKE_DELEGATION:
-            delegation.revoked_at = datetime.now(UTC)
-            delegation.version += 1
-            await _settle_children(uow.session, goal, actor, stop=True)
-            return _transition(goal, actor, "paused", "delegation_revoked", CommandStatus.APPLIED)
-        if name is LeadCommandName.REQUEST_PERMISSION:
-            question = str(command.payload.get("question") or "").strip()
-            if not question:
-                return _Outcome(CommandStatus.DENIED, "question_required", {}, goal)
-            from vuzol.leadership.telegram_commands import question_options
-            from vuzol.leadership.text import is_plan_approval_question
-
-            if goal.waiting_reason == "plan_approval" and is_plan_approval_question(question):
-                # The plan card is the only approval decision. Keep its wait/fence intact.
-                return _Outcome(CommandStatus.WAITING, "plan_approval", {}, goal)
-            asked_version = goal.version + 1
-            goal.wakeup_condition = {
-                "kind": "owner",
-                "question": question,
-                "scope_revision": goal.scope_revision,
-                "asked_version": asked_version,
-                "options": question_options(question, command.payload.get("options")),
-            }
-            from vuzol.leadership.handoff import routing_question_source
-
-            source_id = await routing_question_source(
-                uow.session,
-                goal,
-                goal.wakeup_condition["options"],
-                wakeup_id=claim.wakeup_id if claim else None,
-            )
-            if source_id is not None:
-                goal.wakeup_condition = {
-                    **goal.wakeup_condition,
-                    "restart_from_event_id": source_id,
-                }
-            outcome = _transition(
-                goal,
-                actor,
-                "paused" if goal.lifecycle == "paused" else "waiting",
-                "owner",
-                CommandStatus.WAITING,
-            )
-            await _enqueue_owner_question(uow.session, goal, question, asked_version)
-            return outcome
-        if name is LeadCommandName.ANSWER_PERMISSION:
-            return await _answer_permission(uow.session, actor, command, goal)
-        if name is LeadCommandName.WAIT_FOR:
-            condition = command.payload.get("condition")
-            if not isinstance(condition, dict) or not condition.get("kind"):
-                return _Outcome(CommandStatus.DENIED, "wait_condition_required", {}, goal)
-            if not _wait_supported(condition):
-                return _Outcome(CommandStatus.UNSUPPORTED, "wait_condition_unsupported", {}, goal)
-            package = await uow.session.get(WorkPackage, uuid.UUID(str(condition["package_id"])))
-            if (
-                package is None
-                or package.managed_goal_id != goal.id
-                or package.id != goal.current_package_id
-            ):
-                return _Outcome(CommandStatus.DENIED, "wait_package_out_of_scope", {}, goal)
-            if await _wait_already_satisfied(uow.session, condition):
-                ready_identity = f"{package.id}:{package.version}"
-                if goal.constraints.get("last_ready_wait") == ready_identity:
-                    outcome = _transition(
-                        goal, actor, "waiting", "wait_without_new_evidence", CommandStatus.WAITING
-                    )
-                    await request_owner_recovery(uow.session, goal, "wait_without_new_evidence")
-                    return outcome
-                goal.constraints = {**goal.constraints, "last_ready_wait": ready_identity}
-                goal.wakeup_condition = None
-                _transition(
-                    goal,
-                    actor,
-                    "active" if has_owner_mandate(goal) else "draft",
-                    None,
-                    CommandStatus.APPLIED,
-                )
-                await enqueue_goal_wakeup(
-                    uow.session,
-                    goal_id=goal.id,
-                    idempotency_key=resume_wakeup_key(goal.id, goal.fence_epoch),
-                    package_id=package.id,
-                    kind="wait_ready",
-                )
-                return _Outcome(
-                    CommandStatus.APPLIED,
-                    "already_satisfied",
-                    {"version": goal.version},
-                    goal,
-                )
-            goal.lease_owner = None
-            goal.lease_until = None
-            from vuzol.leadership.batches import revision_needs_owner
-            from vuzol.storage.models import PlanRevision
-
-            revision = (
-                await uow.session.get(PlanRevision, package.head_revision_id)
-                if package.status is WorkPackageStatus.DRAFT and package.head_revision_id
-                else None
-            )
-            if revision is not None and await revision_needs_owner(uow.session, revision):
-                # Waiting on a draft only the owner can approve is a plan approval,
-                # whatever the lead called it; the card and attention depend on it.
-                goal.wakeup_condition = {"kind": "plan_approval", "revision_id": str(revision.id)}
-                return _transition(goal, actor, "waiting", "plan_approval", CommandStatus.WAITING)
-            goal.wakeup_condition = dict(condition)
-            return _transition(goal, actor, "waiting", "wait_for", CommandStatus.WAITING)
-        if name in {LeadCommandName.REQUEST_PLAN, LeadCommandName.REVISE_PLAN}:
-            from vuzol.leadership.planning import apply_outcome, queue_request
-            from vuzol.storage.models import TransactionalOutbox
-
-            source = await uow.session.get(TransactionalOutbox, claim.wakeup_id) if claim else None
-            if source is not None and source.payload.get("wakeup_kind") == "plan_requested":
-                assert claim is not None
-                result = await apply_outcome(
-                    uow,
-                    goal,
-                    claim,
-                    repository=self._repository_paths.get(goal.project_id),
-                )
-            else:
-                result = await queue_request(uow.session, goal, command)
-                if source is not None and source.payload.get("wakeup_kind") == "owner_message":
-                    requested = await uow.session.get(
-                        TransactionalOutbox, uuid.UUID(result["planner_request_id"])
-                    )
-                    assert requested is not None
-                    requested.payload = {**requested.payload, "owner_corrections": source.payload}
-            _bump(goal, actor)
-            return _Outcome(CommandStatus.APPLIED, None, {"version": goal.version, **result}, goal)
-        if name in {LeadCommandName.START_BATCH, LeadCommandName.START_TASK}:
-            from vuzol.leadership.planning import pending_request
-
-            if await pending_request(uow.session, goal):
-                raise DomainError("planner_request_pending")
-            if self._batch_executor is None:
-                return _Outcome(CommandStatus.UNSUPPORTED, "batch_executor_unbound", {}, goal)
-            async with uow.session.begin_nested():
-                produced = await self._batch_executor(
-                    uow,
-                    actor=actor,
-                    goal=goal,
-                    delegation=delegation,
-                    command=command,
-                    repeat_limit=self._repeat_limit,
-                )
-            status = CommandStatus(str(produced.pop("status", CommandStatus.APPLIED.value)))
-            reason = produced.pop("reason", None)
-            return _Outcome(status, None if reason is None else str(reason), produced, goal)
-        if name is LeadCommandName.CANCEL_TASK:
-            from vuzol.leadership.tasks import scoped_task
-
-            task = await scoped_task(uow.session, goal, command.payload.get("task_id"))
-            await _control_task(uow.session, task.id, actor, stop=True)
-            _bump(goal, actor)
-            return _Outcome(CommandStatus.APPLIED, None, {"task_id": str(task.id)}, goal)
-        if name is LeadCommandName.ACCEPT_RESULT:
-            from vuzol.leadership.tasks import accept_result
-
-            async with uow.session.begin_nested():
-                accepted = await accept_result(
-                    uow.session,
-                    goal,
-                    command.payload,
-                    actor_id=actor.subject,
-                    branch_prefix=self._branch_prefix,
-                )
-            _bump(goal, actor)
-            return _Outcome(CommandStatus.APPLIED, None, accepted, goal)
-        if name is LeadCommandName.AMEND_GOAL:
-            from vuzol.leadership.amendments import store_amendment
-
-            amendment = await store_amendment(
-                uow.session, goal, delegation, command.payload, reason=command.reason
-            )
-            if amendment["inflight_policy"] == "cancel_current":
-                await _settle_children(uow.session, goal, actor, stop=True)
-            _bump(goal, actor)
-            await enqueue_goal_wakeup(
-                uow.session,
-                goal_id=goal.id,
-                package_id=goal.current_package_id,
-                idempotency_key=f"lead:amendment:{goal.id}:{goal.version}",
-                kind="amendment",
-            )
-            return _Outcome(CommandStatus.APPLIED, None, {"amendment": amendment}, goal)
-        if name is LeadCommandName.PROPOSE_COMPLETION:
-            from vuzol.leadership.evidence import _current_head
-
-            rework_from = goal.constraints.get("rework_from_head")
-            if rework_from is not None and await _current_head(uow.session, goal) == rework_from:
-                # The owner asked for more on this exact result (final goal card).
-                return _Outcome(CommandStatus.DENIED, "rework_pending", {}, goal)
-            assessment = await assess_completion(uow.session, goal, check_live_head=True)
-            if assessment.satisfied:
-                from vuzol.leadership.jobs import cancel_goal_jobs
-
-                await cancel_goal_jobs(uow.session, goal_id=goal.id)
-                goal.constraints = {
-                    key: value
-                    for key, value in goal.constraints.items()
-                    if key != "rework_from_head"
-                }
-                previous = goal.lifecycle
-                goal.lifecycle = "completed"
-                goal.waiting_reason = None
-                goal.lease_owner = None
-                goal.lease_until = None
-                _bump(goal, actor)
-                _event(
-                    uow.session,
-                    goal,
-                    actor,
-                    "managed_goal.completion_proposed",
-                    previous,
-                    goal.lifecycle,
-                    extra={"covered": list(assessment.covered)},
-                )
-                return _Outcome(
-                    CommandStatus.APPLIED,
-                    None,
-                    {
-                        "version": goal.version,
-                        "lifecycle": goal.lifecycle,
-                        "covered": list(assessment.covered),
-                    },
-                    goal,
-                )
-            question = evidence_question(goal.criteria, assessment.missing)
-            goal.wakeup_condition = {
-                "kind": "owner",
-                "missing": list(assessment.missing),
-                "question": question,
-                "scope_revision": goal.scope_revision,
-                "asked_version": goal.version + 1,
-            }
-            outcome = _transition(
-                goal, actor, "waiting", "evidence_not_recorded", CommandStatus.WAITING
-            )
-            await _enqueue_owner_question(uow.session, goal, question, goal.version)
-            return outcome
-        if name in {
-            LeadCommandName.ACCEPT_CRITERION,
-            LeadCommandName.ACCEPT_UNCERTAINTY,
-            LeadCommandName.ADMIT_CEILING,
-            LeadCommandName.RECONCILE_COST,
-        }:
+        ctx = _CommandContext(uow, uow.session, actor, name, command, goal, delegation, claim)
+        blocked = _lifecycle_gate(ctx)
+        if blocked is not None:
+            return blocked
+        grouped = await self._perform_grouped(ctx)
+        if grouped is not None:
+            return grouped
+        blocked = await _work_admission_gate(ctx)
+        if blocked is not None:
+            return blocked
+        handler = _HANDLERS.get(name)
+        if handler is not None:
+            return await handler(self, ctx)
+        if name in _OWNER_DECISION_COMMANDS:
             return _Outcome(CommandStatus.DENIED, "owner_decision_required", {}, goal)
         return _Outcome(CommandStatus.UNSUPPORTED, "unsupported_command", {}, goal)
+
+    async def _perform_grouped(self, ctx: _CommandContext) -> _Outcome | None:
+        """Commands decided before the work admission gate; None falls through."""
+        name = ctx.name
+        if name in READ_COMMANDS:
+            body = await read_projection(ctx.session, name, ctx.goal, ctx.delegation)
+            return _Outcome(CommandStatus.APPLIED, None, body, ctx.goal)
+        if name in VOCABULARY_COMMANDS:
+            return await _apply_vocabulary(ctx)
+        if name in MEMORY_COMMANDS:
+            return await _apply_memory(ctx)
+        if name in QUEUE_COMMANDS:
+            return await _apply_queue(ctx)
+        if name in JOB_COMMANDS:
+            return await self._apply_job(ctx)
+        if name is LeadCommandName.PARK_GOAL:
+            return await _park_goal(ctx)
+        if name is LeadCommandName.CLOSE_GOAL:
+            return await _close_goal(ctx)
+        if name is LeadCommandName.SKIP_ITEM:
+            return await _skip_item(ctx)
+        return None
+
+    async def _apply_job(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.jobs import cancel_job, enqueue_job
+
+        goal = ctx.goal
+        if ctx.name is LeadCommandName.START_JOB:
+            job = await enqueue_job(
+                ctx.session,
+                goal_id=goal.id,
+                repository=self._repository_paths.get(goal.project_id),
+                payload=ctx.command.payload,
+            )
+        else:
+            job = await cancel_job(
+                ctx.session,
+                goal_id=goal.id,
+                job_id=ctx.command.payload.get("job_id", ""),
+            )
+        _bump(goal, ctx.actor)
+        return _Outcome(
+            CommandStatus.APPLIED, None, {"job_id": str(job.id), "state": job.state}, goal
+        )
+
+    async def _set_work_limits(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.limits import parse_work_limits
+
+        goal = ctx.goal
+        patch = parse_work_limits(ctx.command.payload.get("work_limits")).model_dump(
+            exclude_unset=True
+        )
+        limits = parse_work_limits({**goal.constraints.get("work_limits", {}), **patch})
+        goal.constraints = {**goal.constraints, "work_limits": limits.model_dump()}
+        # Changing a grant never resumes work or answers an outstanding question.
+        _bump(goal, ctx.actor)
+        return _Outcome(CommandStatus.APPLIED, None, {"work_limits": limits.model_dump()}, goal)
+
+    async def _pause_goal(self, ctx: _CommandContext) -> _Outcome:
+        await _settle_children(ctx.session, ctx.goal, ctx.actor, stop=False)
+        # The owner's pause is quiet; a pause the lead decides asks for the owner.
+        reason = "owner_pause" if ctx.actor.kind is ActorKind.HUMAN else "lead_pause"
+        return _transition(ctx.goal, ctx.actor, "paused", reason, CommandStatus.APPLIED)
+
+    async def _resume_goal(self, ctx: _CommandContext) -> _Outcome:
+        goal, delegation = ctx.goal, ctx.delegation
+        if goal.lifecycle != "paused":
+            return _Outcome(CommandStatus.DENIED, "goal_not_paused", {}, goal)
+        if (
+            delegation.revoked_at is not None
+            or delegation_is_expired(delegation.expires_at, now=datetime.now(UTC))
+            or delegation.policy_revision != POLICY_REVISION
+        ):
+            return _Outcome(CommandStatus.DENIED, "delegation_inactive", {}, goal)
+        try:
+            async with ctx.session.begin_nested():
+                await _resume_children(ctx.session, goal, ctx.actor)
+        except (ValueError, DomainError) as error:
+            return _Outcome(CommandStatus.DENIED, str(error)[:120], {}, goal)
+        goal.wakeup_condition = None
+        outcome = _transition(
+            goal,
+            ctx.actor,
+            "active" if has_owner_mandate(goal) else "draft",
+            None,
+            CommandStatus.APPLIED,
+        )
+        await enqueue_goal_wakeup(
+            ctx.session,
+            goal_id=goal.id,
+            idempotency_key=resume_wakeup_key(goal.id, goal.fence_epoch),
+            package_id=goal.current_package_id,
+            kind="resume",
+        )
+        return outcome
+
+    async def _cancel_goal(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.handoff import confirmed_restart_source, restart_draft
+        from vuzol.leadership.retrospective import enqueue_retrospective
+
+        session, goal, actor, command = ctx.session, ctx.goal, ctx.actor, ctx.command
+        source_id = command.payload.get("restart_from_event_id")
+        source = (
+            await confirmed_restart_source(session, goal, source_id)
+            if source_id is not None
+            else None
+        )
+        try:
+            async with session.begin_nested():
+                from vuzol.leadership.jobs import cancel_goal_jobs
+
+                await cancel_goal_jobs(session, goal_id=goal.id)
+                await _settle_children(session, goal, actor, stop=True)
+                reason = "closed_for_new_task" if source is not None else "cancelled"
+                outcome = _transition(goal, actor, "cancelled", reason, CommandStatus.APPLIED)
+                await enqueue_retrospective(
+                    session, goal, outcome="cancelled", reason=command.reason or reason
+                )
+                if source is not None:
+                    from vuzol.leadership.acceptance import queue_close
+
+                    # «Новая задача, текущую закрыть» keeps the accepted work too.
+                    queue_close(session, goal)
+                    # Release both partial unique indexes before normal draft admission.
+                    await session.flush()
+                    outcome.result.update(
+                        await restart_draft(
+                            session,
+                            goal,
+                            source,
+                            branch_prefix=self._branch_prefix,
+                            default_goal_max_cost=self._default_goal_max_cost,
+                        )
+                    )
+        except (SQLAlchemyError, ValueError, PermissionError) as error:
+            if source is None:
+                raise
+            raise DomainError("restart_draft_unavailable") from error
+        return outcome
+
+    async def _revoke_delegation(self, ctx: _CommandContext) -> _Outcome:
+        ctx.delegation.revoked_at = datetime.now(UTC)
+        ctx.delegation.version += 1
+        await _settle_children(ctx.session, ctx.goal, ctx.actor, stop=True)
+        return _transition(
+            ctx.goal, ctx.actor, "paused", "delegation_revoked", CommandStatus.APPLIED
+        )
+
+    async def _request_permission(self, ctx: _CommandContext) -> _Outcome:
+        goal = ctx.goal
+        question = str(ctx.command.payload.get("question") or "").strip()
+        if not question:
+            return _Outcome(CommandStatus.DENIED, "question_required", {}, goal)
+        from vuzol.leadership.telegram_commands import question_options
+        from vuzol.leadership.text import is_plan_approval_question
+
+        if goal.waiting_reason == "plan_approval" and is_plan_approval_question(question):
+            # The plan card is the only approval decision. Keep its wait/fence intact.
+            return _Outcome(CommandStatus.WAITING, "plan_approval", {}, goal)
+        asked_version = goal.version + 1
+        goal.wakeup_condition = {
+            "kind": "owner",
+            "question": question,
+            "scope_revision": goal.scope_revision,
+            "asked_version": asked_version,
+            "options": question_options(question, ctx.command.payload.get("options")),
+        }
+        from vuzol.leadership.handoff import routing_question_source
+
+        source_id = await routing_question_source(
+            ctx.session,
+            goal,
+            goal.wakeup_condition["options"],
+            wakeup_id=ctx.claim.wakeup_id if ctx.claim else None,
+        )
+        if source_id is not None:
+            goal.wakeup_condition = {
+                **goal.wakeup_condition,
+                "restart_from_event_id": source_id,
+            }
+        outcome = _transition(
+            goal,
+            ctx.actor,
+            "paused" if goal.lifecycle == "paused" else "waiting",
+            "owner",
+            CommandStatus.WAITING,
+        )
+        await _enqueue_owner_question(ctx.session, goal, question, asked_version)
+        return outcome
+
+    async def _answer(self, ctx: _CommandContext) -> _Outcome:
+        return await _answer_permission(ctx.session, ctx.actor, ctx.command, ctx.goal)
+
+    async def _wait_for(self, ctx: _CommandContext) -> _Outcome:
+        session, goal, actor = ctx.session, ctx.goal, ctx.actor
+        condition = ctx.command.payload.get("condition")
+        if not isinstance(condition, dict) or not condition.get("kind"):
+            return _Outcome(CommandStatus.DENIED, "wait_condition_required", {}, goal)
+        if not _wait_supported(condition):
+            return _Outcome(CommandStatus.UNSUPPORTED, "wait_condition_unsupported", {}, goal)
+        package = await session.get(WorkPackage, uuid.UUID(str(condition["package_id"])))
+        if (
+            package is None
+            or package.managed_goal_id != goal.id
+            or package.id != goal.current_package_id
+        ):
+            return _Outcome(CommandStatus.DENIED, "wait_package_out_of_scope", {}, goal)
+        if await _wait_already_satisfied(session, condition):
+            return await _resume_satisfied_wait(ctx, package)
+        goal.lease_owner = None
+        goal.lease_until = None
+        from vuzol.leadership.batches import revision_needs_owner
+        from vuzol.storage.models import PlanRevision
+
+        revision = (
+            await session.get(PlanRevision, package.head_revision_id)
+            if package.status is WorkPackageStatus.DRAFT and package.head_revision_id
+            else None
+        )
+        if revision is not None and await revision_needs_owner(session, revision):
+            # Waiting on a draft only the owner can approve is a plan approval,
+            # whatever the lead called it; the card and attention depend on it.
+            goal.wakeup_condition = {"kind": "plan_approval", "revision_id": str(revision.id)}
+            return _transition(goal, actor, "waiting", "plan_approval", CommandStatus.WAITING)
+        goal.wakeup_condition = dict(condition)
+        return _transition(goal, actor, "waiting", "wait_for", CommandStatus.WAITING)
+
+    async def _plan(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.planning import apply_outcome, queue_request
+        from vuzol.storage.models import TransactionalOutbox
+
+        session, goal, claim = ctx.session, ctx.goal, ctx.claim
+        source = await session.get(TransactionalOutbox, claim.wakeup_id) if claim else None
+        if source is not None and source.payload.get("wakeup_kind") == "plan_requested":
+            assert claim is not None
+            result = await apply_outcome(
+                ctx.uow,
+                goal,
+                claim,
+                repository=self._repository_paths.get(goal.project_id),
+            )
+        else:
+            result = await queue_request(session, goal, ctx.command)
+            if source is not None and source.payload.get("wakeup_kind") == "owner_message":
+                requested = await session.get(
+                    TransactionalOutbox, uuid.UUID(result["planner_request_id"])
+                )
+                assert requested is not None
+                requested.payload = {**requested.payload, "owner_corrections": source.payload}
+        _bump(goal, ctx.actor)
+        return _Outcome(CommandStatus.APPLIED, None, {"version": goal.version, **result}, goal)
+
+    async def _start_work(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.planning import pending_request
+
+        if await pending_request(ctx.session, ctx.goal):
+            raise DomainError("planner_request_pending")
+        if self._batch_executor is None:
+            return _Outcome(CommandStatus.UNSUPPORTED, "batch_executor_unbound", {}, ctx.goal)
+        async with ctx.session.begin_nested():
+            produced = await self._batch_executor(
+                ctx.uow,
+                actor=ctx.actor,
+                goal=ctx.goal,
+                delegation=ctx.delegation,
+                command=ctx.command,
+                repeat_limit=self._repeat_limit,
+            )
+        status = CommandStatus(str(produced.pop("status", CommandStatus.APPLIED.value)))
+        reason = produced.pop("reason", None)
+        return _Outcome(status, None if reason is None else str(reason), produced, ctx.goal)
+
+    async def _cancel_task(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.tasks import scoped_task
+
+        task = await scoped_task(ctx.session, ctx.goal, ctx.command.payload.get("task_id"))
+        await _control_task(ctx.session, task.id, ctx.actor, stop=True)
+        _bump(ctx.goal, ctx.actor)
+        return _Outcome(CommandStatus.APPLIED, None, {"task_id": str(task.id)}, ctx.goal)
+
+    async def _accept_result(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.tasks import accept_result
+
+        async with ctx.session.begin_nested():
+            accepted = await accept_result(
+                ctx.session,
+                ctx.goal,
+                ctx.command.payload,
+                actor_id=ctx.actor.subject,
+                branch_prefix=self._branch_prefix,
+            )
+        _bump(ctx.goal, ctx.actor)
+        return _Outcome(CommandStatus.APPLIED, None, accepted, ctx.goal)
+
+    async def _amend_goal(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.amendments import store_amendment
+
+        goal = ctx.goal
+        amendment = await store_amendment(
+            ctx.session, goal, ctx.delegation, ctx.command.payload, reason=ctx.command.reason
+        )
+        if amendment["inflight_policy"] == "cancel_current":
+            await _settle_children(ctx.session, goal, ctx.actor, stop=True)
+        _bump(goal, ctx.actor)
+        await enqueue_goal_wakeup(
+            ctx.session,
+            goal_id=goal.id,
+            package_id=goal.current_package_id,
+            idempotency_key=f"lead:amendment:{goal.id}:{goal.version}",
+            kind="amendment",
+        )
+        return _Outcome(CommandStatus.APPLIED, None, {"amendment": amendment}, goal)
+
+    async def _propose_completion(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.evidence import _current_head
+
+        session, goal = ctx.session, ctx.goal
+        rework_from = goal.constraints.get("rework_from_head")
+        if rework_from is not None and await _current_head(session, goal) == rework_from:
+            # The owner asked for more on this exact result (final goal card).
+            return _Outcome(CommandStatus.DENIED, "rework_pending", {}, goal)
+        assessment = await assess_completion(session, goal, check_live_head=True)
+        if assessment.satisfied:
+            return await _complete_goal(ctx, list(assessment.covered))
+        question = evidence_question(goal.criteria, assessment.missing)
+        goal.wakeup_condition = {
+            "kind": "owner",
+            "missing": list(assessment.missing),
+            "question": question,
+            "scope_revision": goal.scope_revision,
+            "asked_version": goal.version + 1,
+        }
+        outcome = _transition(
+            goal, ctx.actor, "waiting", "evidence_not_recorded", CommandStatus.WAITING
+        )
+        await _enqueue_owner_question(session, goal, question, goal.version)
+        return outcome
 
     async def _enable(self, uow: UnitOfWork, actor: Actor, command: LeadCommand) -> _Outcome:
         assert uow.session is not None
@@ -941,6 +831,259 @@ class LeadershipCommandService:
             },
             goal,
         )
+
+
+_CommandHandler = Callable[[LeadershipCommandService, _CommandContext], Awaitable[_Outcome]]
+
+_HANDLERS: dict[LeadCommandName, _CommandHandler] = {
+    LeadCommandName.SET_WORK_LIMITS: LeadershipCommandService._set_work_limits,
+    LeadCommandName.PAUSE_GOAL: LeadershipCommandService._pause_goal,
+    LeadCommandName.RESUME_GOAL: LeadershipCommandService._resume_goal,
+    LeadCommandName.CANCEL_GOAL: LeadershipCommandService._cancel_goal,
+    LeadCommandName.REVOKE_DELEGATION: LeadershipCommandService._revoke_delegation,
+    LeadCommandName.REQUEST_PERMISSION: LeadershipCommandService._request_permission,
+    LeadCommandName.ANSWER_PERMISSION: LeadershipCommandService._answer,
+    LeadCommandName.WAIT_FOR: LeadershipCommandService._wait_for,
+    LeadCommandName.REQUEST_PLAN: LeadershipCommandService._plan,
+    LeadCommandName.REVISE_PLAN: LeadershipCommandService._plan,
+    LeadCommandName.START_BATCH: LeadershipCommandService._start_work,
+    LeadCommandName.START_TASK: LeadershipCommandService._start_work,
+    LeadCommandName.CANCEL_TASK: LeadershipCommandService._cancel_task,
+    LeadCommandName.ACCEPT_RESULT: LeadershipCommandService._accept_result,
+    LeadCommandName.AMEND_GOAL: LeadershipCommandService._amend_goal,
+    LeadCommandName.PROPOSE_COMPLETION: LeadershipCommandService._propose_completion,
+}
+
+
+def _lifecycle_gate(ctx: _CommandContext) -> _Outcome | None:
+    """Refuse commands the goal's lifecycle does not admit; None lets them through."""
+    name, goal = ctx.name, ctx.goal
+    handoff = goal.constraints.get("restart_handoff")
+    if (
+        name is LeadCommandName.CANCEL_GOAL
+        and isinstance(handoff, dict)
+        and handoff.get("source_event_id") == ctx.command.payload.get("restart_from_event_id")
+    ):
+        return _Outcome(CommandStatus.DUPLICATE, "duplicate", handoff, goal)
+    if goal.lifecycle == "parked" and name not in READ_COMMANDS:
+        return _Outcome(CommandStatus.DENIED, "goal_parked", {}, goal)
+    if goal.lifecycle in _TERMINAL and name not in READ_COMMANDS:
+        return _Outcome(CommandStatus.DENIED, "goal_terminal", {}, goal)
+    if goal.constraints.get("pending_close") and name not in READ_COMMANDS | {
+        LeadCommandName.CLOSE_GOAL
+    }:
+        return _Outcome(CommandStatus.WAITING, "pending_close", {}, goal)
+    if goal.lifecycle == "paused" and name not in _PAUSED_ADMITTED:
+        return _Outcome(CommandStatus.DENIED, "goal_paused", {}, goal)
+    return None
+
+
+async def _work_admission_gate(ctx: _CommandContext) -> _Outcome | None:
+    """Hold back planning and work while an amendment or wait is outstanding."""
+    name, goal = ctx.name, ctx.goal
+    if name is LeadCommandName.PROPOSE_COMPLETION and (
+        goal.constraints.get("pending_amendment") or goal.constraints.get("queued_amendment")
+    ):
+        return _Outcome(CommandStatus.DENIED, "amendment_pending", {}, goal)
+    if name not in _WORK_ADMISSION_COMMANDS:
+        return None
+    if goal.lifecycle == "waiting" and name is LeadCommandName.WAIT_FOR:
+        # Already waiting: the lead agrees to wait. Denying it turned the
+        # wait into an owner question and lost the reason (pilot 2026-10-24).
+        return _Outcome(CommandStatus.WAITING, None, {"already_waiting": True}, goal)
+    if goal.lifecycle == "waiting" and not await _waiting_plan_permitted(ctx):
+        return _Outcome(CommandStatus.DENIED, "goal_waiting", {}, goal)
+    if goal.constraints.get("pending_amendment"):
+        return _Outcome(CommandStatus.DENIED, "amendment_pending", {}, goal)
+    return None
+
+
+async def _waiting_plan_permitted(ctx: _CommandContext) -> bool:
+    planning = ctx.name in {LeadCommandName.REQUEST_PLAN, LeadCommandName.REVISE_PLAN}
+    from vuzol.storage.models import TransactionalOutbox
+
+    chosen = ctx.command.payload.get("source_event_id")
+    key = uuid.UUID(str(chosen)) if chosen else ctx.claim.wakeup_id if ctx.claim else None
+    source = await ctx.session.get(TransactionalOutbox, key) if key else None
+    return planning and (
+        ctx.goal.waiting_reason == "plan_approval"
+        or ctx.actor.kind is ActorKind.HUMAN
+        or (
+            source is not None
+            and source.payload.get("wakeup_kind") in {"owner_message", "plan_requested"}
+        )
+    )
+
+
+async def _owner_request_denied(ctx: _CommandContext) -> _Outcome | None:
+    """Deny an agent acting without an owner message behind its wakeup."""
+    from vuzol.storage.models import TransactionalOutbox
+
+    claim = ctx.claim
+    source = await ctx.session.get(TransactionalOutbox, claim.wakeup_id) if claim else None
+    if ctx.actor.kind is not ActorKind.HUMAN and (
+        source is None or source.payload.get("wakeup_kind") != "owner_message"
+    ):
+        return _Outcome(CommandStatus.DENIED, "owner_request_required", {}, ctx.goal)
+    return None
+
+
+async def _apply_vocabulary(ctx: _CommandContext) -> _Outcome:
+    from vuzol.leadership.vocabulary import apply_vocabulary_command
+
+    changed = await apply_vocabulary_command(ctx.session, ctx.goal, ctx.command)
+    _bump(ctx.goal, ctx.actor)
+    return _Outcome(CommandStatus.APPLIED, None, {**changed, "version": ctx.goal.version}, ctx.goal)
+
+
+async def _apply_memory(ctx: _CommandContext) -> _Outcome:
+    from vuzol.leadership.notebooks import apply_memory_command
+
+    note = await apply_memory_command(ctx.session, ctx.goal, ctx.command)
+    _bump(ctx.goal, ctx.actor)
+    return _Outcome(
+        CommandStatus.APPLIED,
+        None,
+        {"note_id": str(note.id), "version": ctx.goal.version},
+        ctx.goal,
+    )
+
+
+async def _apply_queue(ctx: _CommandContext) -> _Outcome:
+    from vuzol.leadership.task_queue import drop_queued_task, queue_task
+    from vuzol.storage.models import TransactionalOutbox
+
+    session, goal, payload = ctx.session, ctx.goal, ctx.command.payload
+    if ctx.name is LeadCommandName.QUEUE_TASK:
+        chosen = payload.get("source_event_id")
+        key = uuid.UUID(str(chosen)) if chosen else ctx.claim.wakeup_id if ctx.claim else None
+        source = await session.get(TransactionalOutbox, key) if key else None
+        item, place = await queue_task(session, goal, source, str(payload.get("summary", "")))
+        body = {"queue_id": str(item.id), "place": place}
+    else:
+        item = await drop_queued_task(session, goal, str(payload.get("queue_id", "")))
+        body = {"queue_id": str(item.id), "state": item.state}
+    return _Outcome(CommandStatus.APPLIED, None, body, goal)
+
+
+async def _park_goal(ctx: _CommandContext) -> _Outcome:
+    from vuzol.leadership.parking import park_goal
+
+    denied = await _owner_request_denied(ctx)
+    if denied is not None:
+        return denied
+    parked = await park_goal(ctx.uow, ctx.goal, actor_id=ctx.actor.subject)
+    return _Outcome(CommandStatus.APPLIED, None, {**parked, "version": ctx.goal.version}, ctx.goal)
+
+
+async def _close_goal(ctx: _CommandContext) -> _Outcome:
+    from vuzol.leadership.tasks import accepted_applies
+    from vuzol.storage.types import USER_TERMINAL_TASK_STATUSES
+
+    denied = await _owner_request_denied(ctx)
+    if denied is not None:
+        return denied
+    goal = ctx.goal
+    applying = [
+        str(task.id)
+        for task, _ in await accepted_applies(ctx.session, goal)
+        if task.status not in USER_TERMINAL_TASK_STATUSES
+    ]
+    if applying or goal.constraints.get("pending_close"):
+        # Live 2026-11-23: accept_result queues the apply; closing cancelled it.
+        if not goal.constraints.get("pending_close"):
+            goal.constraints = {
+                **goal.constraints,
+                "pending_close": {"task_ids": applying, "reason": ctx.command.reason},
+            }
+        goal.wakeup_condition = {
+            "kind": "package",
+            "package_id": str(goal.current_package_id),
+        }
+        return _transition(goal, ctx.actor, "waiting", "pending_close", CommandStatus.WAITING)
+    return await _finish_close(ctx.session, goal, ctx.actor, reason=ctx.command.reason)
+
+
+async def _skip_item(ctx: _CommandContext) -> _Outcome:
+    from vuzol.leadership.skip import skip_goal_item
+
+    # Leaving work undone is the owner's call, never the lead's own.
+    denied = await _owner_request_denied(ctx)
+    if denied is not None:
+        return denied
+    skipped = await skip_goal_item(
+        ctx.uow, ctx.goal, actor_type=ctx.actor.kind.value, actor_id=ctx.actor.subject
+    )
+    _bump(ctx.goal, ctx.actor)
+    return _Outcome(CommandStatus.APPLIED, None, {**skipped, "version": ctx.goal.version}, ctx.goal)
+
+
+async def _resume_satisfied_wait(ctx: _CommandContext, package: WorkPackage) -> _Outcome:
+    session, goal, actor = ctx.session, ctx.goal, ctx.actor
+    ready_identity = f"{package.id}:{package.version}"
+    if goal.constraints.get("last_ready_wait") == ready_identity:
+        outcome = _transition(
+            goal, actor, "waiting", "wait_without_new_evidence", CommandStatus.WAITING
+        )
+        await request_owner_recovery(session, goal, "wait_without_new_evidence")
+        return outcome
+    goal.constraints = {**goal.constraints, "last_ready_wait": ready_identity}
+    goal.wakeup_condition = None
+    _transition(
+        goal,
+        actor,
+        "active" if has_owner_mandate(goal) else "draft",
+        None,
+        CommandStatus.APPLIED,
+    )
+    await enqueue_goal_wakeup(
+        session,
+        goal_id=goal.id,
+        idempotency_key=resume_wakeup_key(goal.id, goal.fence_epoch),
+        package_id=package.id,
+        kind="wait_ready",
+    )
+    return _Outcome(
+        CommandStatus.APPLIED,
+        "already_satisfied",
+        {"version": goal.version},
+        goal,
+    )
+
+
+async def _complete_goal(ctx: _CommandContext, covered: list[str]) -> _Outcome:
+    from vuzol.leadership.jobs import cancel_goal_jobs
+
+    goal = ctx.goal
+    await cancel_goal_jobs(ctx.session, goal_id=goal.id)
+    goal.constraints = {
+        key: value for key, value in goal.constraints.items() if key != "rework_from_head"
+    }
+    previous = goal.lifecycle
+    goal.lifecycle = "completed"
+    goal.waiting_reason = None
+    goal.lease_owner = None
+    goal.lease_until = None
+    _bump(goal, ctx.actor)
+    _event(
+        ctx.session,
+        goal,
+        ctx.actor,
+        "managed_goal.completion_proposed",
+        previous,
+        goal.lifecycle,
+        extra={"covered": list(covered)},
+    )
+    return _Outcome(
+        CommandStatus.APPLIED,
+        None,
+        {
+            "version": goal.version,
+            "lifecycle": goal.lifecycle,
+            "covered": list(covered),
+        },
+        goal,
+    )
 
 
 def _decision(

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Vuzol operational health for urgent alerts every 10 minutes
+
+[Timer]
+OnBootSec=5m
+OnUnitActiveSec=10m
+RandomizedDelaySec=30s
+Unit=vuzol-health-alert.service
+
+[Install]
+WantedBy=timers.target

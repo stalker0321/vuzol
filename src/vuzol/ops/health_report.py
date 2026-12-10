@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -139,6 +140,66 @@ def render(findings: list[Finding]) -> str:
     ordered = sorted(findings, key=lambda f: f.level != "fail")
     lines.extend(f"{icon[f.level]} {html.escape(f.text)}" for f in ordered)
     return "\n".join(lines)
+
+
+ALERT_RESTART_THRESHOLD = 2
+
+
+def evaluate_alerts(host: HostFacts, db: DatabaseFacts, *, now: datetime) -> list[Finding]:
+    """Return urgent operational findings suitable for near-real-time alerting."""
+
+    urgent: list[Finding] = [f for f in evaluate(host, db, now=now) if f.level == "fail"]
+    for name, unit in sorted(host.services.items()):
+        if unit.active == "active" and unit.restarts >= ALERT_RESTART_THRESHOLD:
+            urgent.append(Finding("warn", f"{name}: перезапусков {unit.restarts}"))
+    if db.undelivered:
+        detail = ", ".join(f"{key}: {count}" for key, count in sorted(db.undelivered.items()))
+        urgent.append(Finding("warn", f"Сообщения не доставлены за сутки: {detail}"))
+    return urgent
+
+
+def plan_alert_message(
+    alerts: Sequence[Finding], previous_active: Sequence[str]
+) -> tuple[str | None, list[str]]:
+    """Decide whether to emit an alert or recovery message without repeating noise."""
+
+    current = sorted({finding.text for finding in alerts})
+    previous = set(previous_active)
+    new_findings = [finding for finding in alerts if finding.text not in previous]
+    if new_findings:
+        worst = "fail" if any(f.level == "fail" for f in alerts) else "warn"
+        icon = {"fail": "🔴", "warn": "🟡"}
+        lines = [f"🚨 <b>Vuzol: оперативный алерт ({len(alerts)})</b>"]
+        ordered = sorted(alerts, key=lambda f: f.level != "fail")
+        lines.extend(f"{icon[f.level]} {html.escape(f.text)}" for f in ordered)
+        # Keep worst evaluated so callers/readers know severity ordering is intentional.
+        assert worst in icon
+        return "\n".join(lines), current
+    if not current and previous:
+        return "🟢 <b>Vuzol: оперативные алерты сняты</b>", []
+    return None, current
+
+
+def load_alert_state(path: Path) -> list[str]:
+    """Load previously active alert texts; missing or malformed files reset cleanly."""
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    active = raw.get("active") if isinstance(raw, dict) else None
+    if not isinstance(active, list):
+        return []
+    return [item for item in active if isinstance(item, str)]
+
+
+def save_alert_state(path: Path, active: Sequence[str]) -> None:
+    """Atomically persist active alert fingerprints for the next poll."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps({"active": list(active)}, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _usage(account: str, snapshot: dict[str, object], *, now: datetime) -> list[Finding]:

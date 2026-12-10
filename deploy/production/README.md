@@ -83,6 +83,10 @@ store schema; until then the exporter stops with an explicit error.
 disk use, host units and their restarts, the last backup, the OpenCode usage export and its
 quota windows, runs waiting for the owner, stuck steps, waiting goals, and the last day's
 failed research jobs, model calls and undelivered messages. A healthy day is one silent line.
+`vuzol-health-alert.timer` runs the same collector every 10 minutes with `--alerts-only` and a
+state file under `/var/lib/vuzol-health-alert/state.json`, sending only new urgent problems
+(failed units/restarts, critical disk, broken backups, stuck steps, undelivered outbox items)
+and a quiet recovery line once they clear.
 `/etc/vuzol/health-report.env` (root `0600`) holds `VUZOL_TELEGRAM_BOT_TOKEN`,
 `VUZOL_HEALTH_CHAT_ID` and `VUZOL_HEALTH_THREAD_ID`. To see it without sending:
 `sudo systemd-run --pipe --wait -p User=vuzol-executor -p EnvironmentFile=/etc/vuzol/vuzol.env

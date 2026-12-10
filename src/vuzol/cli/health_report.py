@@ -11,7 +11,18 @@ from pathlib import Path
 import httpx
 
 from vuzol.config import get_runtime_configuration
-from vuzol.ops.health_report import database_facts, evaluate, host_facts, render
+from vuzol.ops.health_report import (
+    DatabaseFacts,
+    HostFacts,
+    database_facts,
+    evaluate,
+    evaluate_alerts,
+    host_facts,
+    load_alert_state,
+    plan_alert_message,
+    render,
+    save_alert_state,
+)
 from vuzol.storage import create_engine, create_session_factory, resolve_database_dsn
 
 SERVICES = (
@@ -25,13 +36,33 @@ SERVICES = (
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="print instead of sending")
+    parser.add_argument(
+        "--alerts-only",
+        action="store_true",
+        help="emit only new urgent operational alerts or recovery notices",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        help="JSON state file used to deduplicate --alerts-only notifications",
+    )
     parser.add_argument("--service", action="append", help="systemd unit to check (repeatable)")
     parser.add_argument("--backup-unit", default="vuzol-backup.service")
     parser.add_argument("--usage-dir", type=Path, help="<dir>/<account>/usage.json")
     args = parser.parse_args(argv)
+    services = tuple(args.service or SERVICES)
+    if args.alerts_only:
+        _run_alerts(
+            services=services,
+            backup_unit=args.backup_unit,
+            usage_dir=args.usage_dir,
+            state_file=args.state_file,
+            dry_run=args.dry_run,
+        )
+        return
     text = asyncio.run(
         _report(
-            services=tuple(args.service or SERVICES),
+            services=services,
             backup_unit=args.backup_unit,
             usage_dir=args.usage_dir,
         )
@@ -42,7 +73,34 @@ def main(argv: list[str] | None = None) -> None:
     asyncio.run(_send(text))
 
 
-async def _report(*, services: tuple[str, ...], backup_unit: str, usage_dir: Path | None) -> str:
+def _run_alerts(
+    *,
+    services: tuple[str, ...],
+    backup_unit: str,
+    usage_dir: Path | None,
+    state_file: Path | None,
+    dry_run: bool,
+) -> None:
+    host, db, now = asyncio.run(
+        _collect(services=services, backup_unit=backup_unit, usage_dir=usage_dir)
+    )
+    previous = load_alert_state(state_file) if state_file is not None else []
+    message, next_active = plan_alert_message(evaluate_alerts(host, db, now=now), previous)
+    if message is None:
+        if state_file is not None and not dry_run and next_active != previous:
+            save_alert_state(state_file, next_active)
+        return
+    if dry_run:
+        print(message)
+        return
+    asyncio.run(_send(message))
+    if state_file is not None:
+        save_alert_state(state_file, next_active)
+
+
+async def _collect(
+    *, services: tuple[str, ...], backup_unit: str, usage_dir: Path | None
+) -> tuple[HostFacts, DatabaseFacts, datetime]:
     settings = get_runtime_configuration(validate_profile_credentials=False).settings
     engine = create_engine(settings, resolve_database_dsn(settings))
     now = datetime.now(UTC)
@@ -52,6 +110,11 @@ async def _report(*, services: tuple[str, ...], backup_unit: str, usage_dir: Pat
     finally:
         await engine.dispose()
     host = host_facts(services=services, backup_unit=backup_unit, usage_dir=usage_dir)
+    return host, db, now
+
+
+async def _report(*, services: tuple[str, ...], backup_unit: str, usage_dir: Path | None) -> str:
+    host, db, now = await _collect(services=services, backup_unit=backup_unit, usage_dir=usage_dir)
     return render(evaluate(host, db, now=now))
 
 

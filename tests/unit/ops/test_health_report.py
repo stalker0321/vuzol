@@ -166,3 +166,72 @@ def test_host_facts_read_systemd_and_the_usage_file(monkeypatch, tmp_path) -> No
     assert (
         health_report.host_facts(services=(), backup_unit="b", usage_dir=None).usage_snapshots == {}
     )
+
+
+def test_evaluate_alerts_selects_only_urgent_operational_issues() -> None:
+    host = healthy_host(
+        disk_used_percent=87.0,  # warn only -> excluded from urgent alerts
+        services={
+            "vuzol-executor.service": UnitState("active", restarts=1),  # below threshold
+            "vuzol-applier.service": UnitState("active", restarts=3),  # urgent
+            "vuzol-project-setup.service": UnitState("failed"),  # fail -> urgent
+        },
+    )
+    db = DatabaseFacts(
+        blocked_runs=4,  # owner action, not urgent alert
+        stuck_steps=2,  # fail -> urgent
+        undelivered={"telegram": 1},  # dead-letter / ambiguous -> urgent
+    )
+    alerts = health_report.evaluate_alerts(host, db, now=NOW)
+    assert alerts == [
+        Finding("fail", "vuzol-project-setup.service: failed"),
+        Finding("fail", "Зависших шагов: 2"),
+        Finding("warn", "vuzol-applier.service: перезапусков 3"),
+        Finding("warn", "Сообщения не доставлены за сутки: telegram: 1"),
+    ]
+
+
+def test_plan_alert_message_deduplicates_and_announces_recovery() -> None:
+    fail = Finding("fail", "Зависших шагов: 2")
+    warn = Finding("warn", "vuzol-applier.service: перезапусков 3")
+
+    msg, active = health_report.plan_alert_message([warn, fail], [])
+    assert msg is not None
+    assert msg.startswith("🚨")
+    assert "🔴 Зависших шагов: 2" in msg
+    assert "🟡 vuzol-applier.service: перезапусков 3" in msg
+    assert active == sorted([fail.text, warn.text])
+
+    # Unchanged active set emits nothing.
+    msg2, active2 = health_report.plan_alert_message([fail, warn], active)
+    assert msg2 is None
+    assert active2 == active
+
+    # Partial recovery stays silent but shrinks tracked active set.
+    msg3, active3 = health_report.plan_alert_message([warn], active)
+    assert msg3 is None
+    assert active3 == [warn.text]
+
+    # Full recovery emits quiet green notice.
+    msg4, active4 = health_report.plan_alert_message([], active3)
+    assert msg4 == "🟢 <b>Vuzol: оперативные алерты сняты</b>"
+    assert active4 == []
+
+    # Persistently healthy emits nothing.
+    msg5, active5 = health_report.plan_alert_message([], [])
+    assert msg5 is None
+    assert active5 == []
+
+
+def test_alert_state_roundtrip_and_corrupt_recovery(tmp_path) -> None:
+    state_file = tmp_path / "nested" / "state.json"
+    assert health_report.load_alert_state(state_file) == []
+
+    health_report.save_alert_state(state_file, ["a", "b"])
+    assert health_report.load_alert_state(state_file) == ["a", "b"]
+
+    state_file.write_text("{broken", encoding="utf-8")
+    assert health_report.load_alert_state(state_file) == []
+
+    state_file.write_text('{"active": "not-a-list"}', encoding="utf-8")
+    assert health_report.load_alert_state(state_file) == []

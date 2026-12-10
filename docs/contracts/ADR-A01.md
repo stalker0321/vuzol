@@ -9,7 +9,7 @@
 
 ## Context
 
-WP01+ must not invent incompatible state models. The code already has `Task`, `Run`, `Step`, `WorkPackage`, `PlanRevision`, `Approval`, `Artifact`, `UsageRecord` and `ProviderBudgetReservation` (`src/vuzol/storage/models.py`), with `version`, `lease_generation`, `attempt_count` and `content_hash` fields. The report §14/§27 (D01, D04, D06, D10) asks for one authoritative ownership model, immutable attempt/effect identity, and a clear split between ownership state and content truth. Today there is no append-only Attempt ledger and no persisted Effect intent; `Step.attempt_count` is a counter, not a lineage, and unknown effects are represented by a boolean (`Step.unknown_effects`) rather than a durable operation key.
+WP01+ must not invent incompatible state models. The code already has `Task`, `Run`, `Step`, `WorkPackage`, `PlanRevision`, `Approval`, `Artifact`, `UsageRecord` and `ProviderBudgetReservation` (`src/vuzol/storage/models/`), with `version`, `lease_generation`, `attempt_count` and `content_hash` fields. The report §14/§27 (D01, D04, D06, D10) asks for one authoritative ownership model, immutable attempt/effect identity, and a clear split between ownership state and content truth. Today there is no append-only Attempt ledger and no persisted Effect intent; `Step.attempt_count` is a counter, not a lineage, and unknown effects are represented by a boolean (`Step.unknown_effects`) rather than a durable operation key.
 
 ## Decision
 

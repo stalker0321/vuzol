@@ -1,0 +1,24 @@
+# Adds Claude Code (pinned npm package) and Google Antigravity (agy) to the sandbox base image.
+# The agy binary is never downloaded here: install it on the build host, place it in the
+# build context, and pass its file name and sha256 (verified below, as in the grok upgrade):
+#   docker build -f Dockerfile.sandbox-claude-agy \
+#     --build-arg BASE_IMAGE=vuzol-sandbox:latest \
+#     --build-arg AGY_BINARY=agy-linux-x86_64 \
+#     --build-arg AGY_SHA256="$(sha256sum agy-linux-x86_64 | cut -d' ' -f1)" \
+#     --tag vuzol-sandbox-claude-agy:latest .
+ARG BASE_IMAGE=vuzol-sandbox:latest
+FROM ${BASE_IMAGE}
+USER 0:0
+ARG CLAUDE_CODE_VERSION=2.1.310
+ARG AGY_BINARY
+ARG AGY_SHA256
+RUN npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+    && claude --version | grep --fixed-strings "${CLAUDE_CODE_VERSION}"
+COPY --chmod=0755 ${AGY_BINARY} /usr/local/bin/agy
+RUN test -n "${AGY_SHA256}" \
+    && echo "${AGY_SHA256}  /usr/local/bin/agy" | sha256sum --check --strict \
+    && /usr/local/bin/agy --version
+RUN mkdir -p /claude-home /agy-home \
+    && chown 10001:10001 /claude-home /agy-home
+USER 10001:10001
+WORKDIR /workspace

@@ -28,8 +28,8 @@ RUN apt-get update \
     && chmod 0755 /usr/local/bin/grok \
     && groupadd --system --gid 10001 sandbox \
     && useradd --system --uid 10001 --gid sandbox --no-create-home sandbox \
-    && mkdir -p /workspace /artifacts /codex-home /grok-home /kimi-home /pi-home \
-    && chown 10001:10001 /workspace /artifacts /codex-home /grok-home /kimi-home /pi-home
+    && mkdir -p /workspace /artifacts /claude-home /agy-home /codex-home /grok-home /kimi-home /pi-home \
+    && chown 10001:10001 /workspace /artifacts /claude-home /agy-home /codex-home /grok-home /kimi-home /pi-home
 
 ENV PATH=/opt/safe-chain/shims:/opt/safe-chain/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     SAFE_CHAIN_MINIMUM_PACKAGE_AGE_HOURS=48 \

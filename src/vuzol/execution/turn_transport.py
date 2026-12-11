@@ -232,6 +232,7 @@ class TurnSandboxTransport:
                 profile.model,
                 reasoning_effort=profile.model_reasoning_effort,
                 require_read_only=True,
+                output_json_schema=phase.request.get("output_json_schema"),
                 require_prompt_only=profile.provider == "pi" and phase.phase != "planner",
             )
             # Verify the adapter forwarded the frozen phase input, not a different prompt.
@@ -244,7 +245,7 @@ class TurnSandboxTransport:
                 "role": expected_role.value,
                 "output_schema": phase.request.get("output_json_schema"),
             }
-            # All four canonical adapters share these fields. Their trusted
+            # All canonical adapters share these fields. Their trusted
             # execution_policy differs (Grok uses an object, others a string).
             if (
                 not isinstance(body, dict)

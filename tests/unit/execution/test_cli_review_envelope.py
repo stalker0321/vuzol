@@ -16,6 +16,8 @@ from vuzol.execution.domain import MountMode
 from vuzol.projects.executor_preference import ExecutorPreferenceError
 from vuzol.projects.model_matrix import ModelAssignment
 from vuzol.providers import accounts
+from vuzol.providers.agy import AntigravityCliAdapter, canonical_agy_argv
+from vuzol.providers.claude import ClaudeCliAdapter, canonical_claude_argv
 from vuzol.providers.codex import CodexCliAdapter, canonical_codex_argv
 from vuzol.providers.grok import GrokCliAdapter, canonical_grok_argv
 from vuzol.providers.kimi import KimiCliAdapter, canonical_kimi_argv
@@ -27,6 +29,11 @@ from ._execution_helpers import _seccomp_profile
 
 
 def _argv(profile, *, read_only=True):
+    if profile.provider in {"claude", "agy"}:
+        canonical = canonical_claude_argv if profile.provider == "claude" else canonical_agy_argv
+        return canonical(
+            profile.model, reasoning_effort=profile.model_reasoning_effort, read_only=read_only
+        )
     if profile.provider == "codex":
         return canonical_codex_argv(
             model=profile.model,
@@ -68,7 +75,7 @@ def envelope_call(review_call, tmp_path):
     c.envelopes = ExecutionEnvelopeFactory(c.factory, settings, c.runtime.registries)
     c.invocation = CodexInvocation(
         argv=_argv(c.profile),
-        stdin="review prompt",
+        stdin='{"output_schema":null}',
         runtime_identity=c.profile.runtime_identity,
         state_directory=str(c.profile.state_directory),
         timeout_seconds=30,
@@ -93,6 +100,8 @@ def envelope_call(review_call, tmp_path):
 async def test_native_review_adapter_uses_canonical_read_only_envelope(envelope_call):
     c = envelope_call
     outputs = {
+        "claude": '{"type":"result","result":"reviewed"}',
+        "agy": '{"type":"result","result":"reviewed"}',
         "codex": '{"text":"reviewed"}',
         "grok": '{"type":"text","data":"reviewed"}\n{"type":"end","stopReason":"EndTurn"}',
         "kimi": '{"role":"assistant","content":"reviewed"}',
@@ -101,6 +110,8 @@ async def test_native_review_adapter_uses_canonical_read_only_envelope(envelope_
         '{"type":"agent_settled"}',
     }
     adapters = {
+        "claude": ClaudeCliAdapter,
+        "agy": AntigravityCliAdapter,
         "codex": CodexCliAdapter,
         "grok": GrokCliAdapter,
         "kimi": KimiCliAdapter,
@@ -424,6 +435,8 @@ async def test_pool_sibling_uses_own_runtime_state_and_egress(envelope_call, tmp
             )
         )
         outputs = {
+            "claude": '{"type":"result","result":"reviewed"}',
+            "agy": '{"type":"result","result":"reviewed"}',
             "codex": '{"text":"reviewed"}',
             "grok": '{"type":"text","data":"reviewed"}\n{"type":"end","stopReason":"EndTurn"}',
             "kimi": '{"role":"assistant","content":"reviewed"}',
@@ -434,6 +447,8 @@ async def test_pool_sibling_uses_own_runtime_state_and_egress(envelope_call, tmp
         return CodexProcessResult(0, outputs[sibling.provider], "", 1)
 
     adapters = {
+        "claude": ClaudeCliAdapter,
+        "agy": AntigravityCliAdapter,
         "codex": CodexCliAdapter,
         "grok": GrokCliAdapter,
         "kimi": KimiCliAdapter,
@@ -448,3 +463,31 @@ async def test_pool_sibling_uses_own_runtime_state_and_egress(envelope_call, tmp
         next(mount.source for mount in envelope.sandbox.mounts if mount.purpose == "provider-state")
         == sibling_state
     )
+
+
+@pytest.mark.parametrize(
+    "provider,canonical", [("claude", canonical_claude_argv), ("agy", canonical_agy_argv)]
+)
+def test_stream_cli_command_schema_and_permissions(provider, canonical):
+    schema = {"type": "object"}
+    argv = canonical("model", reasoning_effort="high", read_only=True, output_json_schema=schema)
+    _require_provider_command(
+        argv,
+        provider,
+        "model",
+        reasoning_effort="high",
+        require_read_only=True,
+        output_json_schema=schema,
+    )
+    for changes in [{"output_json_schema": None}, {"reasoning_effort": "low"}]:
+        options = {
+            "reasoning_effort": "high",
+            "require_read_only": True,
+            "output_json_schema": schema,
+        }
+        options.update(changes)
+        with pytest.raises(ValueError):
+            _require_provider_command(argv, provider, "model", **options)
+    for bound in ["require_read_only", "require_prompt_only"]:
+        with pytest.raises(ValueError):
+            _require_provider_command(canonical("model"), provider, "model", **{bound: True})

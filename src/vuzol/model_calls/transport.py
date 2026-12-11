@@ -193,6 +193,7 @@ class ModelCallSandboxTransport:
                 profile.model,
                 reasoning_effort=profile.model_reasoning_effort,
                 require_read_only=True,
+                output_json_schema=request.output_json_schema,
                 require_prompt_only=profile.provider == "pi",
                 web_search=bool(call.request.get("web_search")),
                 mcp_servers=request.mcp_servers,

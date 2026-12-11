@@ -147,3 +147,20 @@ async def test_sandbox_preflight_and_argv_edges(tmp_path: Path) -> None:
         assert f"{key}=" in argv
     # A caller cannot turn off proxy support for Node in a controlled-egress sandbox.
     assert argv.index("NODE_USE_ENV_PROXY=1") > argv.index("NODE_USE_ENV_PROXY=0")
+
+
+@pytest.mark.parametrize("provider", ["claude", "agy"])
+def test_stream_cli_has_safe_chain_certificate_tmpfs(tmp_path, provider):
+    from vuzol.execution.codex import _provider_state_runtime
+
+    target, environment = _provider_state_runtime(provider)
+    assert target == Path(f"/{provider}-home")
+    assert environment == (
+        {"HOME": "/claude-home", "CLAUDE_CONFIG_DIR": "/claude-home"}
+        if provider == "claude"
+        else {"HOME": "/agy-home", "XDG_CONFIG_HOME": "/agy-home/.config"}
+    )
+    configured = envelope(tmp_path).model_copy(update={"argv": (provider, "-p")})
+    argv = docker_run_argv(tmp_path / "docker.sock", "task", configured)
+    assert any(value.startswith("/opt/safe-chain/certs:rw,") for value in argv)
+    assert "--read-only" in argv

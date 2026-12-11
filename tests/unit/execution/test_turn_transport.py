@@ -29,6 +29,8 @@ from vuzol.projects.executor_preference import (
     apply_profile_overrides,
 )
 from vuzol.providers.accounts import AccountExecution
+from vuzol.providers.agy import AntigravityCliAdapter
+from vuzol.providers.claude import ClaudeCliAdapter
 from vuzol.providers.codex import CodexCliAdapter
 from vuzol.providers.grok import GrokCliAdapter
 from vuzol.providers.kimi import KIMI_MODEL, KimiCliAdapter
@@ -195,6 +197,8 @@ def setup(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "provider,adapter",
     [
+        ("claude", ClaudeCliAdapter),
+        ("agy", AntigravityCliAdapter),
         ("codex", CodexCliAdapter),
         ("grok", GrokCliAdapter),
         ("kimi", KimiCliAdapter),

@@ -22,7 +22,7 @@ from vuzol.workflows.ports import CancellationContext
 from ._test_providers_helpers import profile, provider_request
 
 
-@pytest.fixture(params=("codex", "grok", "kimi", "pi"))
+@pytest.fixture(params=("codex", "grok", "kimi", "pi", "claude", "agy"))
 def review_call(request, tmp_path, monkeypatch):
     configured = profile(
         "review-account",

@@ -606,7 +606,7 @@ def docker_run_argv(
         arguments.extend(("--label", f"{key}={value}"))
     if spec.empty_workspace:
         arguments.extend(("--tmpfs", "/workspace:ro,nosuid,nodev,noexec,size=1048576,mode=0555"))
-    if envelope.argv[:1] in {("pi",), ("codex",), ("kimi",), ("grok",)}:
+    if envelope.argv[:1] in {("pi",), ("codex",), ("kimi",), ("grok",), ("claude",), ("agy",)}:
         # Safe Chain generates an invocation-local interception CA even for
         # ordinary python calls. Never make the checkout its writable home.
         arguments.extend(

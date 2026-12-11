@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 from pydantic import HttpUrl
 from sqlalchemy import func, select
@@ -49,6 +49,8 @@ from vuzol.projects.model_matrix import ModelAssignment, assignment_profile
 from vuzol.projects.source_catalog import SourceCatalog
 from vuzol.projects.toolchains import ToolchainRuntime, load_installed_toolchain, toolchain_runtime
 from vuzol.providers.accounts import current_account_execution
+from vuzol.providers.agy import canonical_agy_argv
+from vuzol.providers.claude import canonical_claude_argv
 from vuzol.providers.codex import canonical_codex_argv
 from vuzol.providers.grok import (
     GROK_DIAGNOSTIC_FILE_MAX_BYTES,
@@ -196,6 +198,11 @@ class ExecutionEnvelopeFactory:
                 reasoning_effort=profile.model_reasoning_effort,
                 require_read_only=step.step_type in {"execute_agent", "review"},
                 mcp_servers=self._worker_mcp_servers(profile.provider, step.step_type),
+                output_json_schema=(
+                    json.loads(invocation.stdin).get("output_schema")
+                    if profile.provider in {"claude", "agy"}
+                    else None
+                ),
             )
             project = self._registries.projects.get(worktree.project_id)
             sandbox = self._registries.sandboxes.get(project.sandbox_profile)
@@ -1094,9 +1101,10 @@ def _require_provider_command(
     require_prompt_only: bool = False,
     web_search: bool = False,
     mcp_servers: Mapping[str, str] | None = None,
+    output_json_schema: dict[str, Any] | None = None,
 ) -> None:
     effort = reasoning_effort if isinstance(reasoning_effort, str) else None
-    modes = (True,) if require_read_only else (False, True)
+    modes = (True,) if require_read_only or require_prompt_only else (False, True)
     if provider == "codex":
         expected = {
             canonical_codex_argv(
@@ -1105,6 +1113,17 @@ def _require_provider_command(
                 read_only=read_only,
                 web_search=web_search,
                 mcp_servers=mcp_servers,
+            )
+            for read_only in modes
+        }
+    elif provider in {"claude", "agy"}:
+        canonical = canonical_claude_argv if provider == "claude" else canonical_agy_argv
+        expected = {
+            canonical(
+                model,
+                reasoning_effort=effort,
+                read_only=read_only,
+                output_json_schema=output_json_schema,
             )
             for read_only in modes
         }
@@ -1141,6 +1160,16 @@ def _provider_state_runtime(provider: str) -> tuple[Path, dict[str, str]]:
             "CODEX_HOME": "/codex-home",
             "HOME": "/tmp/home",  # noqa: S108 - container-scoped bounded tmpfs
         }
+    if provider == "claude":
+        return Path("/claude-home"), {
+            "HOME": "/claude-home",
+            "CLAUDE_CONFIG_DIR": "/claude-home",
+        }
+    if provider == "agy":
+        return Path("/agy-home"), {
+            "HOME": "/agy-home",
+            "XDG_CONFIG_HOME": "/agy-home/.config",
+        }
     if provider == "grok":
         # Workflow attempts/deadlines own retries. A single native request must
         # not silently multiply into the CLI's default 15 hidden retries.
@@ -1171,7 +1200,7 @@ def _diagnostic_argv(value: object) -> tuple[str, ...]:
 def _diagnostic_provider(argv: tuple[str, ...]) -> str:
     if not argv:
         return "unknown"
-    if argv[0] in {"codex", "grok", "pi"}:
+    if argv[0] in {"codex", "grok", "pi", "claude", "agy"}:
         return argv[0]
     if argv[0] == "sh" and len(argv) > 2 and "kimi --model" in argv[2]:
         return "kimi"

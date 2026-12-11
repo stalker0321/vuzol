@@ -132,6 +132,69 @@ runtime_identity = "vuzol-codex-b"
 state_directory = "/var/lib/vuzol-codex-b"
 enabled = false
 
+# Claude Code account: disabled base carries the shared account facts; role profiles inherit.
+[[profiles]]
+id = "claude-a"
+account_id = "claude-a"
+provider = "claude"
+model = "claude"
+launch_mode = "cli"
+credential_required = false
+capabilities = ["repository_read", "code_edit", "git", "project_shell"]
+concurrency_limit = 1
+cost_class = "strong"
+roles = []
+routing_priority = 220
+supported_task_types = ["architecture", "coding"]
+fallback_profile_ids = []
+sandbox_required = true
+runtime_identity = "vuzol-claude-a"
+state_directory = "/var/lib/vuzol-provider-state/claude-a"
+enabled = false
+
+[profiles.runtime_network]
+enabled = true
+destinations = [{ url = "https://api.anthropic.com", purpose = "Claude API" }]
+
+[[profiles]]
+id = "claude-a-opus-planner"
+base_profile_id = "claude-a"
+model = "opus"
+roles = ["planner"]
+enabled = false
+
+[[profiles]]
+id = "claude-a-sonnet-executor"
+base_profile_id = "claude-a"
+model = "sonnet"
+roles = ["executor", "reviewer"]
+enabled = false
+
+# Google Antigravity account: run only the unmodified `agy -p` binary (see docs/PROVIDERS.md).
+# Add the Google Antigravity egress origins your agy build needs under runtime_network.
+[[profiles]]
+id = "agy-a"
+account_id = "agy-a"
+provider = "agy"
+model = "agy"
+launch_mode = "cli"
+credential_required = false
+capabilities = ["repository_read", "code_edit", "git", "project_shell"]
+concurrency_limit = 1
+cost_class = "strong"
+roles = ["executor"]
+routing_priority = 230
+supported_task_types = ["architecture", "coding"]
+fallback_profile_ids = []
+sandbox_required = true
+runtime_identity = "vuzol-agy-a"
+state_directory = "/var/lib/vuzol-provider-state/agy-a"
+enabled = false
+
+[profiles.runtime_network]
+enabled = true
+destinations = [{ url = "https://antigravity.google", purpose = "Antigravity service (verify origins)" }]
+
 # Forum layout (product policy): permanently pinned top→bottom =
 # История, Статус проектов, Апрувы, Новый проект. Active project topics pin next.
 # System topic exists but is not in the fixed pin stack. Display names for these

@@ -90,6 +90,24 @@ to a single model (`tokenrouter-a-<model>`); `grok-subscription-a/b` and `pi-ope
 already comply. Validate an edited overlay with the new code before restarting anything: a field
 the schema no longer knows stops every service at startup.
 
+### Claude Code and Antigravity CLI profiles
+
+`provider = "claude"` and `provider = "agy"` run as sandboxed CLI profiles
+(`config/registries.example.toml` has disabled `claude-a` and `agy-a` templates; the
+Claude Opus planner and Sonnet executor/reviewer profiles inherit from `claude-a` through
+`base_profile_id`). Like all account profiles they live in the overlay.
+
+- State directories: `/var/lib/vuzol-provider-state/claude-a` and `/var/lib/vuzol-provider-state/agy-a`,
+  owned `110000:vuzol-executor`. They are mounted as `/claude-home` and `/agy-home` in the sandbox.
+- Egress is limited to the profile's `runtime_network.destinations` (`https://api.anthropic.com`
+  for Claude). Confirm the Antigravity origins for your `agy` build before enabling.
+- Build the image on top of the base sandbox. `agy` is copied from the build context and verified
+  by sha256; nothing is downloaded unpinned:
+  `docker build -f Dockerfile.sandbox-claude-agy --build-arg BASE_IMAGE=vuzol-sandbox:latest --build-arg AGY_BINARY=<file> --build-arg AGY_SHA256=<sha256> .`
+  Claude Code is installed from the pinned npm `CLAUDE_CODE_VERSION`.
+- Antigravity terms (Section 6): use only the unmodified `agy -p` CLI. Never extract or reuse its
+  OAuth tokens, and never proxy raw models through it.
+
 ### Role-scoped profiles
 
 Role budgets and model ceilings are separate from an account's shared concurrency limit.

@@ -415,3 +415,59 @@ async def test_provider_step_handler_skips_efficiency_for_api_profiles(
         outcome = await _run_handler(handler, request, profile, result)
     assert "efficiency" not in outcome
     assert not [r for r in caplog.records if r.getMessage() == "execution.efficiency.measured"]
+
+
+@pytest.mark.parametrize("provider", ["claude", "agy"])
+def test_stream_tool_blocks_are_content_free_and_correlated(provider):
+    blocks = [
+        {"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "SECRET"}},
+        {"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "SECRET"}},
+        {"type": "tool_use", "id": "c", "name": "Bash", "input": {"command": "pytest"}},
+        {"type": "tool_use", "id": "w", "name": "Edit", "input": {"file_path": "SECRET"}},
+        None,
+    ]
+    raw = "\n".join(
+        map(
+            json.dumps,
+            [
+                {"type": "assistant", "message": {"content": blocks}},
+                {
+                    "type": "user",
+                    "message": {
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "r"},
+                            {"type": "tool_result", "tool_use_id": "c", "is_error": True},
+                            {"type": "tool_result", "tool_use_id": "missing"},
+                        ]
+                    },
+                },
+                {"type": "assistant", "message": None},
+                {"type": "tool_use", "name": "Glob", "input": {"pattern": "*.py"}},
+            ],
+        )
+    )
+    events = extract_tool_events(raw, provider=provider)
+    assert len(events) == 4
+    assert events[0].kind == "read" and events[0].succeeded is True
+    assert events[1].is_check and events[1].succeeded is False
+    assert events[2].kind == "write" and events[3].kind == "read"
+    assert "SECRET" not in repr(events)
+
+
+def test_agy_standalone_tool_calls_and_results():
+    raw = "\n".join(
+        map(
+            json.dumps,
+            [
+                {
+                    "type": "tool_use",
+                    "tool_id": "a",
+                    "tool_name": "run_shell_command",
+                    "parameters": {"command": "pytest"},
+                },
+                {"type": "tool_result", "tool_id": "a", "status": "error"},
+            ],
+        )
+    )
+    (event,) = extract_tool_events(raw, provider="agy")
+    assert event.is_check and event.succeeded is False

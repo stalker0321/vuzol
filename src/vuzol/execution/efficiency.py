@@ -37,13 +37,15 @@ _CHECK_VERBS = frozenset({"test", "tests", "check", "lint", "clippy", "vet", "ty
 _POLL_PROGRAMS = frozenset({"sleep", "watch", "wait"})
 _READ_TOOLS = frozenset(
     {"read", "read_file", "view", "ls", "list", "list_dir", "grep", "glob", "find", "search"}
-    | {"web_search", "fetch"}
+    | {"web_search", "fetch", "read_many_files", "list_directory", "google_web_search"}
 )
 _WRITE_TOOLS = frozenset(
     {"edit", "write", "write_file", "edit_file", "str_replace", "apply_patch", "file_change"}
-    | {"multi_edit", "create_file"}
+    | {"multi_edit", "create_file", "replace"}
 )
-_SHELL_TOOLS = frozenset({"bash", "shell", "exec", "run_command", "command_execution"})
+_SHELL_TOOLS = frozenset(
+    {"bash", "shell", "exec", "run_command", "command_execution", "run_shell_command"}
+)
 _POLL_TOOLS = frozenset({"sleep", "wait", "watch"})
 _NEUTRAL_PROGRAMS = frozenset({"cd", "echo", "printf", "true", "export", "set"})
 
@@ -142,6 +144,9 @@ def extract_tool_events(raw_stdout: str, *, provider: str) -> tuple[ToolCallEven
             break
         payload = _json_object(line)
         if payload is None:
+            continue
+        if provider in {"claude", "agy"}:
+            _stream_event(payload, events, pending)
             continue
         if provider == "codex" or "item" in payload:
             event = _codex_event(payload)
@@ -259,6 +264,38 @@ def _codex_event(payload: dict[str, object]) -> ToolCallEvent | None:
     if item_type == "web_search":
         return ToolCallEvent("web_search", "read", _digest(item.get("query")), succeeded)
     return None
+
+
+def _stream_event(
+    payload: dict[str, object], events: list[ToolCallEvent], pending: dict[str, int]
+) -> None:
+    message = payload.get("message", payload)
+    if not isinstance(message, dict):
+        return
+    blocks = message.get("content")
+    if not isinstance(blocks, list):
+        blocks = [payload]
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        call_id = block.get("id", block.get("tool_id"))
+        name = block.get("name", block.get("tool_name"))
+        if block.get("type") in ("tool_use", "tool_call") and isinstance(name, str):
+            if len(events) >= MAX_TOOL_EVENTS:
+                break
+            if isinstance(call_id, str):
+                if call_id in pending:
+                    continue
+                pending[call_id] = len(events)
+            events.append(_named_event(name, block.get("input", block.get("parameters"))))
+        elif block.get("type") == "tool_result":
+            index = pending.get(str(block.get("tool_use_id", block.get("tool_id"))))
+            if index is not None:
+                events[index] = replace(
+                    events[index],
+                    succeeded=not bool(block.get("is_error"))
+                    and block.get("status") not in ("error", "failed"),
+                )
 
 
 def _pi_event(

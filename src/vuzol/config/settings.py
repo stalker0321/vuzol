@@ -557,7 +557,7 @@ class ResearchModelChoice(BaseModel):
     profile_id: str = Field(pattern=r"^[a-z][a-z0-9_-]*$")
     model: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
     reasoning_effort: str | None = Field(
-        default=None, pattern=r"^(low|medium|high|xhigh|max|ultra)$"
+        default=None, pattern=r"^(none|low|medium|high|xhigh|max|ultra)$"
     )
 
 

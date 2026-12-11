@@ -373,7 +373,7 @@ class ProviderProfileConfig(FrozenModel):
     # reasoning.effort hint.
     model_reasoning_effort: str | None = Field(
         default=None,
-        pattern=r"^(low|medium|high|xhigh|max|ultra)$",
+        pattern=r"^(none|low|medium|high|xhigh|max|ultra)$",
     )
     # Role-scoped reasoning controls for OpenAI-compatible API profiles.
     # max_reasoning_tokens is only a soft upstream hint: several providers
@@ -524,7 +524,9 @@ class RegistryDocument(FrozenModel):
     sandboxes: tuple[SandboxProfileConfig, ...] = ()
 
 
-SUPPORTED_CLI_PROVIDERS: frozenset[str] = frozenset({"codex", "grok", "kimi", "pi"})
+SUPPORTED_CLI_PROVIDERS: frozenset[str] = frozenset(
+    {"codex", "grok", "kimi", "pi", "claude", "agy"}
+)
 
 
 def supported_profile(profile: ProviderProfileConfig) -> bool:

@@ -100,7 +100,7 @@ async def claim(c):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("provider", ["codex", "grok", "kimi", "pi"])
+@pytest.mark.parametrize("provider", ["codex", "grok", "kimi", "pi", "claude", "agy"])
 async def test_pinned_executor_route_uses_selected_launch_mode_without_fallback(
     route_call, provider
 ):

@@ -1,0 +1,320 @@
+"""Shared stream-json contract for official Claude and Antigravity CLI harnesses.
+
+Credentials remain owned by the CLI in its mounted state directory. This module
+only consumes the CLI's public event stream, never account or OAuth files.
+"""
+
+import json
+import math
+from decimal import Decimal
+from typing import Any
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError, ValidationError
+
+from vuzol.config.models import Capability, ProviderProfileConfig, ProviderRole
+from vuzol.execution.efficiency import extract_tool_events
+from vuzol.providers.domain import (
+    WHOLE_TURN_POLICY,
+    EffectiveProfileState,
+    NormalizedUsage,
+    ProviderErrorCategory,
+    ProviderRequest,
+    ProviderResult,
+    ProviderResultStatus,
+)
+from vuzol.providers.errors import ProviderFailure
+from vuzol.providers.ports import CodexInvocation, CodexProcessTransport
+from vuzol.workflows.ports import CancellationContext
+
+
+def canonical_stream_argv(
+    provider: str,
+    model: str,
+    *,
+    reasoning_effort: str | None = None,
+    read_only: bool = False,
+    output_json_schema: dict[str, Any] | None = None,
+) -> tuple[str, ...]:
+    if provider not in {"claude", "agy"}:
+        raise ValueError("unsupported stream CLI")
+    if not model.strip():
+        raise ValueError("CLI model is required")
+    args = [provider, "-p", "--output-format", "stream-json", "--disable-slash-commands"]
+    if provider == "claude":
+        args.append("--verbose")
+    args.extend(["--model", model])
+    efforts = {"low", "medium", "high", "xhigh", "max"}
+    if provider == "agy":
+        efforts.add("none")
+    if reasoning_effort is not None:
+        if reasoning_effort not in efforts:
+            raise ValueError("unsupported CLI reasoning effort")
+        args.extend(["--effort", reasoning_effort])
+    args.extend(
+        ["--permission-mode", "plan" if read_only else "acceptEdits"]
+        if provider == "claude"
+        else ["--mode", "plan" if read_only else "accept-edits"]
+    )
+    if output_json_schema is not None:
+        args.extend(["--json-schema", json.dumps(output_json_schema, ensure_ascii=False)])
+    return tuple(args)
+
+
+def _events(stdout: str) -> list[dict[str, Any]]:
+    # Also accept a single pretty-printed JSON object from the public JSON mode.
+    try:
+        single = json.loads(stdout)
+    except (ValueError, RecursionError):
+        single = None
+    if isinstance(single, dict):
+        return [single]
+    events = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block["text"]
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+    return ""
+
+
+def _number(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return int(value) if value >= 0 and (isinstance(value, int) or math.isfinite(value)) else None
+
+
+def _error_category(message: str) -> ProviderErrorCategory:
+    message = message.lower()
+    groups = (
+        (ProviderErrorCategory.CANCELLED, ("cancelled", "canceled", "aborted")),
+        (
+            ProviderErrorCategory.AUTHENTICATION,
+            ("401", "unauthorized", "authentication", "expired", "login", "invalid_api_key"),
+        ),
+        (ProviderErrorCategory.QUOTA_EXHAUSTED, ("quota", "usage limit", "credit", "billing")),
+        (ProviderErrorCategory.RATE_LIMITED, ("429", "rate_limit", "rate limit")),
+        (ProviderErrorCategory.TIMEOUT, ("timeout", "timed out")),
+        (
+            ProviderErrorCategory.CONTEXT_TOO_LARGE,
+            (
+                "context_length",
+                "context_too_large",
+                "context limit",
+                "context window",
+                "prompt is too long",
+                "max_tokens",
+            ),
+        ),
+        (ProviderErrorCategory.INVALID_STRUCTURED_OUTPUT, ("invalid output", "invalid_structured")),
+    )
+    for category, markers in groups:
+        if any(marker in message for marker in markers):
+            return category
+    return ProviderErrorCategory.PROVIDER_UNAVAILABLE
+
+
+class StreamCliAdapter:
+    provider: str
+    adapter_version: str
+
+    def __init__(self, transport: CodexProcessTransport) -> None:
+        self._transport = transport
+
+    async def execute(
+        self,
+        request: ProviderRequest,
+        profile: ProviderProfileConfig,
+        cancellation: CancellationContext,
+    ) -> ProviderResult:
+        if profile.runtime_identity is None or profile.state_directory is None:
+            raise ProviderFailure(
+                ProviderErrorCategory.PERMANENT_REQUEST,
+                retryable=False,
+                request_sent=False,
+                safe_summary="CLI profile isolation is incomplete",
+            )
+        if request.sandbox_reference is None:
+            raise ProviderFailure(
+                ProviderErrorCategory.UNSUPPORTED_CAPABILITY,
+                retryable=False,
+                request_sent=False,
+                safe_summary="CLI execution requires an isolated sandbox",
+            )
+        validator = None
+        if request.output_json_schema is not None:
+            try:
+                Draft202012Validator.check_schema(request.output_json_schema)
+                validator = Draft202012Validator(request.output_json_schema)
+            except SchemaError:
+                raise ProviderFailure(
+                    ProviderErrorCategory.PERMANENT_REQUEST,
+                    retryable=False,
+                    request_sent=False,
+                    safe_summary="required output schema is invalid",
+                ) from None
+        if cancellation.requested:
+            raise ProviderFailure(
+                ProviderErrorCategory.CANCELLED,
+                retryable=False,
+                request_sent=False,
+                safe_summary="CLI request cancelled before launch",
+            )
+        read_only = (
+            Capability.CODE_EDIT not in request.required_capabilities
+            or request.role in {ProviderRole.REVIEWER, ProviderRole.LEAD, ProviderRole.PLANNER}
+            or request.sandbox_reference.startswith(("model-call:", "lead-turn:"))
+        )
+        invocation = CodexInvocation(
+            argv=canonical_stream_argv(
+                self.provider,
+                profile.model,
+                reasoning_effort=profile.model_reasoning_effort,
+                read_only=read_only,
+                output_json_schema=request.output_json_schema,
+            ),
+            stdin=json.dumps(
+                {
+                    "schema_version": request.schema_version,
+                    "role": request.role.value,
+                    "original_input": request.original_input,
+                    "task_draft": request.task_draft,
+                    "context": [item.model_dump(mode="json") for item in request.context],
+                    "output_schema": request.output_json_schema,
+                    "execution_policy": WHOLE_TURN_POLICY,
+                },
+                ensure_ascii=False,
+            ),
+            runtime_identity=profile.runtime_identity,
+            state_directory=str(profile.state_directory),
+            timeout_seconds=request.timeout_seconds,
+            sandbox_reference=request.sandbox_reference,
+            task_id=request.task_id,
+            run_id=request.run_id,
+            step_id=request.step_id,
+            profile_id=profile.id,
+            provider_attempt=request.provider_attempt,
+            lease_generation=request.lease_generation,
+        )
+        try:
+            result = await self._transport.run(invocation, cancellation)
+        except RuntimeError as error:
+            category = _error_category(str(error))
+            raise ProviderFailure(
+                category,
+                retryable=category is not ProviderErrorCategory.CANCELLED,
+                request_sent=True,
+                safe_summary=f"{self.provider} supervised transport failed",
+            ) from error
+        events = _events(result.stdout)
+        final: dict[str, Any] = {}
+        assistant: dict[str, Any] = {}
+        failed = result.exit_code != 0
+        errors = [result.stderr] if failed else []
+        session_id = None
+        for event in events:
+            session_id = event.get("session_id", session_id)
+            if event.get("type") == "assistant" or event.get("role") == "assistant":
+                message = event.get("message", event)
+                if isinstance(message, dict):
+                    assistant = message
+            if event.get("type") == "result" or "result" in event:
+                final = event
+            if (
+                event.get("is_error")
+                or event.get("type") == "error"
+                or event.get("error")
+                or event.get("status") in ("error", "failed", "cancelled", "canceled")
+            ):
+                failed = True
+                errors.append(json.dumps(event))
+        body = final or assistant or (events[-1] if events else {})
+        usage = body.get("usage", {})
+        usage = usage if isinstance(usage, dict) else {}
+        cost = body.get("total_cost_usd")
+        measured = NormalizedUsage(
+            input_tokens=_number(usage.get("input_tokens", usage.get("prompt_tokens"))),
+            output_tokens=_number(usage.get("output_tokens", usage.get("completion_tokens"))),
+            cached_tokens=_number(
+                usage.get("cache_read_input_tokens", usage.get("cached_input_tokens"))
+            ),
+            cost_units=Decimal(str(cost)) if _number(cost) is not None else None,
+            duration_ms=result.duration_ms,
+        )
+        if failed or cancellation.requested:
+            category = (
+                ProviderErrorCategory.CANCELLED
+                if cancellation.requested
+                else _error_category("\n".join(errors) if errors else json.dumps(body))
+            )
+            raise ProviderFailure(
+                category,
+                retryable=category
+                not in {
+                    ProviderErrorCategory.CANCELLED,
+                    ProviderErrorCategory.AUTHENTICATION,
+                    ProviderErrorCategory.CONTEXT_TOO_LARGE,
+                },
+                request_sent=True,
+                execution_completed=True,
+                usage=measured,
+                safe_summary=f"{self.provider} CLI failed ({category.value})",
+            )
+        text = _text(body.get("result", body.get("text", body.get("content"))))
+        if self.provider == "agy" and not text:
+            text = _text(assistant.get("content"))
+        structured = None
+        try:
+            if validator is not None:
+                structured = body.get("structured_output")
+                if structured is None:
+                    structured = json.loads(text)
+                if not isinstance(structured, dict):
+                    raise ValueError("expected object")
+                validator.validate(structured)
+            elif not text:
+                raise ValueError("no final response")
+        except (ValueError, ValidationError, RecursionError):
+            raise ProviderFailure(
+                ProviderErrorCategory.INVALID_STRUCTURED_OUTPUT,
+                retryable=True,
+                request_sent=True,
+                execution_completed=True,
+                usage=measured,
+                safe_summary=f"{self.provider} CLI returned invalid output",
+            ) from None
+        return ProviderResult(
+            status=ProviderResultStatus.SUCCEEDED,
+            text=None if structured is not None else text,
+            structured_output=structured,
+            usage=measured,
+            provider_session_id=session_id if isinstance(session_id, str) else None,
+            provider_request_id=body.get("request_id")
+            if isinstance(body.get("request_id"), str)
+            else None,
+            finish_reason=body.get("stop_reason")
+            if isinstance(body.get("stop_reason"), str)
+            else None,
+            adapter_version=self.adapter_version,
+            tool_events=extract_tool_events(result.stdout, provider=self.provider),
+        )
+
+    async def health(self, profile: ProviderProfileConfig) -> EffectiveProfileState:
+        del profile
+        return EffectiveProfileState()

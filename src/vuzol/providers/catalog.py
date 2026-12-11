@@ -8,6 +8,8 @@ from vuzol.config.models import (
     conversation_compatible,
     supported_profile,
 )
+from vuzol.providers.agy import AntigravityCliAdapter
+from vuzol.providers.claude import ClaudeCliAdapter
 from vuzol.providers.codex import CodexCliAdapter
 from vuzol.providers.grok import GrokCliAdapter
 from vuzol.providers.kimi import KimiCliAdapter
@@ -15,6 +17,8 @@ from vuzol.providers.pi import PiCliAdapter
 from vuzol.providers.ports import CodexProcessTransport, ProviderAdapter
 
 CLI_ADAPTERS: dict[str, Callable[[CodexProcessTransport], ProviderAdapter]] = {
+    "claude": ClaudeCliAdapter,
+    "agy": AntigravityCliAdapter,
     "codex": CodexCliAdapter,
     "grok": GrokCliAdapter,
     "kimi": KimiCliAdapter,

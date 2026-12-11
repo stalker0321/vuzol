@@ -47,7 +47,7 @@ class ModelAssignment(BaseModel):
     profile_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,99}$")
     model: str = Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")
     reasoning_effort: str | None = Field(
-        default=None, pattern=r"^(low|medium|high|xhigh|max|ultra)$"
+        default=None, pattern=r"^(none|low|medium|high|xhigh|max|ultra)$"
     )
     content_revision: str = Field(pattern=r"^[0-9a-f]{64}$")
 

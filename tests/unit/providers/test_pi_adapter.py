@@ -156,6 +156,30 @@ async def test_adapter_parses_final_agent_end_and_keeps_prompt_on_stdin() -> Non
 
 
 @pytest.mark.anyio
+async def test_adapter_attaches_content_free_tool_events() -> None:
+    session, *rest = (FIXTURES / "print-json-text.jsonl").read_text().splitlines()
+    tools = [
+        {"type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash"}
+        | {"args": {"command": "uv run pytest -q"}},
+        {"type": "tool_execution_end", "toolCallId": "c1", "toolName": "bash", "isError": False},
+    ]
+    stdout = "\n".join([session, *(json.dumps(event) for event in tools), *rest])
+
+    result = await PiCliAdapter(Transport(stdout)).execute(
+        request(), profile(), CancellationContext()
+    )
+
+    (event,) = result.tool_events
+    assert (event.tool, event.kind, event.succeeded, event.is_check) == (
+        "shell",
+        "command",
+        True,
+        True,
+    )
+    assert "pytest" not in repr(result.tool_events)
+
+
+@pytest.mark.anyio
 async def test_adapter_settles_on_agent_settled_not_first_agent_end() -> None:
     transport = Transport((FIXTURES / "print-json-retry.jsonl").read_text())
     result = await PiCliAdapter(transport).execute(request(), profile(), CancellationContext())

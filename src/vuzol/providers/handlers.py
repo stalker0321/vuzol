@@ -10,7 +10,7 @@ from pathlib import Path
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from vuzol.config.models import Capability, ProviderProfileConfig
+from vuzol.config.models import Capability, LaunchMode, ProviderProfileConfig
 from vuzol.config.registries import ConfigurationBundle
 from vuzol.context.bindings import (
     RESEARCH_SLOT,
@@ -32,6 +32,7 @@ from vuzol.execution.access import (
 )
 from vuzol.execution.artifacts import ArtifactStore
 from vuzol.execution.commit_messages import DatabaseCommitMessageResolver
+from vuzol.execution.efficiency import measure_efficiency
 from vuzol.execution.worktrees import WorktreeService
 from vuzol.interpretation.domain import TaskAction, TaskDraft
 from vuzol.interpretation.provenance import provenance_reference
@@ -445,17 +446,54 @@ class ProviderStepHandler:
                 summary="provider result settled after the step lease was lost",
                 unknown_effects=False,
             )
-        return StepOutcome.succeeded(
-            {
-                "profile_id": profile.id,
-                "model": profile.model,
-                "provider_request_id": result.provider_request_id,
-                "text": result.text,
-                "structured_output": result.structured_output,
-                "output_schema_version": provider_request.output_schema_version,
-                "finish_reason": result.finish_reason,
-            }
+        outcome_result: dict[str, object] = {
+            "profile_id": profile.id,
+            "model": profile.model,
+            "provider_request_id": result.provider_request_id,
+            "text": result.text,
+            "structured_output": result.structured_output,
+            "output_schema_version": provider_request.output_schema_version,
+            "finish_reason": result.finish_reason,
+        }
+        efficiency = self._measure_efficiency(request, profile, result)
+        if efficiency is not None:
+            outcome_result["efficiency"] = efficiency
+        return StepOutcome.succeeded(outcome_result)
+
+    def _measure_efficiency(
+        self,
+        request: StepExecutionRequest,
+        profile: ProviderProfileConfig,
+        result: ProviderResult,
+    ) -> dict[str, object] | None:
+        """Numeric waste metrics for a completed CLI attempt; never prompt or code content."""
+        if profile.launch_mode is not LaunchMode.CLI:
+            return None
+        attempt = request.payload.get("provider_attempt")
+        if not isinstance(attempt, int) or isinstance(attempt, bool):
+            attempt = 1
+        metrics = measure_efficiency(
+            result.tool_events,
+            input_tokens=result.usage.input_tokens,
+            output_tokens=result.usage.output_tokens,
+            cached_input_tokens=result.usage.cached_tokens,
+            wall_time_ms=result.usage.duration_ms,
+            retries=attempt - 1,
         )
+        efficiency = metrics.to_dict()
+        get_logger(__name__).info(
+            "execution.efficiency.measured",
+            extra={
+                "task_id": str(request.task_id),
+                "run_id": str(request.run_id),
+                "step_id": str(request.step_id),
+                "step_type": request.step_type,
+                "profile_id": profile.id,
+                "provider": profile.provider,
+                **efficiency,
+            },
+        )
+        return efficiency
 
     async def _pre_provider_failure(
         self,

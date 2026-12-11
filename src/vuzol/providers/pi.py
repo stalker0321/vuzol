@@ -20,6 +20,7 @@ from jsonschema.exceptions import SchemaError, best_match
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 
 from vuzol.config.models import Capability, ProviderProfileConfig, ProviderRole
+from vuzol.execution.efficiency import extract_tool_events
 from vuzol.observability import get_logger
 from vuzol.providers.domain import (
     WHOLE_TURN_POLICY,
@@ -348,6 +349,7 @@ class PiCliAdapter:
             usage=measured_usage,
             finish_reason=stop_reason,
             adapter_version=self.adapter_version,
+            tool_events=extract_tool_events(result.stdout, provider="pi"),
         )
 
     async def health(self, profile: ProviderProfileConfig) -> EffectiveProfileState:

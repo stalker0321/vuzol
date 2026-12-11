@@ -1,9 +1,13 @@
 """Efficiency telemetry: provider JSONL parsing, waste metrics and comparison."""
 
 import json
+import logging
+import uuid
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from vuzol.config.models import LaunchMode
 from vuzol.execution.efficiency import (
     EFFICIENCY_SCHEMA_VERSION,
     MAX_TOOL_EVENTS,
@@ -13,6 +17,9 @@ from vuzol.execution.efficiency import (
     extract_tool_events,
     measure_efficiency,
 )
+from vuzol.providers.domain import NormalizedUsage, ProviderResult, ProviderResultStatus
+from vuzol.providers.handlers import ProviderStepHandler
+from vuzol.workflows.ports import CancellationContext
 
 
 def _codex_command(command: str, *, exit_code: object = 0, status: str = "completed") -> str:
@@ -284,3 +291,127 @@ def test_compare_efficiency_reports_candidate_minus_baseline() -> None:
     assert delta.wasted_calls == -4 - 2 - 4 - 3
     assert delta.to_dict()["wasted_calls"] == delta.wasted_calls
     assert delta.to_dict()["wall_time_ms"] == -30_000
+
+
+def _handler_fixture(
+    monkeypatch: pytest.MonkeyPatch, *, launch_mode: LaunchMode, payload: dict[str, object]
+) -> tuple[ProviderStepHandler, MagicMock, MagicMock, ProviderResult]:
+    from vuzol.providers import handlers as provider_handlers
+
+    monkeypatch.setattr(provider_handlers, "reconcile_usage", AsyncMock())
+    monkeypatch.setattr(provider_handlers, "record_success_observation", AsyncMock())
+    monkeypatch.setattr(provider_handlers, "account_usage", lambda _profile, usage: usage)
+    transaction = AsyncMock()
+    transaction.__aenter__.return_value = AsyncMock()
+    transaction.__aexit__.return_value = False
+    factory = MagicMock()
+    factory.begin.return_value = transaction
+    handler = ProviderStepHandler(factory, MagicMock(), MagicMock())
+    monkeypatch.setattr(handler, "_accounting", MagicMock())
+    monkeypatch.setattr(handler, "_persist_input_bindings", AsyncMock())
+    stdout = "\n".join(
+        (
+            _codex_command("cat a.py"),
+            _codex_command("cat a.py"),
+            _codex_command("uv run pytest", exit_code=1),
+            _codex_command("uv run pytest", exit_code=1),
+            _codex_command("sleep 10"),
+            _codex_command("uv run pytest"),
+            _codex_command("git diff"),
+        )
+    )
+    result = ProviderResult(
+        status=ProviderResultStatus.SUCCEEDED,
+        text="secret source text",
+        usage=NormalizedUsage(input_tokens=500, output_tokens=40, cached_tokens=300, duration_ms=7),
+        adapter_version="test",
+        tool_events=extract_tool_events(stdout, provider="codex"),
+    )
+    request = MagicMock(
+        task_id=uuid.uuid4(),
+        run_id=uuid.uuid4(),
+        step_id=uuid.uuid4(),
+        step_type="review",
+        payload=payload,
+    )
+    profile = MagicMock(id="codex-a", provider="codex", model="m", launch_mode=launch_mode)
+    return handler, request, profile, result
+
+
+async def _run_handler(
+    handler: ProviderStepHandler, request: MagicMock, profile: MagicMock, result: ProviderResult
+) -> dict[str, object]:
+    adapter = MagicMock()
+    adapter.execute = AsyncMock(return_value=result)
+    outcome = await handler._execute_built(
+        request,
+        CancellationContext(),
+        built=(MagicMock(output_schema_version=None), "codex-a", uuid.uuid4(), "a" * 64),
+        profile=profile,
+        adapter=adapter,
+        access=None,
+    )
+    return outcome.result
+
+
+@pytest.mark.anyio
+async def test_provider_step_handler_persists_and_logs_cli_efficiency(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    handler, request, profile, result = _handler_fixture(
+        monkeypatch, launch_mode=LaunchMode.CLI, payload={"provider_attempt": 3}
+    )
+
+    with caplog.at_level(logging.INFO, logger="vuzol.providers.handlers"):
+        outcome = await _run_handler(handler, request, profile, result)
+
+    efficiency = outcome["efficiency"]
+    assert isinstance(efficiency, dict)
+    assert EfficiencyMetrics.from_dict(efficiency) == EfficiencyMetrics(
+        total_tool_calls=7,
+        duplicate_tool_calls=3,
+        duplicate_read_calls=1,
+        repeated_failed_commands=1,
+        poll_calls=1,
+        post_green_extra_calls=1,
+        retries=2,
+        input_tokens=500,
+        output_tokens=40,
+        cached_input_tokens=300,
+        wall_time_ms=7,
+    )
+    (record,) = [r for r in caplog.records if r.getMessage() == "execution.efficiency.measured"]
+    assert record.__dict__["duplicate_tool_calls"] == 3
+    assert record.__dict__["step_id"] == str(request.step_id)
+    assert "secret source text" not in json.dumps(efficiency)
+    assert all(
+        "secret" not in str(value) and "pytest" not in str(value)
+        for value in record.__dict__.values()
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("attempt", [None, True, "2"])
+async def test_provider_step_handler_defaults_unknown_attempt_to_no_retries(
+    monkeypatch: pytest.MonkeyPatch, attempt: object
+) -> None:
+    handler, request, profile, result = _handler_fixture(
+        monkeypatch, launch_mode=LaunchMode.CLI, payload={"provider_attempt": attempt}
+    )
+    outcome = await _run_handler(handler, request, profile, result)
+    efficiency = outcome["efficiency"]
+    assert isinstance(efficiency, dict)
+    assert efficiency["retries"] == 0
+
+
+@pytest.mark.anyio
+async def test_provider_step_handler_skips_efficiency_for_api_profiles(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    handler, request, profile, result = _handler_fixture(
+        monkeypatch, launch_mode=LaunchMode.API, payload={"provider_attempt": 1}
+    )
+    with caplog.at_level(logging.INFO, logger="vuzol.providers.handlers"):
+        outcome = await _run_handler(handler, request, profile, result)
+    assert "efficiency" not in outcome
+    assert not [r for r in caplog.records if r.getMessage() == "execution.efficiency.measured"]

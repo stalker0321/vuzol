@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vuzol.config.models import Capability, ProviderRole
 from vuzol.discussion.context_budget import CHAT_DOCUMENT_CHARS, CHAT_INPUT_CHARS, CHAT_TEXT_CHARS
+from vuzol.execution.efficiency import MAX_TOOL_EVENTS, ToolCallEvent
 
 WHOLE_TURN_POLICY = (
     "Preserve the entire original_input, not just task_draft.goal or its summary. "
@@ -165,6 +166,8 @@ class ProviderResult(FrozenProviderModel):
     raw_result_reference: str | None = Field(default=None, max_length=500)
     adapter_version: str = Field(min_length=1, max_length=100)
     failure: ProviderFailureDetails | None = None
+    # Content-free tool calls parsed from CLI JSONL; feeds efficiency telemetry.
+    tool_events: tuple[ToolCallEvent, ...] = Field(default=(), max_length=MAX_TOOL_EVENTS)
 
 
 class EffectiveProfileState(FrozenProviderModel):

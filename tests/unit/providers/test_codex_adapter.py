@@ -163,6 +163,19 @@ async def test_codex_structured_jsonl_promotes_final_typed_object(tmp_path: Path
 
 
 @pytest.mark.anyio
+async def test_codex_result_carries_parsed_tool_events(tmp_path: Path) -> None:
+    command = {"type": "command_execution", "command": "bash -lc 'cat a.py'", "exit_code": 0}
+    stdout = json.dumps({"type": "item.completed", "item": command}) + "\n" + codex_jsonl("ok")
+
+    result = await CodexCliAdapter(StaticCodexTransport(stdout)).execute(
+        codex_request(), codex_profile(tmp_path), CancellationContext()
+    )
+
+    (event,) = result.tool_events
+    assert (event.tool, event.kind, event.succeeded) == ("shell", "read", True)
+
+
+@pytest.mark.anyio
 async def test_codex_unstructured_json_looking_text_is_not_promoted(tmp_path: Path) -> None:
     text = '{"looks":"structured"}'
     result = await CodexCliAdapter(StaticCodexTransport(codex_jsonl(text))).execute(

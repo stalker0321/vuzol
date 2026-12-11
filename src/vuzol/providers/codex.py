@@ -11,6 +11,7 @@ from jsonschema.exceptions import SchemaError
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 
 from vuzol.config.models import Capability, ProviderProfileConfig
+from vuzol.execution.efficiency import extract_tool_events
 from vuzol.providers.domain import (
     WHOLE_TURN_POLICY,
     EffectiveProfileState,
@@ -261,6 +262,7 @@ class CodexCliAdapter:
                 str(body["finish_reason"]) if isinstance(body.get("finish_reason"), str) else None
             ),
             adapter_version=self.adapter_version,
+            tool_events=extract_tool_events(result.stdout, provider="codex"),
         )
 
     async def health(self, profile: ProviderProfileConfig) -> EffectiveProfileState:

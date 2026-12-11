@@ -154,7 +154,10 @@ enabled = false
 
 [profiles.runtime_network]
 enabled = true
-destinations = [{ url = "https://api.anthropic.com", purpose = "Claude API" }]
+destinations = [
+  { url = "https://api.anthropic.com", purpose = "Claude API" },
+  { url = "https://console.anthropic.com", purpose = "Claude OAuth token refresh" },
+]
 
 [[profiles]]
 id = "claude-a-opus-planner"
@@ -171,7 +174,6 @@ roles = ["executor", "reviewer"]
 enabled = false
 
 # Google Antigravity account: run only the unmodified `agy -p` binary (see docs/PROVIDERS.md).
-# Add the Google Antigravity egress origins your agy build needs under runtime_network.
 [[profiles]]
 id = "agy-a"
 account_id = "agy-a"
@@ -193,7 +195,13 @@ enabled = false
 
 [profiles.runtime_network]
 enabled = true
-destinations = [{ url = "https://antigravity.google", purpose = "Antigravity service (verify origins)" }]
+destinations = [
+  { url = "https://oauth2.googleapis.com", purpose = "Google OAuth token exchange" },
+  { url = "https://cloudcode-pa.googleapis.com", purpose = "Antigravity primary Cloud Code API" },
+  { url = "https://daily-cloudcode-pa.googleapis.com", purpose = "Antigravity CLI streaming API" },
+  { url = "https://aiplatform.googleapis.com", purpose = "Vertex/Gemini backend API" },
+  { url = "https://aicode.googleapis.com", purpose = "Google AI Code API" },
+]
 
 # Forum layout (product policy): permanently pinned top→bottom =
 # История, Статус проектов, Апрувы, Новый проект. Active project topics pin next.

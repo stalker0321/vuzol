@@ -9,7 +9,7 @@
 ARG BASE_IMAGE=vuzol-sandbox:latest
 FROM ${BASE_IMAGE}
 USER 0:0
-ARG CLAUDE_CODE_VERSION=2.1.310
+ARG CLAUDE_CODE_VERSION=2.1.341
 ARG AGY_BINARY
 ARG AGY_SHA256
 RUN npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \

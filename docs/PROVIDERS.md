@@ -100,7 +100,9 @@ Claude Opus planner and Sonnet executor/reviewer profiles inherit from `claude-a
 - State directories: `/var/lib/vuzol-provider-state/claude-a` and `/var/lib/vuzol-provider-state/agy-a`,
   owned `110000:vuzol-executor`. They are mounted as `/claude-home` and `/agy-home` in the sandbox.
 - Egress is limited to the profile's `runtime_network.destinations` (`https://api.anthropic.com`
-  for Claude). Confirm the Antigravity origins for your `agy` build before enabling.
+  and `https://console.anthropic.com` for Claude; `https://oauth2.googleapis.com`,
+  `https://cloudcode-pa.googleapis.com`, `https://daily-cloudcode-pa.googleapis.com`,
+  `https://aiplatform.googleapis.com`, and `https://aicode.googleapis.com` for Antigravity).
 - Build the image on top of the base sandbox. `agy` is copied from the build context and verified
   by sha256; nothing is downloaded unpinned:
   `docker build -f Dockerfile.sandbox-claude-agy --build-arg BASE_IMAGE=vuzol-sandbox:latest --build-arg AGY_BINARY=<file> --build-arg AGY_SHA256=<sha256> .`

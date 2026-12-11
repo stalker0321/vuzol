@@ -72,7 +72,11 @@ async def test_result_usage_and_stdin(adapter_type):
     assert result.finish_reason == "stop" and result.usage.duration_ms == 12
     invocation = transport.invocation
     assert invocation is not None
-    assert json.loads(invocation.stdin)["original_input"] == '$(untrusted)\n"text"'
+    stdin_data = json.loads(invocation.stdin)
+    if adapter_type is AntigravityCliAdapter:
+        assert stdin_data["event"] == "user"
+        stdin_data = json.loads(stdin_data["message"]["content"])
+    assert stdin_data["original_input"] == '$(untrusted)\n"text"'
     assert "$(untrusted)" not in " ".join(invocation.argv)
     assert (await adapter.health(configured(adapter_type))).healthy
 

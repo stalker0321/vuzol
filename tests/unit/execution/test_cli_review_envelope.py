@@ -75,7 +75,11 @@ def envelope_call(review_call, tmp_path):
     c.envelopes = ExecutionEnvelopeFactory(c.factory, settings, c.runtime.registries)
     c.invocation = CodexInvocation(
         argv=_argv(c.profile),
-        stdin='{"output_schema":null}',
+        stdin=(
+            '{"event":"user","message":{"content":"{\\"output_schema\\":null}"}}\n'
+            if c.profile.provider == "agy"
+            else '{"output_schema":null}'
+        ),
         runtime_identity=c.profile.runtime_identity,
         state_directory=str(c.profile.state_directory),
         timeout_seconds=30,

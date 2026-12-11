@@ -62,6 +62,7 @@ from vuzol.providers.grok import (
 from vuzol.providers.kimi import canonical_kimi_argv
 from vuzol.providers.pi import canonical_pi_argv
 from vuzol.providers.ports import CodexInvocation, CodexProcessResult
+from vuzol.providers.stream_cli import decode_stream_stdin
 from vuzol.storage.models import ProjectDependencySource, Step, SupervisedProcess, Worktree
 from vuzol.storage.types import ProcessOutcome, ProcessStatus, StepStatus, TerminationStage
 from vuzol.workflows.ports import CancellationContext, StepExecutionRequest
@@ -191,6 +192,11 @@ class ExecutionEnvelopeFactory:
                     raise ValueError("CLI reviewer claim does not match the configured profile")
             else:
                 profile = apply_profile_overrides(profile, payload)
+            stdin_body = (
+                decode_stream_stdin(profile.provider, invocation.stdin)
+                if profile.provider in {"claude", "agy"}
+                else None
+            )
             _require_provider_command(
                 invocation.argv,
                 profile.provider,
@@ -199,9 +205,7 @@ class ExecutionEnvelopeFactory:
                 require_read_only=step.step_type in {"execute_agent", "review"},
                 mcp_servers=self._worker_mcp_servers(profile.provider, step.step_type),
                 output_json_schema=(
-                    json.loads(invocation.stdin).get("output_schema")
-                    if profile.provider in {"claude", "agy"}
-                    else None
+                    stdin_body.get("output_schema") if isinstance(stdin_body, dict) else None
                 ),
             )
             project = self._registries.projects.get(worktree.project_id)

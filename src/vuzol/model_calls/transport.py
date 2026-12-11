@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,6 +41,7 @@ from vuzol.model_calls.queue import ModelCallClaim, call_current, current_model_
 from vuzol.model_calls.request import attempt_id, provider_request
 from vuzol.providers.accounts import current_account_execution
 from vuzol.providers.ports import CodexInvocation, CodexProcessResult
+from vuzol.providers.stream_cli import decode_stream_stdin
 from vuzol.storage.errors import LeaseLost
 from vuzol.storage.models import ModelCall, SupervisedProcess
 from vuzol.storage.types import ProcessOutcome, ProcessStatus, TerminationStage
@@ -207,7 +207,7 @@ class ModelCallSandboxTransport:
                 "role": request.role.value,
                 "output_schema": request.output_json_schema,
             }
-            body = json.loads(invocation.stdin)
+            body = decode_stream_stdin(profile.provider, invocation.stdin)
             if (
                 not isinstance(body, dict)
                 or set(body) != {*expected, "execution_policy"}

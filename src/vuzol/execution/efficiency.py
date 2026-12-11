@@ -269,6 +269,31 @@ def _codex_event(payload: dict[str, object]) -> ToolCallEvent | None:
 def _stream_event(
     payload: dict[str, object], events: list[ToolCallEvent], pending: dict[str, int]
 ) -> None:
+    if payload.get("event") == "step_update":
+        step = payload.get("step_update")
+        if (
+            isinstance(step, dict)
+            and step.get("step_type") == "tool"
+            and step.get("state") == "DONE"
+            and len(events) < MAX_TOOL_EVENTS
+        ):
+            info = step.get("tool_info")
+            info_dict = info if isinstance(info, dict) else {}
+            name = step.get("tool_name") or info_dict.get("name")
+            if isinstance(name, str):
+                output = info_dict.get("output")
+                succeeded: bool | None = True
+                if isinstance(output, str) and (
+                    "Command failed to run:" in output
+                    or (
+                        "Command exited with code " in output and "exited with code 0" not in output
+                    )
+                ):
+                    succeeded = False
+                events.append(
+                    replace(_named_event(name, info_dict.get("parameters")), succeeded=succeeded)
+                )
+        return
     message = payload.get("message", payload)
     if not isinstance(message, dict):
         return
@@ -348,7 +373,7 @@ def _named_event(name: str, arguments: object) -> ToolCallEvent:
         with suppress(json.JSONDecodeError, RecursionError):
             arguments = json.loads(arguments)
     if tool in _SHELL_TOOLS and isinstance(arguments, dict):
-        command = arguments.get("command", arguments.get("cmd"))
+        command = arguments.get("command", arguments.get("cmd", arguments.get("CommandLine")))
         if isinstance(command, list):
             command = shlex.join(str(part) for part in command)
         if isinstance(command, str):

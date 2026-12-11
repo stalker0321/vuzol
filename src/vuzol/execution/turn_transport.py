@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import uuid
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
@@ -45,6 +44,7 @@ from vuzol.leadership.persistence import LeadershipInference
 from vuzol.projects.executor_preference import apply_profile_overrides
 from vuzol.providers.accounts import current_account_execution
 from vuzol.providers.ports import CodexInvocation, CodexProcessResult
+from vuzol.providers.stream_cli import decode_stream_stdin
 from vuzol.storage.errors import LeaseLost
 from vuzol.storage.models import SupervisedProcess
 from vuzol.storage.types import ProcessOutcome, ProcessStatus, TerminationStage
@@ -236,7 +236,7 @@ class TurnSandboxTransport:
                 require_prompt_only=profile.provider == "pi" and phase.phase != "planner",
             )
             # Verify the adapter forwarded the frozen phase input, not a different prompt.
-            body = json.loads(invocation.stdin)
+            body = decode_stream_stdin(profile.provider, invocation.stdin)
             expected_body = {
                 "schema_version": phase.request.get("schema_version"),
                 "original_input": phase.request.get("original_input"),

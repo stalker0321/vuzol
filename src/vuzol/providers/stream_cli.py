@@ -40,9 +40,24 @@ def canonical_stream_argv(
         raise ValueError("unsupported stream CLI")
     if not model.strip():
         raise ValueError("CLI model is required")
-    args = [provider, "-p", "--output-format", "stream-json", "--disable-slash-commands"]
     if provider == "claude":
-        args.append("--verbose")
+        args = [
+            "claude",
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--verbose",
+        ]
+    else:
+        args = [
+            "agy",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+        ]
     args.extend(["--model", model])
     efforts = {"low", "medium", "high", "xhigh", "max"}
     if provider == "agy":
@@ -54,11 +69,32 @@ def canonical_stream_argv(
     args.extend(
         ["--permission-mode", "plan" if read_only else "acceptEdits"]
         if provider == "claude"
-        else ["--mode", "plan" if read_only else "accept-edits"]
+        else ["--mode", "plan" if read_only else "accept-edits", "--dangerously-skip-permissions"]
     )
     if output_json_schema is not None:
         args.extend(["--json-schema", json.dumps(output_json_schema, ensure_ascii=False)])
     return tuple(args)
+
+
+def decode_stream_stdin(provider: str, stdin: str) -> object:
+    """Decode the request JSON forwarded on stdin, unwrapping agy's NDJSON envelope."""
+    parsed = json.loads(stdin)
+    if provider != "agy":
+        return parsed
+    if (
+        not isinstance(parsed, dict)
+        or set(parsed) != {"event", "message"}
+        or parsed.get("event") != "user"
+    ):
+        return None
+    message = parsed.get("message")
+    if (
+        not isinstance(message, dict)
+        or set(message) != {"content"}
+        or not isinstance(message.get("content"), str)
+    ):
+        return None
+    return json.loads(message["content"])
 
 
 def _events(stdout: str) -> list[dict[str, Any]]:
@@ -181,6 +217,27 @@ class StreamCliAdapter:
             or request.role in {ProviderRole.REVIEWER, ProviderRole.LEAD, ProviderRole.PLANNER}
             or request.sandbox_reference.startswith(("model-call:", "lead-turn:"))
         )
+        payload_json = json.dumps(
+            {
+                "schema_version": request.schema_version,
+                "role": request.role.value,
+                "original_input": request.original_input,
+                "task_draft": request.task_draft,
+                "context": [item.model_dump(mode="json") for item in request.context],
+                "output_schema": request.output_json_schema,
+                "execution_policy": WHOLE_TURN_POLICY,
+            },
+            ensure_ascii=False,
+        )
+        stdin_payload = (
+            json.dumps(
+                {"event": "user", "message": {"content": payload_json}},
+                ensure_ascii=False,
+            )
+            + "\n"
+            if self.provider == "agy"
+            else payload_json
+        )
         invocation = CodexInvocation(
             argv=canonical_stream_argv(
                 self.provider,
@@ -189,18 +246,7 @@ class StreamCliAdapter:
                 read_only=read_only,
                 output_json_schema=request.output_json_schema,
             ),
-            stdin=json.dumps(
-                {
-                    "schema_version": request.schema_version,
-                    "role": request.role.value,
-                    "original_input": request.original_input,
-                    "task_draft": request.task_draft,
-                    "context": [item.model_dump(mode="json") for item in request.context],
-                    "output_schema": request.output_json_schema,
-                    "execution_policy": WHOLE_TURN_POLICY,
-                },
-                ensure_ascii=False,
-            ),
+            stdin=stdin_payload,
             runtime_identity=profile.runtime_identity,
             state_directory=str(profile.state_directory),
             timeout_seconds=request.timeout_seconds,
@@ -229,18 +275,29 @@ class StreamCliAdapter:
         errors = [result.stderr] if failed else []
         session_id = None
         for event in events:
-            session_id = event.get("session_id", session_id)
+            session_id = event.get("session_id", event.get("conversation_id", session_id))
             if event.get("type") == "assistant" or event.get("role") == "assistant":
                 message = event.get("message", event)
                 if isinstance(message, dict):
                     assistant = message
-            if event.get("type") == "result" or "result" in event:
-                final = event
+            # Antigravity nests its final payload under {"event": "result", "result": {...}}.
+            if event.get("event") == "result" and isinstance(event.get("result"), dict):
+                event_body: dict[str, Any] = event["result"]
+                final = event_body
+                session_id = event_body.get("conversation_id", session_id)
+            else:
+                event_body = event
+                if event.get("type") == "result" or "result" in event:
+                    final = event
+            status = event_body.get("status")
             if (
-                event.get("is_error")
-                or event.get("type") == "error"
-                or event.get("error")
-                or event.get("status") in ("error", "failed", "cancelled", "canceled")
+                event_body.get("is_error")
+                or event_body.get("type") == "error"
+                or event_body.get("error")
+                or (
+                    isinstance(status, str)
+                    and status.lower() in ("error", "failed", "cancelled", "canceled")
+                )
             ):
                 failed = True
                 errors.append(json.dumps(event))
@@ -252,7 +309,10 @@ class StreamCliAdapter:
             input_tokens=_number(usage.get("input_tokens", usage.get("prompt_tokens"))),
             output_tokens=_number(usage.get("output_tokens", usage.get("completion_tokens"))),
             cached_tokens=_number(
-                usage.get("cache_read_input_tokens", usage.get("cached_input_tokens"))
+                usage.get(
+                    "cache_read_input_tokens",
+                    usage.get("cached_input_tokens", usage.get("cache_read_tokens")),
+                )
             ),
             cost_units=Decimal(str(cost)) if _number(cost) is not None else None,
             duration_ms=result.duration_ms,
@@ -276,7 +336,9 @@ class StreamCliAdapter:
                 usage=measured,
                 safe_summary=f"{self.provider} CLI failed ({category.value})",
             )
-        text = _text(body.get("result", body.get("text", body.get("content"))))
+        text = _text(
+            body.get("result", body.get("response", body.get("text", body.get("content"))))
+        )
         if self.provider == "agy" and not text:
             text = _text(assistant.get("content"))
         structured = None
@@ -299,6 +361,7 @@ class StreamCliAdapter:
                 usage=measured,
                 safe_summary=f"{self.provider} CLI returned invalid output",
             ) from None
+        finish = body.get("stop_reason", body.get("finished_reason"))
         return ProviderResult(
             status=ProviderResultStatus.SUCCEEDED,
             text=None if structured is not None else text,
@@ -308,9 +371,7 @@ class StreamCliAdapter:
             provider_request_id=body.get("request_id")
             if isinstance(body.get("request_id"), str)
             else None,
-            finish_reason=body.get("stop_reason")
-            if isinstance(body.get("stop_reason"), str)
-            else None,
+            finish_reason=finish if isinstance(finish, str) else None,
             adapter_version=self.adapter_version,
             tool_events=extract_tool_events(result.stdout, provider=self.provider),
         )

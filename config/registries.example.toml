@@ -197,6 +197,7 @@ enabled = false
 enabled = true
 destinations = [
   { url = "https://oauth2.googleapis.com", purpose = "Google OAuth token exchange" },
+  { url = "https://www.googleapis.com", purpose = "Google OAuth userinfo eligibility check" },
   { url = "https://cloudcode-pa.googleapis.com", purpose = "Antigravity primary Cloud Code API" },
   { url = "https://daily-cloudcode-pa.googleapis.com", purpose = "Antigravity CLI streaming API" },
   { url = "https://aiplatform.googleapis.com", purpose = "Vertex/Gemini backend API" },

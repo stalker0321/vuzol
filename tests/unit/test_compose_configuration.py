@@ -73,3 +73,10 @@ def test_production_compose_isolates_personal_contour_from_interpreter() -> None
     assert "/var/lib/vuzol/secrets/inbox:/run/vuzol-secrets/inbox:ro" in personal
     assert "jev-openrouter.key" not in personal
     assert "jev-runtime.env" not in personal
+
+
+def test_production_compose_chat_default_is_not_codex_a() -> None:
+    compose = (Path(__file__).parents[2] / "deploy/production/compose.yaml").read_text()
+
+    assert "VUZOL_CHAT__PROFILE_ID: codex-a" not in compose
+    assert "VUZOL_CHAT__PROFILE_ID: pi-opencode-go-c-muse" in compose

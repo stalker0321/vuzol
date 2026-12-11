@@ -79,4 +79,4 @@ def test_production_compose_chat_default_is_not_codex_a() -> None:
     compose = (Path(__file__).parents[2] / "deploy/production/compose.yaml").read_text()
 
     assert "VUZOL_CHAT__PROFILE_ID: codex-a" not in compose
-    assert "VUZOL_CHAT__PROFILE_ID: pi-opencode-go-c-muse" in compose
+    assert "VUZOL_CHAT__PROFILE_ID: claude-a-opus-medium" in compose

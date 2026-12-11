@@ -21,7 +21,7 @@ x-roles: &roles
   VUZOL_REGISTRY_FILE: /app/config/registries.toml
   VUZOL_REGISTRY_OVERLAY_FILE: /app/config/account-profiles.toml
   VUZOL_CHAT__ENABLED: "true"
-  VUZOL_CHAT__PROFILE_ID: pi-opencode-go-c-muse
+  VUZOL_CHAT__PROFILE_ID: claude-a-opus-medium
   VUZOL_CHAT__RICH_MESSAGES: "true"
   VUZOL_CHAT__MEMORY_ENABLED: "true"
   VUZOL_EXECUTION__REVIEWER_PROFILE_ID: pi-opencode-go-c-mimo

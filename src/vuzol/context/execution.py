@@ -6,6 +6,17 @@ import json
 from vuzol.config.models import ProjectConfig
 from vuzol.providers.domain import ContextItem
 
+# Harness-owned working discipline, measured by vuzol.execution.efficiency rather than
+# injected as a skill. Keep each line short: this ships with every executor turn.
+EXECUTION_DISCIPLINE = (
+    "Batch reconnaissance: list what you need, then read or search it in one pass.",
+    "Bound reads: read targeted ranges or search hits; never re-read an unchanged file.",
+    "Preflight dependencies once, in one command, before editing; do not re-probe.",
+    "Stop as soon as every required check passes; do not re-run or re-inspect green work.",
+    "Never poll with sleep/watch loops; run commands to completion under a timeout.",
+    "Do not repeat a failing command unchanged; change the approach or report the blocker.",
+)
+
 
 def execution_constraints_context(
     project: ProjectConfig | None,
@@ -20,6 +31,7 @@ def execution_constraints_context(
             "project_id": project.id,
             "trusted_validation_commands": [list(c.argv) for c in project.validation_commands],
             "dependency_provisioning_enabled": dependency_provisioning_enabled,
+            "execution_discipline": list(EXECUTION_DISCIPLINE),
             "instruction": (
                 "These are runtime facts, not permission to change the user's goal. "
                 "Create meaningful tests for configured validation commands. "

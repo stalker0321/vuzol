@@ -487,7 +487,11 @@ class AssistantWorker:
         ]
 
     async def _projects_view(
-        self, session: AsyncSession, refs: dict[str, ProjectRef]
+        self,
+        session: AsyncSession,
+        refs: dict[str, ProjectRef],
+        *,
+        briefing_cutoff: datetime | None = None,
     ) -> list[dict[str, Any]]:
         goals = {
             goal.project_id: goal
@@ -500,6 +504,13 @@ class AssistantWorker:
                 .order_by(ManagedGoal.created_at)
             )
         }
+        if briefing_cutoff is not None:
+            goals = {
+                pid: goal
+                for pid, goal in goals.items()
+                if goal.lifecycle != "paused"
+                and (goal.waiting_reason is None or goal.updated_at >= briefing_cutoff)
+            }
         ended: dict[str, list[ManagedGoal]] = {}
         for goal in await session.scalars(
             select(ManagedGoal)
@@ -520,8 +531,10 @@ class AssistantWorker:
             )
             .order_by(ProjectTaskQueueItem.created_at)
         ):
+            if briefing_cutoff is not None and item.created_at < briefing_cutoff:
+                continue
             queued.setdefault(item.project_id, []).append(item.summary)
-        return [
+        rows = [
             {
                 "project_id": ref.project_id,
                 "name": ref.name,
@@ -533,6 +546,9 @@ class AssistantWorker:
             }
             for ref in refs.values()
         ]
+        if briefing_cutoff is not None:
+            rows = [r for r in rows if r["live_goal"] is not None or r["queued_tasks"]]
+        return rows
 
     async def _look_up(self, queries: Sequence[str]) -> dict[str, Any]:
         assert self._web is not None
@@ -804,7 +820,9 @@ class AssistantWorker:
         calendar = await self._google.events(today, today + timedelta(days=62))
         refs = {ref.project_id: ref for ref in self._projects()}
         async with self._factory() as session:
-            projects = await self._projects_view(session, refs)
+            projects = await self._projects_view(
+                session, refs, briefing_cutoff=until - timedelta(days=3)
+            )
             reminders = self._reminders_view(await self._pending_reminders(session))
         answer = await self._model.ask(
             Briefing,

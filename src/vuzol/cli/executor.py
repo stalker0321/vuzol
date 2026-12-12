@@ -800,6 +800,11 @@ async def _refresh_subscription_limits_tick(
             if token is None and not due_periodic:
                 return False
             profiles = registries.profiles.items()  # type: ignore[attr-defined]
+            sandboxes = registries.sandboxes.items()  # type: ignore[attr-defined]
+            sandbox_image = next(
+                (s.image for s in sandboxes if s.enabled and s.network_mode.value == "https_proxy"),
+                None,
+            )
             await refresh_and_store_subscription_limits(
                 session,
                 profiles,
@@ -809,6 +814,7 @@ async def _refresh_subscription_limits_tick(
                 opencode_snapshots=discovered_bindings(
                     settings.opencode_usage_root, settings.opencode_snapshots
                 ),
+                sandbox_image=sandbox_image,
             )
             if force_chat_ids:
                 chats: list[int] = force_chat_ids

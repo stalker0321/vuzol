@@ -6,7 +6,10 @@ only consumes the CLI's public event stream, never account or OAuth files.
 
 import json
 import math
+from contextlib import suppress
+from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -95,6 +98,56 @@ def decode_stream_stdin(provider: str, stdin: str) -> object:
     ):
         return None
     return json.loads(message["content"])
+
+
+def extract_claude_rate_limits(
+    events: list[dict[str, Any]], *, observed_at: datetime | None = None
+) -> dict[str, Any] | None:
+    """Extract secret-free 5h/7d utilization windows from Claude CLI rate_limit_event lines."""
+    latest: dict[str, Any] | None = None
+    for event in events:
+        if event.get("type") == "rate_limit_event" and isinstance(
+            event.get("rate_limit_info"), dict
+        ):
+            latest = event["rate_limit_info"]
+    if latest is None:
+        return None
+    unified = latest.get("unifiedWindows")
+    if not isinstance(unified, dict):
+        return None
+    out: dict[str, Any] = {
+        "observed_at": (observed_at or datetime.now(UTC)).isoformat(),
+    }
+    for src_key, dst_key in (("five_hour", "five_hour"), ("seven_day", "weekly")):
+        win = unified.get(src_key)
+        if not isinstance(win, dict):
+            continue
+        util = win.get("utilization")
+        resets_at = win.get("resetsAt")
+        if isinstance(util, bool) or not isinstance(util, int | float) or not math.isfinite(util):
+            continue
+        remaining = max(0, min(100, round((1.0 - float(util)) * 100)))
+        reset_iso: str | None = None
+        if isinstance(resets_at, int | float) and not isinstance(resets_at, bool) and resets_at > 0:
+            reset_iso = datetime.fromtimestamp(float(resets_at), UTC).isoformat()
+        out[dst_key] = {"remaining_percent": remaining, "reset_at": reset_iso}
+    return out if ("five_hour" in out or "weekly" in out) else None
+
+
+def claude_rate_limit_snapshot_path(state_directory: Path, account_key: str) -> Path:
+    safe_key = "".join(ch for ch in account_key if ch.isalnum() or ch in ("-", "_")) or "claude"
+    return state_directory.parent / f".{safe_key}.rate-limits.json"
+
+
+def record_claude_rate_limits(
+    state_directory: Path, account_key: str, observation: dict[str, Any]
+) -> None:
+    """Best-effort atomic write of the latest Claude CLI rate-limit observation."""
+    with suppress(OSError, ValueError):
+        target = claude_rate_limit_snapshot_path(state_directory, account_key)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(observation, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(target)
 
 
 def _events(stdout: str) -> list[dict[str, Any]]:
@@ -269,6 +322,14 @@ class StreamCliAdapter:
                 safe_summary=f"{self.provider} supervised transport failed",
             ) from error
         events = _events(result.stdout)
+        if self.provider == "claude":
+            rate_limits = extract_claude_rate_limits(events)
+            if rate_limits is not None:
+                record_claude_rate_limits(
+                    profile.state_directory,
+                    profile.account_id or profile.id,
+                    rate_limits,
+                )
         final: dict[str, Any] = {}
         assistant: dict[str, Any] = {}
         failed = result.exit_code != 0

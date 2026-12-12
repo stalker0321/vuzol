@@ -23,6 +23,7 @@ from vuzol.ops.health_report import (
     render,
     save_alert_state,
 )
+from vuzol.providers.subscription_limits import subscription_profiles
 from vuzol.storage import create_engine, create_session_factory, resolve_database_dsn
 
 SERVICES = (
@@ -101,15 +102,24 @@ def _run_alerts(
 async def _collect(
     *, services: tuple[str, ...], backup_unit: str, usage_dir: Path | None
 ) -> tuple[HostFacts, DatabaseFacts, datetime]:
-    settings = get_runtime_configuration(validate_profile_credentials=False).settings
+    runtime = get_runtime_configuration(validate_profile_credentials=False)
+    settings = runtime.settings
+    visible_profiles = subscription_profiles(runtime.registries.profiles.items())
+    active_profile_ids = {p.id for p in visible_profiles}
+    active_account_ids = {p.account_id or p.id for p in visible_profiles}
     engine = create_engine(settings, resolve_database_dsn(settings))
     now = datetime.now(UTC)
     try:
         async with create_session_factory(engine)() as session:
-            db = await database_facts(session, now=now)
+            db = await database_facts(session, now=now, active_profile_ids=active_profile_ids)
     finally:
         await engine.dispose()
-    host = host_facts(services=services, backup_unit=backup_unit, usage_dir=usage_dir)
+    host = host_facts(
+        services=services,
+        backup_unit=backup_unit,
+        usage_dir=usage_dir,
+        active_account_ids=active_account_ids,
+    )
     return host, db, now
 
 

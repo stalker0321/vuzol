@@ -301,6 +301,7 @@ class InboxWorker:
             ),
             images=images,
         )
+        question = _comment_question(comment, cards.question)
         await self._store(
             batch_id,
             chat_id,
@@ -308,7 +309,7 @@ class InboxWorker:
             cards.cards,
             evidence,
             reply_to=messages[-1].message_id,
-            question=cards.question,
+            question=question,
         )
 
     async def _route(
@@ -320,6 +321,9 @@ class InboxWorker:
         replied: InboxItem | None,
         messages: Sequence[InboxMessage],
     ) -> None:
+        if replied is None and await self._has_pending_content_batch(chat_id, batch_id):
+            # A forwarded post arrived just before this message and its card is still being built.
+            raise InboxModelError("waiting for pending forwarded batch")
         recent = None if replied else await self._recent_item(chat_id)
         conversation = await self._conversation(chat_id, messages)
         route = await self._model.ask(
@@ -340,19 +344,29 @@ class InboxWorker:
             replied if route.target == "replied" else recent if route.target == "recent" else None
         )
         target = target or replied
-        if route.action == "save":
+        if (
+            target is None
+            and recent is not None
+            and route.action == "ask"
+            and datetime.now(UTC) - recent.created_at <= timedelta(minutes=15)
+        ):
+            target = recent
+        action = route.action
+        if action == "update" and "?" in words and target is not None:
+            action = "ask"
+        if action == "save":
             await self._save(batch_id, chat_id, user_id, messages, "", messages, lookup=True)
-        elif route.action == "ask" and target is not None:
+        elif action == "ask" and target is not None:
             await self._answer([target], words, chat_id, reply_to=anchor, key=str(batch_id))
 
-        elif route.action in {"ask", "web"}:
+        elif action in {"ask", "web"}:
             # A question for the internet, or one whose record could not be found.
             await self._answer([], words, chat_id, reply_to=anchor, key=str(batch_id))
-        elif route.action == "search":
+        elif action == "search":
             await self._search(route, words, chat_id, user_id, reply_to=anchor, key=str(batch_id))
-        elif route.action == "update" and target is not None and route.patch is not None:
+        elif action == "update" and target is not None and route.patch is not None:
             await self._update(target, route.patch, chat_id, reply_to=anchor, key=str(batch_id))
-        elif route.action == "delete" and target is not None:
+        elif action == "delete" and target is not None:
             await self._delete(target, chat_id, reply_to=anchor, key=str(batch_id))
         else:
             text = route.reply or "Не понял, к какой записи это. Ответь реплаем на её карточку."
@@ -1033,6 +1047,48 @@ class InboxWorker:
             item = await session.get(InboxItem, item_id) if item_id else None
             return item if item is not None and item.removed_at is None else None
 
+    async def _has_pending_content_batch(self, chat_id: int, current_batch_id: uuid.UUID) -> bool:
+        since = datetime.now(UTC) - timedelta(seconds=90)
+        async with self._factory() as session:
+            recent_messages = list(
+                await session.scalars(
+                    select(InboxMessage)
+                    .where(
+                        InboxMessage.chat_id == chat_id,
+                        InboxMessage.received_at >= since,
+                        InboxMessage.batch_id.is_not(None),
+                        InboxMessage.batch_id != current_batch_id,
+                    )
+                    .order_by(InboxMessage.received_at.desc())
+                    .limit(10)
+                )
+            )
+            pending_batches = {
+                msg.batch_id
+                for msg in recent_messages
+                if msg.batch_id is not None and _is_content(msg)
+            }
+            if not pending_batches:
+                return False
+            saved_batches = set(
+                await session.scalars(
+                    select(InboxItem.batch_id).where(InboxItem.batch_id.in_(pending_batches))
+                )
+            )
+            unsaved = pending_batches - saved_batches
+            if not unsaved:
+                return False
+            keys = [f"inbox:analyze:{bid}" for bid in unsaved]
+            active = await session.scalar(
+                select(TransactionalOutbox.id)
+                .where(
+                    TransactionalOutbox.idempotency_key.in_(keys),
+                    TransactionalOutbox.status.in_((DeliveryStatus.PENDING, DeliveryStatus.LEASED)),
+                )
+                .limit(1)
+            )
+            return active is not None
+
     async def _recent_item(self, chat_id: int) -> InboxItem | None:
         since = datetime.now(UTC) - timedelta(minutes=self._settings.followup_minutes)
         async with self._factory() as session:
@@ -1064,6 +1120,54 @@ class InboxWorker:
     def _prompt(self, template: str) -> str:
         now = datetime.now(ZoneInfo(self._settings.timezone))
         return template.format(tz=self._settings.timezone, now=now.isoformat(timespec="minutes"))
+
+
+_QUESTION_MARKERS = (
+    "?",
+    "как ",
+    "что ",
+    "чем ",
+    "почему",
+    "зачем",
+    "какой",
+    "какая",
+    "какие",
+    "стоит ли",
+    "можно ли",
+    "завед",
+    "пойд",
+    "сработ",
+    "вытян",
+    "потян",
+    "подскаж",
+    "посмотр",
+    "оцени",
+    "сравни",
+    "разбери",
+    "посоветуй",
+    "объясни",
+    "расскажи",
+    "трейд",
+    "плюс",
+    "минус",
+    "норм",
+    "лучше",
+    "хуже",
+    "альтернатив",
+)
+
+
+def _comment_question(comment: str, model_question: str | None) -> str | None:
+    """Guarantee an answer when the owner attached a real question to a forwarded post."""
+    if model_question and model_question.strip():
+        return model_question.strip()
+    cleaned = comment.strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    if any(marker in lowered for marker in _QUESTION_MARKERS):
+        return cleaned
+    return None
 
 
 def _is_content(message: InboxMessage) -> bool:

@@ -16,7 +16,9 @@ import asyncio
 import base64
 import html
 import json
+import os
 import re
+import subprocess
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
@@ -44,6 +46,7 @@ from vuzol.providers.grok_limit_snapshot import (
 )
 from vuzol.providers.opencode_usage import GoUsage
 from vuzol.providers.quota import QuotaWindow
+from vuzol.providers.stream_cli import claude_rate_limit_snapshot_path
 from vuzol.providers.subscription_plan import SubscriptionPlan, reported_plan
 from vuzol.storage.models import SubscriptionLimitSnapshotRow
 
@@ -125,6 +128,8 @@ _SAFE_UNAVAILABLE_DETAILS: Final = {
     "usage_clock_skew": "Время ответа usage некорректно; остаток неизвестен.",
     "usage_stale": "Ответ usage устарел; остаток неизвестен.",
     "usage_redirect_denied": "Перенаправление usage отклонено; секрет не пересылался.",
+    "cli_not_logged_in": "Аккаунт не авторизован в CLI. Нужен вход владельца.",
+    "sandbox_image_missing": "Образ sandbox не настроен для проверки лимитов CLI.",
 }
 
 
@@ -168,6 +173,8 @@ _SHORT_UNAVAILABLE_DETAILS: Final = {
     "usage_timeout": "время запроса истекло",
     "usage_unavailable": "сервис лимитов недоступен",
     "usage_schema_invalid": "формат лимитов изменился",
+    "cli_not_logged_in": "нужен вход в CLI",
+    "sandbox_image_missing": "нет образа sandbox",
     "usage_oversized": "ответ лимитов слишком большой",
     "usage_clock_skew": "неверное время ответа",
     "usage_stale": "данные устарели",
@@ -359,6 +366,7 @@ async def collect_subscription_limits(
     grok_limit_snapshot_file: Path | None = None,
     grok_limit_snapshot_max_age: timedelta | None = None,
     opencode_snapshots: tuple[OpenCodeSnapshotBinding, ...] = (),
+    sandbox_image: str | None = None,
 ) -> tuple[SubscriptionLimitSnapshot, ...]:
     """Fetch limit snapshots for every configured subscription profile."""
 
@@ -376,6 +384,7 @@ async def collect_subscription_limits(
                 grok_limit_snapshot_file=grok_limit_snapshot_file,
                 grok_limit_snapshot_max_age=grok_limit_snapshot_max_age,
                 opencode_snapshots=opencode_snapshots,
+                sandbox_image=sandbox_image,
             )
 
     return tuple(await asyncio.gather(*(collect(profile) for profile in selected)))
@@ -530,6 +539,7 @@ async def refresh_and_store_subscription_limits(
     grok_limit_snapshot_file: Path | None = None,
     grok_limit_snapshot_max_age: timedelta | None = None,
     opencode_snapshots: tuple[OpenCodeSnapshotBinding, ...] = (),
+    sandbox_image: str | None = None,
 ) -> tuple[SubscriptionLimitSnapshot, ...]:
     """Collect limits (legacy host and/or Grok snapshot) and persist for delivery."""
 
@@ -539,6 +549,7 @@ async def refresh_and_store_subscription_limits(
         grok_limit_snapshot_file=grok_limit_snapshot_file,
         grok_limit_snapshot_max_age=grok_limit_snapshot_max_age,
         opencode_snapshots=opencode_snapshots,
+        sandbox_image=sandbox_image,
     )
     await persist_subscription_limits(session, snapshots)
     return snapshots
@@ -552,6 +563,7 @@ def collect_profile_limits(
     grok_limit_snapshot_file: Path | None = None,
     grok_limit_snapshot_max_age: timedelta | None = None,
     opencode_snapshots: tuple[OpenCodeSnapshotBinding, ...] = (),
+    sandbox_image: str | None = None,
 ) -> SubscriptionLimitSnapshot:
     """Collect one profile's limits.
 
@@ -596,6 +608,10 @@ def collect_profile_limits(
                 grok_limit_snapshot_file=grok_limit_snapshot_file,
                 grok_limit_snapshot_max_age=grok_limit_snapshot_max_age,
             )
+        if profile.provider == "agy":
+            return _collect_agy(profile, observed, sandbox_image=sandbox_image)
+        if profile.provider == "claude":
+            return _collect_claude(profile, observed, sandbox_image=sandbox_image)
     except Exception as error:  # pragma: no cover - defensive boundary
         return _unavailable(profile, observed, type(error).__name__)
     return _unavailable(profile, observed, "collector_not_supported")
@@ -855,7 +871,221 @@ def _company_and_default_plan(provider: str) -> tuple[str, str]:
     if provider == "pi":
         # Owner 2026-11-25: every Go account reads «OpenCode», whether its limits are read or not.
         return "OpenCode", "тариф неизвестен"
+    if provider == "claude":
+        return "Anthropic / Claude", "тариф неизвестен"
+    if provider == "agy":
+        return "Google / Antigravity", "тариф неизвестен"
     return provider, "тариф неизвестен"
+
+
+def _run_sandbox_cli(
+    sandbox_image: str,
+    *,
+    state_directory: Path,
+    mount_target: str,
+    env_vars: dict[str, str],
+    argv: tuple[str, ...],
+    network_none: bool = False,
+    timeout: float = 25.0,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--read-only",
+        "--memory",
+        "512m",
+        "--pids-limit",
+        "64",
+        "--tmpfs",
+        "/tmp:size=64m",  # noqa: S108 - bounded container tmpfs
+    ]
+    if network_none:
+        cmd.extend(["--network", "none"])
+    cmd.extend(["-v", f"{state_directory}:{mount_target}"])
+    for key, value in env_vars.items():
+        cmd.extend(["-e", f"{key}={value}"])
+    cmd.append(sandbox_image)
+    cmd.extend(argv)
+    env = dict(os.environ)
+    env.setdefault("DOCKER_HOST", f"unix:///run/user/{os.getuid()}/docker.sock")
+    return subprocess.run(  # noqa: S603 - fixed docker sandbox CLI command
+        cmd, capture_output=True, text=True, timeout=timeout, env=env, check=False
+    )
+
+
+def parse_agy_usage_tsv(
+    profile: ProviderProfileConfig, stdout: str, observed: datetime
+) -> SubscriptionLimitSnapshot | None:
+    """Parse tab-separated output of the official ``agy usage`` CLI command."""
+    groups: dict[str, dict[str, LimitWindow]] = {}
+    for line in stdout.splitlines():
+        parts = [part.strip() for part in line.split("\t")]
+        if len(parts) < 3:
+            continue
+        group, metric, pct_raw = parts[0], parts[1].lower(), parts[2]
+        reset_raw = parts[3] if len(parts) > 3 else ""
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)%", pct_raw)
+        if not match:
+            continue
+        remaining = max(0, min(100, round(float(match.group(1)))))
+        reset_at: datetime | None = None
+        if reset_raw:
+            try:
+                reset_at = _utc(datetime.fromisoformat(reset_raw.replace("Z", "+00:00")))
+            except ValueError:
+                reset_at = None
+        bucket = groups.setdefault(group, {})
+        if "five hour" in metric:
+            bucket["five_hour"] = LimitWindow(
+                remaining_percent=remaining,
+                reset_at=reset_at,
+                window_seconds=_FIVE_HOUR_SECONDS,
+                available=True,
+            )
+        elif "weekly" in metric:
+            bucket["weekly"] = LimitWindow(
+                remaining_percent=remaining,
+                reset_at=reset_at,
+                window_seconds=_WEEKLY_SECONDS,
+                available=True,
+            )
+    if not groups:
+        return None
+    preferred = next(
+        (windows for name, windows in groups.items() if "gemini" in name.lower()),
+        next(iter(groups.values())),
+    )
+    empty = LimitWindow(None, None, available=False, detail="—")
+    plan = reported_plan("agy", "antigravity", source="agy_cli", observed_at=observed)
+    return SubscriptionLimitSnapshot(
+        profile_id=profile.id,
+        company="Google / Antigravity",
+        plan_label=plan.label,
+        five_hour=preferred.get("five_hour", empty),
+        weekly=preferred.get("weekly", empty),
+        observed_at=observed,
+        ok=True,
+        plan=plan,
+    )
+
+
+def _collect_agy(
+    profile: ProviderProfileConfig, observed: datetime, *, sandbox_image: str | None
+) -> SubscriptionLimitSnapshot:
+    if profile.state_directory is None:
+        return _unavailable(profile, observed, "state_directory missing")
+    if not sandbox_image:
+        return _unavailable(profile, observed, "sandbox_image_missing")
+    try:
+        proc = _run_sandbox_cli(
+            sandbox_image,
+            state_directory=profile.state_directory,
+            mount_target="/agy-home",
+            env_vars={"HOME": "/agy-home", "XDG_CONFIG_HOME": "/agy-home/.config"},
+            argv=("agy", "usage"),
+            timeout=25.0,
+        )
+    except subprocess.TimeoutExpired:
+        return _unavailable(profile, observed, "usage_timeout")
+    except OSError:
+        return _unavailable(profile, observed, "usage_unavailable")
+    if proc.returncode != 0:
+        err = (proc.stderr + "\n" + proc.stdout).lower()
+        if "not signed in" in err or "sign in" in err or "login" in err:
+            return _unavailable(profile, observed, "cli_not_logged_in")
+        return _unavailable(profile, observed, "usage_unavailable")
+    parsed = parse_agy_usage_tsv(profile, proc.stdout, observed)
+    return parsed if parsed is not None else _unavailable(profile, observed, "usage_schema_invalid")
+
+
+def _window_from_claude_cache(
+    entry: object, *, window_seconds: int, observed: datetime
+) -> LimitWindow:
+    if not isinstance(entry, dict):
+        return LimitWindow(None, None, available=False, detail="—")
+    remaining = entry.get("remaining_percent")
+    if isinstance(remaining, bool) or not isinstance(remaining, int):
+        return LimitWindow(None, None, available=False, detail="—")
+    reset_at: datetime | None = None
+    raw_reset = entry.get("reset_at")
+    if isinstance(raw_reset, str) and raw_reset:
+        try:
+            reset_at = _utc(datetime.fromisoformat(raw_reset.replace("Z", "+00:00")))
+        except ValueError:
+            reset_at = None
+    # Once the reset time passes, the window has refilled to 100%.
+    if reset_at is not None and reset_at <= observed:
+        return LimitWindow(
+            remaining_percent=100,
+            reset_at=None,
+            window_seconds=window_seconds,
+            available=True,
+        )
+    return LimitWindow(
+        remaining_percent=max(0, min(100, remaining)),
+        reset_at=reset_at,
+        window_seconds=window_seconds,
+        available=True,
+    )
+
+
+def _collect_claude(
+    profile: ProviderProfileConfig, observed: datetime, *, sandbox_image: str | None
+) -> SubscriptionLimitSnapshot:
+    if profile.state_directory is None:
+        return _unavailable(profile, observed, "state_directory missing")
+    if not sandbox_image:
+        return _unavailable(profile, observed, "sandbox_image_missing")
+    try:
+        proc = _run_sandbox_cli(
+            sandbox_image,
+            state_directory=profile.state_directory,
+            mount_target="/claude-home",
+            env_vars={"HOME": "/claude-home", "CLAUDE_CONFIG_DIR": "/claude-home"},
+            argv=("claude", "auth", "status"),
+            network_none=True,
+            timeout=15.0,
+        )
+    except subprocess.TimeoutExpired:
+        return _unavailable(profile, observed, "usage_timeout")
+    except OSError:
+        return _unavailable(profile, observed, "usage_unavailable")
+    try:
+        status = json.loads(proc.stdout)
+    except ValueError:
+        return _unavailable(profile, observed, "usage_schema_invalid")
+    if not isinstance(status, dict) or not status.get("loggedIn"):
+        return _unavailable(profile, observed, "cli_not_logged_in")
+    raw_tier = status.get("planTier") or status.get("subscriptionType")
+    plan = reported_plan("claude", raw_tier, source="claude_cli", observed_at=observed)
+    empty = LimitWindow(None, None, available=False, detail="—")
+    five_hour, weekly = empty, empty
+    cache_path = claude_rate_limit_snapshot_path(
+        profile.state_directory, profile.account_id or profile.id
+    )
+    if cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cached = None
+        if isinstance(cached, dict):
+            five_hour = _window_from_claude_cache(
+                cached.get("five_hour"), window_seconds=_FIVE_HOUR_SECONDS, observed=observed
+            )
+            weekly = _window_from_claude_cache(
+                cached.get("weekly"), window_seconds=_WEEKLY_SECONDS, observed=observed
+            )
+    return SubscriptionLimitSnapshot(
+        profile_id=profile.id,
+        company="Anthropic / Claude",
+        plan_label=plan.label,
+        five_hour=five_hour,
+        weekly=weekly,
+        observed_at=observed,
+        ok=True,
+        plan=plan,
+    )
 
 
 def _collect_codex(profile: ProviderProfileConfig, observed: datetime) -> SubscriptionLimitSnapshot:

@@ -126,12 +126,16 @@ CARD_PROMPT = (
     "push), license, and anything risky in how it installs or runs (curl|sh, postinstall "
     "scripts, broad permissions, telemetry). Say plainly when evidence is thin.\n"
     "- tags: 2-6 short lowercase topic words, in Russian or common English terms.\n"
-    "- question: the owner's own comment if it asks for an opinion, analysis or comparison; "
-    "null when it only labels or asks to save."
+    "- question: ALWAYS copy or paraphrase owner_comment here whenever it asks a question, "
+    "asks for an opinion, hardware/compatibility check, trade-offs, comparison, or analysis "
+    "(e.g. «заведется на моей 4060?», «на чем запустить?», «стоит ли?», «норм тема?»). "
+    "Return null ONLY when owner_comment is empty or is purely a short save/category label "
+    "(e.g. «почитать», «сохрани в фильмы»)."
 )
 
 ROUTE_PROMPT = (
-    _COMMON + "\nThe owner wrote to the inbox in their own words (text or a voice note). "
+    _COMMON  # noqa: S608
+    + "\nThe owner wrote to the inbox in their own words (text or a voice note). "
     "You can search the web and GitHub: the server runs the searches for ask, search and web. "
     "Never say you cannot search the internet. Decide:\n"
     "- save: they give something to keep (a book or film name, a thought, a date, a link "
@@ -146,7 +150,9 @@ ROUTE_PROMPT = (
     '- web: a question that needs the internet and is not about one record ("поищи в инете", '
     '"что сейчас лучше для X?"). When it continues the latest record, prefer ask with '
     "target=recent.\n"
-    "- update: a correction to a record (date, title, category, tags...). Fill patch with only "
+    "- update: ONLY when the owner explicitly asks to edit/correct/re-tag/move fields of a "
+    "saved record (date, title, category, tags...). Never pick update for a question or a "
+    "conversational reaction/opinion about a record — those are ask or chat. Fill patch with only "
     "the changed fields. For a category change choose category from the supplied catalog, "
     "or new_category only when no description fits: give slug (lowercase Latin letters "
     "with single hyphens, at most 30 characters), Russian name, emoji, description and "

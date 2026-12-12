@@ -12,7 +12,7 @@ import json
 import os
 import subprocess
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -219,7 +219,12 @@ def _usage(account: str, snapshot: dict[str, object], *, now: datetime) -> list[
     return findings
 
 
-async def database_facts(session: AsyncSession, *, now: datetime) -> DatabaseFacts:
+async def database_facts(
+    session: AsyncSession,
+    *,
+    now: datetime,
+    active_profile_ids: Collection[str] | None = None,
+) -> DatabaseFacts:
     since = now - WINDOW
     blocked = (
         await session.execute(
@@ -269,7 +274,7 @@ async def database_facts(session: AsyncSession, *, now: datetime) -> DatabaseFac
             TransactionalOutbox.updated_at >= since,
         )
     )
-    snapshots = await session.execute(
+    snapshot_query = (
         select(
             SubscriptionLimitSnapshotRow.profile_id,
             SubscriptionLimitSnapshotRow.ok,
@@ -280,6 +285,11 @@ async def database_facts(session: AsyncSession, *, now: datetime) -> DatabaseFac
         .where(SubscriptionLimitSnapshotRow.observed_at >= now - ACCOUNT_SNAPSHOT_MAX_AGE)
         .order_by(SubscriptionLimitSnapshotRow.profile_id)
     )
+    if active_profile_ids is not None:
+        snapshot_query = snapshot_query.where(
+            SubscriptionLimitSnapshotRow.profile_id.in_(tuple(active_profile_ids))
+        )
+    snapshots = await session.execute(snapshot_query)
     accounts = []
     for profile_id, ok, detail, five_hour, weekly in snapshots:
         if ok and 0 in (five_hour, weekly):
@@ -298,12 +308,20 @@ async def database_facts(session: AsyncSession, *, now: datetime) -> DatabaseFac
     )
 
 
-def host_facts(*, services: tuple[str, ...], backup_unit: str, usage_dir: Path | None) -> HostFacts:
+def host_facts(
+    *,
+    services: tuple[str, ...],
+    backup_unit: str,
+    usage_dir: Path | None,
+    active_account_ids: Collection[str] | None = None,
+) -> HostFacts:
     usage = os.statvfs("/")
     total = usage.f_blocks * usage.f_frsize
     free = usage.f_bavail * usage.f_frsize
     snapshots: dict[str, dict[str, object]] = {}
     for usage_file in sorted(usage_dir.glob("*/usage.json")) if usage_dir is not None else []:
+        if active_account_ids is not None and usage_file.parent.name not in active_account_ids:
+            continue
         try:
             loaded = json.loads(usage_file.read_text())
         except (OSError, ValueError):

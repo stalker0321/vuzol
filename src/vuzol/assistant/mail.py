@@ -73,8 +73,9 @@ BRIEFING_PROMPT = (
     "text: short blocks, each only when it has something: **Сегодня** — today's calendar "
     "events with times and the reminders due today; **Почта** — what in the new email matters "
     "(someone waits for a reply, a delivery, a bill, a change of plans), one line each, no "
-    "ads or newsletters, nothing the offers already say; **Проекты** — projects whose goal "
-    "waits for the owner. When there is nothing at all, one line that the day is free. No "
+    "ads or newsletters, nothing the offers already say; **Проекты** — ONLY projects with "
+    "fresh activity waiting for the owner (skip long-paused pilots or untouched multi-day drafts). "
+    "When there is nothing at all, one line that the day is free. No "
     "greeting: the system adds it. Bullets with «• », bold with **text**.\n"
     "offers: what to act on in the email.\n" + _OFFER_RULES
 )

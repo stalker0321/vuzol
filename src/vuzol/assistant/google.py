@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 from datetime import date, datetime, timedelta
+from email.message import EmailMessage
 from html import unescape
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ import httpx
 SCOPES = (
     "https://www.googleapis.com/auth/calendar.events",
     "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.send",
 )
 TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105 - a URL, not a secret
 _CALENDAR = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
@@ -146,18 +149,58 @@ class GoogleAccount:
                     "subject": headers.get("subject"),
                     "date": headers.get("date"),
                     "snippet": unescape(message.get("snippet", "")),
-                    "text": _plain_text(message.get("payload", {}))[:_BODY_CHARS],
+                    "text": _message_text(message.get("payload", {}))[:_BODY_CHARS],
                 }
             )
         return found
 
+    async def send_email(self, *, to: str, subject: str, body: str) -> str:
+        """Send a plain-text email via Gmail after explicit owner confirmation."""
+        msg = EmailMessage()
+        msg["To"] = to
+        msg["Subject"] = subject
+        msg.set_content(body)
+        raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+        response = await self._call("POST", f"{_GMAIL}/send", json={"raw": raw})
+        if response.status_code == 403:
+            raise GoogleError("gmail_send_scope_missing")
+        if response.status_code not in (200, 201):
+            raise GoogleError(f"gmail_send_{response.status_code}")
+        return str(response.json().get("id", ""))
 
-def _plain_text(part: dict[str, Any]) -> str:
-    if part.get("mimeType") == "text/plain" and part.get("body", {}).get("data"):
+
+def _message_text(part: dict[str, Any]) -> str:
+    plain = _part_body(part, "text/plain")
+    if plain.strip():
+        return plain
+    raw_html = _part_body(part, "text/html")
+    return _html_to_text(raw_html) if raw_html else ""
+
+
+def _part_body(part: dict[str, Any], mime: str) -> str:
+    if part.get("mimeType") == mime and part.get("body", {}).get("data"):
         data = part["body"]["data"]
         return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode(errors="replace")
     for child in part.get("parts", []) or []:
-        text = _plain_text(child)
+        text = _part_body(child, mime)
         if text:
             return text
     return ""
+
+
+def _html_to_text(raw_html: str) -> str:
+    cleaned = re.sub(r"(?is)<(script|style|head)[^>]*>.*?</\1>", " ", raw_html)
+
+    def _keep_link(match: re.Match[str]) -> str:
+        href = unescape(match.group(1)).strip()
+        label = re.sub(r"(?s)<[^>]+>", "", match.group(2)).strip()
+        if href.startswith(("http://", "https://")) and href not in label:
+            return f"{label} ({href})" if label else href
+        return label
+
+    cleaned = re.sub(r'(?is)<a\s+[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', _keep_link, cleaned)
+    cleaned = re.sub(r"(?i)<(?:br|p|div|tr|li|h[1-6])\b[^>]*>", "\n", cleaned)
+    cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
+    cleaned = unescape(cleaned)
+    lines = [" ".join(line.split()) for line in cleaned.splitlines()]
+    return "\n".join(line for line in lines if line)

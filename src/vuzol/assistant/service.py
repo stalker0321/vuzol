@@ -38,10 +38,14 @@ from vuzol.assistant.schemas import (
     RESEARCH_LOOKUP,
     SEARCH_LOOKUP,
     TURN_PROMPT,
+    WATCH_PROMPT,
+    EmailDraft,
     NewEvent,
     Note,
     Reminder,
     Turn,
+    WatchTask,
+    WatchVerdict,
 )
 from vuzol.config.settings import AssistantSettings
 from vuzol.inbox.fetch import describe_link
@@ -84,9 +88,10 @@ _NEWS_IN_CONTEXT = 5
 _RECENT_GOALS = timedelta(days=7)
 _RECENT_GOAL_LIMIT = 3
 _REMINDER_KEY = "assistant:remind:"
+_WATCH_KEY = "assistant:watch:"
 # Mail newer than this is left for the next check: Gmail may not have indexed it yet.
 _MAIL_SETTLE = timedelta(minutes=2)
-_OFFER_ICONS = {"event": "📅", "remind": "⏰"}
+_OFFER_ICONS = {"event": "📅", "remind": "⏰", "email": "✉️"}
 _BRIEFING_KEY = "assistant:briefing:"
 # A morning briefing that could not go out by noon is skipped for the day.
 _BRIEFING_LATEST_HOUR = 12
@@ -243,6 +248,8 @@ class AssistantWorker:
                 await self._reply(payload)
             elif operation == "mail_check":
                 await self._mail_check(payload)
+            elif operation == "watch_check":
+                await self._watch_check(payload)
             else:
                 raise ValueError(f"unknown assistant operation {operation}")
         except LostTelegramResponse:
@@ -417,6 +424,7 @@ class AssistantWorker:
             )
             projects = await self._projects_view(session, refs)
             pending_reminders = await self._pending_reminders(session)
+            pending_watches = await self._pending_watches(session)
             news = await self._replied_news(session, entry, history)
         history.reverse()
         # The burst since the last reply is the latest message; earlier turns are history.
@@ -428,6 +436,7 @@ class AssistantWorker:
         context: dict[str, Any] = {
             "projects": projects,
             "reminders": self._reminders_view(pending_reminders),
+            "watches": self._watches_view(pending_watches),
             "conversation": [_entry_view(item) for item in earlier],
             "latest_owner_message": "\n".join(item.body for item in latest if item.body),
         }
@@ -482,6 +491,31 @@ class AssistantWorker:
                 "id": str(item.id),
                 "at": item.available_at.astimezone(self._tz()).isoformat(timespec="minutes"),
                 "text": item.payload.get("text", ""),
+            }
+            for item in items
+        ]
+
+    async def _pending_watches(self, session: AsyncSession) -> list[TransactionalOutbox]:
+        return list(
+            await session.scalars(
+                select(TransactionalOutbox)
+                .where(
+                    TransactionalOutbox.idempotency_key.startswith(_WATCH_KEY),
+                    TransactionalOutbox.status == DeliveryStatus.PENDING,
+                )
+                .order_by(TransactionalOutbox.available_at)
+            )
+        )
+
+    def _watches_view(self, items: Sequence[TransactionalOutbox]) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": str(item.id),
+                "topic": item.payload.get("topic", ""),
+                "condition": item.payload.get("condition", ""),
+                "next_check": item.available_at.astimezone(self._tz()).isoformat(
+                    timespec="minutes"
+                ),
             }
             for item in items
         ]
@@ -668,6 +702,26 @@ class AssistantWorker:
                 )
         for index, reminder in enumerate(turn.remind):
             lines.append(await self._remind(session, entry, reminder, f"{entry.id}:{index}", now))
+        if turn.cancel_watches:
+            watch_ids = []
+            for value in turn.cancel_watches:
+                try:
+                    watch_ids.append(uuid.UUID(value))
+                except ValueError:
+                    continue
+            for item in await session.scalars(
+                select(TransactionalOutbox).where(
+                    TransactionalOutbox.id.in_(watch_ids),
+                    TransactionalOutbox.idempotency_key.startswith(_WATCH_KEY),
+                    TransactionalOutbox.status == DeliveryStatus.PENDING,
+                )
+            ):
+                lines.append(f"🛑 Остановил мониторинг: {item.payload.get('topic', '')}")
+                await session.execute(
+                    delete(TransactionalOutbox).where(TransactionalOutbox.id == item.id)
+                )
+        for index, watch in enumerate(turn.watches):
+            lines.append(await self._add_watch(session, entry, watch, f"{entry.id}:{index}"))
         for index, event in enumerate(turn.add_events):
             if self._google is None:
                 lines.append("⚠️ Календарь не подключён, событие не добавлено.")
@@ -689,6 +743,38 @@ class AssistantWorker:
         key: str,
         now: datetime,
     ) -> str:
+        if reminder.repeat_every_hours and reminder.repeat_count:
+            count = reminder.repeat_count
+            step = timedelta(hours=reminder.repeat_every_hours)
+            scheduled_times: list[datetime] = []
+            for idx in range(count):
+                at = reminder.at + step * idx
+                if at <= now:
+                    continue
+                label = f"{reminder.text} ({idx + 1}/{count})"
+                await schedule(
+                    session,
+                    operation="reply",
+                    key=f"{_REMINDER_KEY}{key}:{idx}",
+                    payload={
+                        "chat_id": entry.chat_id,
+                        "thread_id": entry.message_thread_id,
+                        "html": escape(f"⏰ Напоминаю: {label}"),
+                        "text": label,
+                        "reply_to": None,
+                        "buttons": [],
+                    },
+                    delay=(at - now).total_seconds(),
+                )
+                scheduled_times.append(at)
+            if not scheduled_times:
+                return f"⚠️ Время уже прошло, не ставлю: {reminder.text}"
+            first = scheduled_times[0].astimezone(self._tz()).strftime("%d.%m %H:%M")
+            last = scheduled_times[-1].astimezone(self._tz()).strftime("%d.%m %H:%M")
+            return (
+                f"⏰ Поставил серию ({len(scheduled_times)} шт., каждые "
+                f"{reminder.repeat_every_hours}ч, {first} — {last}): {reminder.text}"
+            )
         if reminder.at <= now:
             return f"⚠️ Время уже прошло, не ставлю: {reminder.text}"
         await schedule(
@@ -707,6 +793,93 @@ class AssistantWorker:
         )
         when = reminder.at.astimezone(self._tz()).strftime("%d.%m %H:%M")
         return f"⏰ Напомню {when}: {reminder.text}"
+
+    async def _add_watch(
+        self,
+        session: AsyncSession,
+        entry: AssistantEntry,
+        watch: WatchTask,
+        key: str,
+    ) -> str:
+        watch_id = str(uuid.uuid5(entry.id, f"watch:{key}"))
+        await schedule(
+            session,
+            operation="watch_check",
+            key=f"{_WATCH_KEY}{watch_id}:0",
+            payload={
+                "watch_id": watch_id,
+                "seq": 0,
+                "chat_id": entry.chat_id,
+                "thread_id": entry.message_thread_id,
+                "topic": watch.topic,
+                "condition": watch.condition,
+                "queries": watch.queries,
+                "interval_hours": watch.interval_hours,
+            },
+            delay=watch.interval_hours * 3600,
+        )
+        return (
+            f"🔎 Поставил мониторинг «{watch.topic}» "
+            f"(проверка каждые {watch.interval_hours}ч, сообщу сюда, как только сработает)"
+        )
+
+    async def _watch_check(self, payload: dict[str, Any]) -> None:
+        queries = [str(q) for q in payload.get("queries", []) if str(q).strip()]
+        topic = str(payload.get("topic", ""))
+        condition = str(payload.get("condition", ""))
+        interval_hours = max(6, int(payload.get("interval_hours", 24)))
+        seq = int(payload.get("seq", 0))
+        watch_id = str(payload.get("watch_id", uuid.uuid4()))
+        findings: dict[str, Any] = {}
+        if queries and self._web is not None:
+            findings = await self._look_up(queries)
+        verdict = await self._model.ask(
+            WatchVerdict,
+            system=WATCH_PROMPT,
+            user=json.dumps(
+                {"topic": topic, "condition": condition, "web": findings},
+                ensure_ascii=False,
+            ),
+        )
+        async with self._factory.begin() as session:
+            if verdict.matched:
+                text = f"🔎 Мониторинг «{topic}»:\n{verdict.summary}"
+                if verdict.evidence_url:
+                    text += f"\n{verdict.evidence_url}"
+                await schedule(
+                    session,
+                    operation="reply",
+                    key=f"assistant:watch-hit:{watch_id}:{seq}",
+                    payload={
+                        "chat_id": int(payload["chat_id"]),
+                        "thread_id": int(payload["thread_id"]),
+                        "html": answer_html(text),
+                        "reply_to": None,
+                        "buttons": [],
+                    },
+                )
+            if not verdict.matched or verdict.keep_watching:
+                next_seq = seq + 1
+                await schedule(
+                    session,
+                    operation="watch_check",
+                    key=f"{_WATCH_KEY}{watch_id}:{next_seq}",
+                    payload={**payload, "seq": next_seq},
+                    delay=interval_hours * 3600,
+                )
+
+    async def _send_email(self, draft: EmailDraft) -> str:
+        assert self._google is not None
+        try:
+            await self._google.send_email(to=draft.to, subject=draft.subject, body=draft.body)
+        except GoogleError as error:
+            if str(error) == "gmail_send_scope_missing":
+                return (
+                    "⚠️ У Google-токена пока нет права на отправку почты (gmail.send) — "
+                    "нужно один раз переавторизовать Google."
+                )
+            return f"⚠️ Не получилось отправить письмо на {draft.to}."
+        return f"✉️ Отправил письмо на {draft.to} (тема: «{draft.subject}»)."
 
     async def _add_event(self, event_id: str, event: NewEvent) -> str:
         assert self._google is not None
@@ -849,6 +1022,7 @@ class AssistantWorker:
             for offer in offers
             if offer.kind == "notice"
             or (offer.kind == "event" and offer.event is not None)
+            or (offer.kind == "email" and offer.email is not None)
             or (offer.kind == "remind" and offer.remind is not None and offer.remind.at > until)
         ]
 
@@ -861,20 +1035,40 @@ class AssistantWorker:
             return []
         today = until.astimezone(self._tz()).date()
         calendar = await self._google.events(today, today + timedelta(days=62))
+        system = MAIL_PROMPT.format(
+            tz=self._settings.timezone,
+            now=until.astimezone(self._tz()).isoformat(timespec="minutes"),
+        )
+        payload: dict[str, Any] = {
+            "mail": mail_view(messages),
+            "calendar": [{"title": e["title"], "start": e["start"]} for e in calendar],
+        }
         answer = await self._mail_model.ask(
             MailOffers,
-            system=MAIL_PROMPT.format(
-                tz=self._settings.timezone,
-                now=until.astimezone(self._tz()).isoformat(timespec="minutes"),
-            ),
-            user=json.dumps(
-                {
-                    "mail": mail_view(messages),
-                    "calendar": [{"title": e["title"], "start": e["start"]} for e in calendar],
-                },
-                ensure_ascii=False,
-            ),
+            system=system,
+            user=json.dumps(payload, ensure_ascii=False),
         )
+        if (answer.enrich_queries or answer.enrich_urls) and (
+            self._web is not None or answer.enrich_urls
+        ):
+            enrichment: dict[str, Any] = {}
+            if answer.enrich_queries and self._web is not None:
+                enrichment["web"] = await self._look_up(answer.enrich_queries[:3])
+            if answer.enrich_urls:
+                pages: dict[str, str] = {}
+                for url in answer.enrich_urls[:2]:
+                    try:
+                        pages[url] = (await self._read_link(url))[:3_000]
+                    except Exception:
+                        _LOG.debug("mail enrichment page fetch failed", extra={"url": url})
+                if pages:
+                    enrichment["pages"] = pages
+            if enrichment:
+                answer = await self._mail_model.ask(
+                    MailOffers,
+                    system=system,
+                    user=json.dumps({**payload, "enrichment": enrichment}, ensure_ascii=False),
+                )
         return self._usable(answer.offers, until)
 
     async def _offer(
@@ -953,6 +1147,11 @@ class AssistantWorker:
                         line = "⚠️ Календарь не подключён, событие не добавлено."
                     else:
                         line = await self._add_event(f"{entry.id.hex}m{index}", taken.event)
+                elif taken.email is not None:
+                    if self._google is None:
+                        line = "⚠️ Почта не подключена, письмо не отправлено."
+                    else:
+                        line = await self._send_email(taken.email)
                 elif taken.remind is not None:
                     line = await self._remind(
                         session, entry, taken.remind, f"{entry.id}:m{index}", datetime.now(UTC)

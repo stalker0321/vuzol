@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from pydantic import Field
 
-from vuzol.assistant.schemas import NewEvent, Reminder, _Model
+from vuzol.assistant.schemas import EmailDraft, NewEvent, Reminder, _Model
 
 MAIL_CHECK_KEY = "assistant:mailcheck:"
 # Messages one check reads; an hour of the owner's mail fits well below it.
@@ -23,17 +23,21 @@ MAIL_CATCH_UP_HOURS = 48
 
 
 class Offer(_Model):
-    kind: Literal["event", "remind", "notice"]
-    # One line for the owner: what was found and what is proposed.
-    text: str = Field(min_length=1, max_length=400)
+    kind: Literal["event", "remind", "email", "notice"]
+    # Concrete, self-contained Russian summary for the owner (with draft preview for email).
+    text: str = Field(min_length=1, max_length=900)
     # A few words for the button.
     label: str = Field(min_length=1, max_length=40)
     event: NewEvent | None = None
     remind: Reminder | None = None
+    email: EmailDraft | None = None
 
 
 class MailOffers(_Model):
     offers: list[Offer] = Field(default_factory=list, max_length=6)
+    # Optional first-pass lookup when an email mentions an event/item without key facts.
+    enrich_queries: list[str] = Field(default_factory=list, max_length=3)
+    enrich_urls: list[str] = Field(default_factory=list, max_length=2)
 
 
 class Briefing(_Model):
@@ -42,20 +46,35 @@ class Briefing(_Model):
 
 
 _OFFER_RULES = (
-    "Offer only what is clearly worth the owner's attention:\n"
-    "- Tickets, bookings, reservations, appointments with a date (a concert, a flight, a "
-    "train, a hotel, a doctor): kind event with the event (title, start and end with offset, "
-    "location). Skip it when the calendar list already holds it.\n"
+    "Offer only what is clearly worth the owner's attention, anticipating their next action:\n"
+    "- Tickets, bookings, reservations, festivals, concerts, appointments with a date: kind event "
+    "with the event (title, start and end with offset, location). ALWAYS explain concretely what "
+    "it is, city/venue, exact date & time, ticket price (if known) and link — NEVER write vague "
+    "lines like «проверьте время и место» when details are in the email or enrichment. If an "
+    "interesting event email lacks key facts (what festival/event it is, venue, time, price), "
+    "and enrichment is not yet provided, fill enrich_queries (1-3 queries) and/or enrich_urls "
+    "(1-2 event URLs from the email) so the server fetches details before you write the offer. "
+    "Skip events already in the calendar list.\n"
+    "- Emails expecting a straightforward reply or opt-out by email (e.g. ToS arbitration "
+    "opt-out like «send email to legal@... with subject ARBITRATION OPT-OUT», simple RSVP, "
+    "confirmation, cancellation): anticipate the action and propose kind email with a ready "
+    "draft in email (to, subject, body in the email's language) AND show a concise draft summary "
+    "in text (who, subject, gist) so the owner can send it with one tap.\n"
+    "- Urgent time-sensitive one-off links: data exports ready for download (e.g. ChatGPT / "
+    "OpenAI / Google Takeout data export), expiring archive links, verification/confirmation "
+    "links or invites — ALWAYS surface as kind notice with a clear warning that export/download "
+    "links typically expire within 24 hours even if the email does not explicitly state the TTL.\n"
     "- A subscription charged or renewed, a trial that turns paid: kind remind, two days "
     "before the next charge at 10:00 (monthly unless the email says otherwise), so the owner "
     "can decide whether to cancel. Say the service, the amount and the next charge date.\n"
-    "- A bill, a payment or a reply due by a date: kind remind, a day before at 10:00.\n"
+    "- A bill, a payment or a deadline requiring action by a date: kind remind, a day before at "
+    "10:00.\n"
     "- A discount or promo code that expires within two days and is worth real money: kind "
     "notice, with the code, the value and when it expires.\n"
-    "Everything else (newsletters, ordinary ads, notifications, receipts for one-off "
-    "purchases, security alerts) gets no offer. One offer per thing, even across emails. "
+    "Everything else (generic newsletters, ordinary ads, routine receipts for one-off "
+    "purchases, routine security alerts) gets no offer. One offer per thing, even across emails. "
     "No offers is the usual and right answer. label names the thing in a few words "
-    "(«Концерт 12.12», «Spotify»)."
+    "(«Концерт 12.12», «Отказ Roboflow», «Spotify»)."
 )
 
 MAIL_PROMPT = (

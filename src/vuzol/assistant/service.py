@@ -42,6 +42,7 @@ from vuzol.assistant.schemas import (
     EmailDraft,
     NewEvent,
     Note,
+    ProjectAction,
     Reminder,
     Turn,
     WatchTask,
@@ -71,6 +72,7 @@ from vuzol.storage.models import (
     MonitorEvent,
     ProjectDiscussionSession,
     ProjectTaskQueueItem,
+    TopicMapping,
     TransactionalOutbox,
 )
 from vuzol.storage.types import DeliveryStatus, DiscussionSessionStatus
@@ -91,7 +93,8 @@ _REMINDER_KEY = "assistant:remind:"
 _WATCH_KEY = "assistant:watch:"
 # Mail newer than this is left for the next check: Gmail may not have indexed it yet.
 _MAIL_SETTLE = timedelta(minutes=2)
-_OFFER_ICONS = {"event": "📅", "remind": "⏰", "email": "✉️"}
+_OFFER_ICONS = {"event": "📅", "remind": "⏰", "email": "✉️", "project_action": "⚙️"}
+_PROJECT_ACTION_ICONS = {"close": "📦", "delete": "🗑"}
 _BRIEFING_KEY = "assistant:briefing:"
 # A morning briefing that could not go out by noon is skipped for the day.
 _BRIEFING_LATEST_HOUR = 12
@@ -175,6 +178,10 @@ def plan_html(
     return "\n".join(lines)
 
 
+class TopicController(Protocol):
+    async def __call__(self, *, chat_id: int, thread_id: int) -> None: ...
+
+
 class AssistantWorker:
     def __init__(
         self,
@@ -193,6 +200,9 @@ class AssistantWorker:
         read_link: LinkReader = describe_link,
         researcher: Researcher | None = None,
         create_topic: TopicCreator | None = None,
+        close_topic: TopicController | None = None,
+        reopen_topic: TopicController | None = None,
+        delete_topic: TopicController | None = None,
         google: GoogleAccount | None = None,
         mail_model: InboxModel | ModelChain | None = None,
         owner: str = "assistant",
@@ -211,6 +221,9 @@ class AssistantWorker:
         self._read_link = read_link
         self._researcher = researcher
         self._create_topic = create_topic
+        self._close_topic = close_topic
+        self._reopen_topic = reopen_topic
+        self._delete_topic = delete_topic
         self._google = google
         self._mail_model = mail_model
         self._owner = f"assistant:{owner}"
@@ -628,6 +641,18 @@ class AssistantWorker:
                             key=f"assistant:clear:{old.id}",
                             payload={"clear": old.telegram_message_id, "chat_id": old.chat_id},
                         )
+            action_offers: list[Offer] = []
+            if not planned and turn is not None and turn.project_actions:
+                for act in turn.project_actions:
+                    if act.project_id in names:
+                        action_offers.append(
+                            Offer(
+                                kind="project_action",
+                                text=act.reason or act.label,
+                                label=act.label,
+                                project_action=act,
+                            )
+                        )
             answer = AssistantEntry(
                 id=uuid.uuid4(),
                 chat_id=entry.chat_id,
@@ -637,9 +662,27 @@ class AssistantWorker:
                 dispatches=dispatches,
                 plan_status="pending" if planned else None,
                 new_project=new_project,
+                offers=(
+                    [{**o.model_dump(mode="json"), "state": "open"} for o in action_offers]
+                    if action_offers
+                    else None
+                ),
             )
             session.add(answer)
             await session.flush()
+            buttons: Buttons = plan_buttons(answer.id) if planned else []
+            if action_offers:
+                buttons = [
+                    [
+                        [
+                            f"{_PROJECT_ACTION_ICONS[o.project_action.action]} {o.label}",
+                            f"as:m{idx}:{answer.id.hex}",
+                        ]
+                    ]
+                    for idx, o in enumerate(action_offers)
+                    if o.project_action is not None
+                ]
+                buttons.append([["🙅 Не надо", f"as:x:{answer.id.hex}"]])
             await schedule(
                 session,
                 operation="reply",
@@ -648,9 +691,13 @@ class AssistantWorker:
                     "chat_id": entry.chat_id,
                     "thread_id": entry.message_thread_id,
                     "html": plan_html(reply, dispatches, names, new_project),
-                    "rich_html": telegram_answer_rich_html(reply) if not planned else None,
+                    "rich_html": (
+                        telegram_answer_rich_html(reply)
+                        if not planned and not action_offers
+                        else None
+                    ),
                     "reply_to": entry.telegram_message_id,
-                    "buttons": plan_buttons(answer.id) if planned else [],
+                    "buttons": buttons,
                     "entry_id": str(answer.id),
                 },
             )
@@ -880,6 +927,67 @@ class AssistantWorker:
                 )
             return f"⚠️ Не получилось отправить письмо на {draft.to}."
         return f"✉️ Отправил письмо на {draft.to} (тема: «{draft.subject}»)."
+
+    async def _apply_project_action(
+        self, session: AsyncSession, entry: AssistantEntry, act: ProjectAction
+    ) -> str:
+        from vuzol.projects.setup import TeardownRequest, queue_teardown
+
+        if act.action == "delete" and act.project_id == "vuzol":
+            return "⚠️ Системный проект Vuzol нельзя удалить через ассистента."
+        now = datetime.now(UTC)
+        goals = list(
+            await session.scalars(
+                select(ManagedGoal).where(
+                    ManagedGoal.project_id == act.project_id,
+                    ManagedGoal.lifecycle.in_(LIVE_GOAL_LIFECYCLES),
+                )
+            )
+        )
+        mappings = list(
+            await session.scalars(
+                select(TopicMapping).where(TopicMapping.project_id == act.project_id)
+            )
+        )
+        # close (pause/fold) or delete
+        for goal in goals:
+            goal.lifecycle = "paused" if act.action == "close" else "cancelled"
+            goal.waiting_reason = "paused_by_owner" if act.action == "close" else None
+            goal.updated_at = now
+        for item in await session.scalars(
+            select(ProjectTaskQueueItem).where(
+                ProjectTaskQueueItem.project_id == act.project_id,
+                ProjectTaskQueueItem.state == "queued",
+            )
+        ):
+            item.state = "cancelled"
+        for mapping in mappings:
+            if act.action == "delete":
+                mapping.enabled = False
+                mapping.accepts_new_tasks = False
+                if self._delete_topic is not None:
+                    await self._delete_topic(
+                        chat_id=mapping.chat_id, thread_id=mapping.message_thread_id
+                    )
+            elif self._close_topic is not None:
+                await self._close_topic(
+                    chat_id=mapping.chat_id, thread_id=mapping.message_thread_id
+                )
+        if act.action == "delete":
+            for disc in await session.scalars(
+                select(ProjectDiscussionSession).where(
+                    ProjectDiscussionSession.project_id == act.project_id,
+                    ProjectDiscussionSession.status == DiscussionSessionStatus.ACTIVE,
+                )
+            ):
+                disc.status = DiscussionSessionStatus.ARCHIVED
+            if self._create_topic is not None and act.project_id != "vuzol":
+                await queue_teardown(
+                    session,
+                    TeardownRequest(entry_id=entry.id, project_id=act.project_id, action="delete"),
+                )
+            return f"🗑 Удалил топик и отключил проект «{act.project_id}»."
+        return f"📦 Поставил на паузу и свернул топик проекта «{act.project_id}»."
 
     async def _add_event(self, event_id: str, event: NewEvent) -> str:
         assert self._google is not None
@@ -1152,6 +1260,8 @@ class AssistantWorker:
                         line = "⚠️ Почта не подключена, письмо не отправлено."
                     else:
                         line = await self._send_email(taken.email)
+                elif taken.project_action is not None:
+                    line = await self._apply_project_action(session, entry, taken.project_action)
                 elif taken.remind is not None:
                     line = await self._remind(
                         session, entry, taken.remind, f"{entry.id}:m{index}", datetime.now(UTC)

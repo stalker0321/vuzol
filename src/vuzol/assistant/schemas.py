@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
@@ -55,6 +56,14 @@ class WatchVerdict(_Model):
     keep_watching: bool = False
 
 
+class ProjectAction(_Model):
+    project_id: str = Field(min_length=1, max_length=100)
+    action: Literal["close", "delete"]
+    # Short Russian label for the confirmation button.
+    label: str = Field(min_length=1, max_length=40)
+    reason: str | None = Field(default=None, max_length=300)
+
+
 class Note(_Model):
     # A knowledge-base category slug (book, film, idea, note, place, event...).
     kind: str = Field(min_length=1, max_length=30)
@@ -98,6 +107,8 @@ class Turn(_Model):
     # Lightweight background monitoring tasks (checked periodically, report right here).
     watches: list[WatchTask] = Field(default_factory=list, max_length=3)
     cancel_watches: list[str] = Field(default_factory=list, max_length=10)
+    # Confirmed lifecycle actions on existing projects (pause, resume, close, delete topic/project).
+    project_actions: list[ProjectAction] = Field(default_factory=list, max_length=4)
     # The owner's calendar days to look at, and Gmail searches; answered before the reply.
     calendar: Period | None = None
     mail: list[str] = Field(default_factory=list, max_length=3)
@@ -126,6 +137,12 @@ TURN_PROMPT = (
     "put them in watches (topic, concrete condition to trigger an alert, 1-3 focused search "
     "queries, interval_hours default 24). Active watches are in watches; to stop one, put its id "
     "in cancel_watches. Do not create a project or topic for monitoring.\n"
+    "- Managing existing projects/topics («поставь на паузу ...», «закрой / сверни проект ...», "
+    "«удали топик / проект ...»): put them in project_actions with project_id from projects, "
+    "action (close for pause/fold/close; delete for removing the topic & project) and a short "
+    "Russian button label (e.g. «Удалить Dexter», «Закрыть Диплом»). Never claim it is already "
+    "done: the system adds a confirmation button under your reply. To resume a paused/closed "
+    "project, just dispatch the new task to it normally (no separate resume button needed).\n"
     "- Errands (find, compare, check dates, prices, quick facts): answer yourself in reply. "
     "If you have tools of your own (for example a flight search), use them first for live "
     "data such as prices, times and availability, and give their links. "

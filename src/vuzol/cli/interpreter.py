@@ -275,6 +275,18 @@ def build_assistant_worker(
         topic = await bot.create_forum_topic(chat_id=chat_id, name=name)
         return topic.message_thread_id
 
+    async def close_topic(*, chat_id: int, thread_id: int) -> None:
+        with suppress(TelegramError):
+            await bot.close_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
+
+    async def reopen_topic(*, chat_id: int, thread_id: int) -> None:
+        with suppress(TelegramError):
+            await bot.reopen_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
+
+    async def delete_topic(*, chat_id: int, thread_id: int) -> None:
+        with suppress(TelegramError):
+            await bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
+
     async def clear_buttons(*, chat_id: int, message_id: int) -> None:
         with suppress(TelegramError):  # already cleared or too old to edit
             await bot.edit_message_reply_markup(
@@ -345,6 +357,9 @@ def build_assistant_worker(
         researcher=researcher,
         # The root host unit does the rest; without it the button would hang.
         create_topic=create_topic if runtime.settings.project_setup.enabled else None,
+        close_topic=close_topic,
+        reopen_topic=reopen_topic,
+        delete_topic=delete_topic,
         google=(
             GoogleAccount(config.google_token_path, timezone=config.timezone)
             if config.google_token_path is not None and config.google_token_path.exists()

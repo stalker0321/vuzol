@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from pydantic import Field
 
-from vuzol.assistant.schemas import EmailDraft, NewEvent, Reminder, _Model
+from vuzol.assistant.schemas import EmailDraft, NewEvent, ProjectAction, Reminder, _Model
 
 MAIL_CHECK_KEY = "assistant:mailcheck:"
 # Messages one check reads; an hour of the owner's mail fits well below it.
@@ -23,7 +23,7 @@ MAIL_CATCH_UP_HOURS = 48
 
 
 class Offer(_Model):
-    kind: Literal["event", "remind", "email", "notice"]
+    kind: Literal["event", "remind", "email", "project_action", "notice"]
     # Concrete, self-contained Russian summary for the owner (with draft preview for email).
     text: str = Field(min_length=1, max_length=900)
     # A few words for the button.
@@ -31,6 +31,7 @@ class Offer(_Model):
     event: NewEvent | None = None
     remind: Reminder | None = None
     email: EmailDraft | None = None
+    project_action: ProjectAction | None = None
 
 
 class MailOffers(_Model):

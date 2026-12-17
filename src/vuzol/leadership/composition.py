@@ -430,6 +430,9 @@ class _TurnModels:
     async def decide(self, snapshot: LeadSnapshot) -> LeadDecision:
         if (snapshot.result_context.get("event") or {}).get("wakeup_kind") == "plan_requested":
             from vuzol.leadership.planning import generate_plan, outcome_decision
+            from vuzol.providers.jev_classifier import resolve_jev_credential
+
+            jev_credential, jev_endpoint = resolve_jev_credential(self._profiles, self._settings)
 
             override = (snapshot.result_context.get("event") or {}).get("planner_profile_id")
             if override:
@@ -450,6 +453,8 @@ class _TurnModels:
                     fallback_round=1,
                     nodes=self._settings.execution.nodes,
                     profiles=self._profiles.items(),
+                    jev_credential=jev_credential,
+                    jev_endpoint=jev_endpoint,
                 )
             try:
                 pins = await self._pins()
@@ -468,6 +473,8 @@ class _TurnModels:
                 timeout_seconds=self._settings.project_lead.inference_timeout_seconds,
                 nodes=self._settings.execution.nodes,
                 profiles=self._profiles.items(),
+                jev_credential=jev_credential,
+                jev_endpoint=jev_endpoint,
             )
             fallbacks = self._settings.project_lead.planner_fallback_profile_ids
             for index, fallback_id in enumerate(fallbacks, start=1):
@@ -488,6 +495,8 @@ class _TurnModels:
                     fallback_round=index,
                     nodes=self._settings.execution.nodes,
                     profiles=self._profiles.items(),
+                    jev_credential=jev_credential,
+                    jev_endpoint=jev_endpoint,
                 )
             outcome = decision.planning_outcome or {}
             if outcome.get("reason") == "planner_quota_exhausted":

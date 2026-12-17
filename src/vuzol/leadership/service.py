@@ -1555,7 +1555,7 @@ async def _goal_projection(session: AsyncSession, goal: ManagedGoal) -> dict[str
     package_line = None if package is None else f"{package.status.value} {str(package.id)[:8]}"
     from vuzol.storage.models import MaterializationLink, PlanRevisionItem, Task
 
-    progress = []
+    progress: list[dict[str, Any]] = []
     if package is not None:
         from vuzol.storage.models import PlanRevision
 
@@ -1564,9 +1564,10 @@ async def _goal_projection(session: AsyncSession, goal: ManagedGoal) -> dict[str
             if package.head_revision_id
             else None
         )
-        goals = {
-            item.get("ordinal"): item.get("goal")
+        raw_by_ordinal = {
+            int(item["ordinal"]): item
             for item in ([] if revision is None else revision.immutable_body.get("items", []))
+            if isinstance(item, dict) and isinstance(item.get("ordinal"), int)
         }
         rows = await session.execute(
             select(PlanRevisionItem.summary, Task.status, PlanRevisionItem.ordinal)
@@ -1581,14 +1582,19 @@ async def _goal_projection(session: AsyncSession, goal: ManagedGoal) -> dict[str
             .where(PlanRevisionItem.plan_revision_id == package.head_revision_id)
             .order_by(PlanRevisionItem.ordinal)
         )
-        progress = [
-            {
+        progress.clear()
+        for summary, status, ordinal in rows:
+            raw_item = raw_by_ordinal.get(ordinal, {})
+            entry: dict[str, Any] = {
                 "summary": summary,
-                "goal": goals.get(ordinal) or summary,
+                "goal": raw_item.get("goal") or summary,
                 "status": status.value if status else "planned",
             }
-            for summary, status, ordinal in rows
-        ]
+            for key in ("worker_profile", "target_node", "batch_profile", "batch_max_concurrency"):
+                if raw_item.get(key) is not None:
+                    entry[key] = raw_item[key]
+            progress.append(entry)
+    exec_defaults = goal.constraints.get("execution_defaults")
     return {
         "request": current_request(goal),
         "scope": goal.scope_text,
@@ -1612,6 +1618,7 @@ async def _goal_projection(session: AsyncSession, goal: ManagedGoal) -> dict[str
         "work_limits": goal.constraints.get("work_limits", {}),
         "covered": list(assessment.covered),
         "missing": list(assessment.missing),
+        **({"execution_defaults": exec_defaults} if isinstance(exec_defaults, dict) else {}),
     }
 
 

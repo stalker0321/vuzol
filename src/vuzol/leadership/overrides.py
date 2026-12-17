@@ -206,6 +206,8 @@ def describe_available_targets(
             "label": "Local control host",
             "aliases": ["local", "локально", "локалка"],
             "supports_all_cli_profiles": True,
+            "fetch_policy": "neutral",
+            "geo_region": "eu",
         }
     ]
     for node in nodes:
@@ -217,6 +219,8 @@ def describe_available_targets(
                 "provider_parallelism": node.provider_parallelism,
                 "model_call_parallelism": node.model_call_parallelism,
                 "remote_pi_only": True,
+                "fetch_policy": node.fetch_policy,
+                "geo_region": node.geo_region,
             }
         )
     worker_profiles = [

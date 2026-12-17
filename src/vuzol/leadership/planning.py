@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -227,6 +227,8 @@ async def generate_plan(
     fallback_round: int = 0,
     nodes: Sequence[ExecutionNode] | None = None,
     profiles: Iterable[ProviderProfileConfig] | None = None,
+    jev_credential: SecretStr | None = None,
+    jev_endpoint: str | None = None,
 ) -> LeadDecision:
     context = current_turn.get()
     assert context is not None
@@ -298,6 +300,13 @@ async def generate_plan(
             data["immutable_prefix"],
             nodes=nodes,
             profiles=profiles,
+        )
+        await _enforce_override_gate(
+            parsed["plan"]["items"][len(data["immutable_prefix"]) :],
+            request_text=str(data.get("request_now") or ""),
+            constraints=data.get("constraints"),
+            jev_credential=jev_credential,
+            jev_endpoint=jev_endpoint,
         )
         return outcome_decision(
             snapshot,
@@ -395,6 +404,40 @@ def _normalize_plan_overrides(
                 validate_node_profile_pair(item["target_node"], item["worker_profile"], by_id)
             except ValueError:
                 item["target_node"] = "local"
+
+
+async def _enforce_override_gate(
+    items: list[dict[str, Any]],
+    *,
+    request_text: str,
+    constraints: object,
+    jev_credential: SecretStr | None,
+    jev_endpoint: str | None,
+) -> None:
+    has_overrides = any(
+        item.get(key) is not None
+        for item in items
+        for key in ("worker_profile", "target_node", "batch_profile")
+    )
+    if not has_overrides:
+        return
+    from vuzol.providers.jev_classifier import JEV_ENDPOINT, classify_override_authorization
+
+    defaults = constraints.get("execution_defaults") if isinstance(constraints, dict) else None
+    auth = await classify_override_authorization(
+        request_text,
+        execution_defaults=defaults if isinstance(defaults, dict) else None,
+        jev_credential=jev_credential,
+        endpoint=jev_endpoint or JEV_ENDPOINT,
+    )
+    for item in items:
+        if not auth.allow_worker:
+            item["worker_profile"] = None
+        if not auth.allow_node:
+            item["target_node"] = None
+        if not auth.allow_batch:
+            item["batch_profile"] = None
+            item["batch_max_concurrency"] = None
 
 
 def repo_context(commit: str, observed: dict[str, object]) -> tuple[ContextItem, ...]:

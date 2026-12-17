@@ -206,6 +206,21 @@ def _callback(
     )
 
 
+def _format_item_override_line(raw_item: dict[str, object]) -> str | None:
+    parts: list[str] = []
+    if raw_item.get("worker_profile"):
+        parts.append(str(raw_item["worker_profile"]))
+    if raw_item.get("target_node"):
+        parts.append(str(raw_item["target_node"]))
+    if raw_item.get("batch_profile"):
+        conc = raw_item.get("batch_max_concurrency")
+        suffix = f" (x{conc})" if conc else ""
+        parts.append(f"batch: {raw_item['batch_profile']}{suffix}")
+    if not parts:
+        return None
+    return "⚙️ <b>Запуск:</b> " + telegram_html(" · ".join(parts))
+
+
 def _environment_delta_lines(body: dict[str, object]) -> tuple[str, ...]:
     delta = body.get("environment_delta")
     if not isinstance(delta, dict):
@@ -521,6 +536,11 @@ async def build_work_package_plan_card(
         and package_delivery_failure is None
     ):
         if package.managed_goal_id is not None:
+            raw_items_by_ordinal = {
+                int(entry["ordinal"]): entry
+                for entry in (revision.immutable_body.get("items") or [])
+                if isinstance(entry, dict) and isinstance(entry.get("ordinal"), int)
+            }
             for item in visible:
                 check = (item.trusted_checks or item.completion_criteria or [""])[0]
                 lines.extend(
@@ -533,6 +553,11 @@ async def build_work_package_plan_card(
                         f"🔍 <b>Проверка:</b> {telegram_html(owner_sentence(check))}",
                     )
                 )
+                override_line = _format_item_override_line(
+                    raw_items_by_ordinal.get(item.ordinal, {})
+                )
+                if override_line is not None:
+                    lines.append(override_line)
                 # The planner's own finding (a stub, a blocker) beats generic risk text.
                 warning = (
                     owner_sentence(

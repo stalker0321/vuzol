@@ -411,6 +411,8 @@ class ExecutionNode(BaseModel):
     docker_socket: Path
     label: str = ""
     aliases: tuple[str, ...] = ()
+    fetch_policy: Literal["trusted_only", "neutral", "home", "disabled"] = "trusted_only"
+    geo_region: str = ""
     model_call_parallelism: int = Field(default=1, ge=0, le=64)
     provider_parallelism: int = Field(default=0, ge=0, le=64)
     max_copy_back_bytes: int = Field(default=2 * 1024**3, ge=1)
@@ -455,8 +457,14 @@ class ExecutionSettings(BaseModel):
         default=None,
         pattern=r"^[0-9a-f]{64}$",
     )
+    data_root: Path = Path("/srv/vuzol/data")
 
-    @field_validator("rootless_docker_socket", "proxy_runtime_root", "sandbox_seccomp_profile")
+    @field_validator(
+        "rootless_docker_socket",
+        "proxy_runtime_root",
+        "sandbox_seccomp_profile",
+        "data_root",
+    )
     @classmethod
     def require_absolute_execution_path(cls, value: Path | None) -> Path | None:
         if value is None:

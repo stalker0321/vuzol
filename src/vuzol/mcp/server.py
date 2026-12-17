@@ -263,6 +263,58 @@ def create_server(application: ProjectApplication, config: MCPConfig) -> FastMCP
             return denied
         return _result(await application.approve_plan(grant(), project_id, goal_id, revision_id))
 
+    @server.tool(meta=write_auth, annotations=write)
+    async def fetch_data(
+        project_id: str,
+        url: str,
+        filename: str | None = None,
+        description: str = "",
+        max_mb: int = 300,
+        confirm_risky: bool = False,
+    ) -> CallToolResult:
+        """Download an HTTPS data file outside git into /data/inputs/<filename> (read-only in
+        coding sandboxes). Checks source trust tier and node geo/ToS policy via Jev first."""
+        access = grant()
+        if not access.allow_submit:
+            raise PermissionError("submission_not_allowed")
+        if (denied := missing_submit_scope()) is not None:
+            return denied
+        application.resolve_project(access, project_id)
+        if not 1 <= max_mb <= 1500:
+            raise ValueError("max_mb must be between 1 and 1500")
+
+        from vuzol.execution.data_fetch import evaluate_fetch_nodes, fetch_project_data
+        from vuzol.providers.jev_classifier import classify_fetch_source, resolve_jev_credential
+
+        jev_cred, jev_endpoint = resolve_jev_credential(
+            application.runtime.registries.profiles, application.runtime.settings
+        )
+        assessment = await classify_fetch_source(
+            url, description, jev_credential=jev_cred, endpoint=jev_endpoint
+        )
+        node_eval = evaluate_fetch_nodes(assessment, application.runtime.settings.execution.nodes)
+        if node_eval["requires_confirmation"] and not confirm_risky:
+            return _result(
+                {
+                    "status": "confirmation_required",
+                    "url": url,
+                    **node_eval,
+                    "hint": (
+                        "Источник классифицирован как рискованный или неясный (или геозависимый). "
+                        "Подтверди у владельца и вызови fetch_data повторно с confirm_risky=true."  # noqa: RUF001
+                    ),
+                }
+            )
+        downloaded = await fetch_project_data(
+            data_root=application.runtime.settings.execution.data_root,
+            project_id=project_id,
+            url=url,
+            filename=filename,
+            max_bytes=max_mb * 1024 * 1024,
+            trust_tier=assessment.trust_tier,
+        )
+        return _result({**downloaded, **node_eval})
+
     # ---- scouts -----------------------------------------------------------------
 
     @server.tool(meta=write_auth, annotations=write)

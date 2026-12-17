@@ -68,6 +68,8 @@ x-roles: &roles
   VUZOL_ASSISTANT__MAIL_PROFILE_IDS: ${VUZOL_ASSISTANT_MAIL_PROFILE_IDS:-["inbox-flash-a"]}
   VUZOL_PROJECT_SETUP__ENABLED: ${VUZOL_PROJECT_SETUP_ENABLED:-false}
   VUZOL_ASSISTANT__OPENCODE_ORG_IDS: ${VUZOL_OPENCODE_ORG_IDS:-{}}
+  VUZOL_EXECUTION__NODES: ${VUZOL_EXECUTION__NODES:-[]}
+  VUZOL_EXECUTION__DATA_ROOT: /srv/vuzol/data
 
 x-app: &app
   image: ${VUZOL_IMAGE:?set by vuzol-compose}
@@ -262,11 +264,13 @@ services:
       VUZOL_EXECUTION__SANDBOX_SECCOMP_PROFILE: /etc/vuzol/sandbox-seccomp.json
       VUZOL_EXECUTION__SANDBOX_SECCOMP_PROFILE_SHA256: bdbf16ca9391fc73e7f7f75d910dce7718c81009fb205fb04529021adaec4efa
       VUZOL_PROJECT_DISCUSSION_ENABLED: "true"
+      VUZOL_SECRET_FILE_ROOT: /run/vuzol-secrets
     volumes:
       - *registry
       - *accounts
       - /srv/vuzol/repositories:/srv/vuzol/repositories:ro
       - /etc/vuzol/sandbox-seccomp.json:/etc/vuzol/sandbox-seccomp.json:ro
+      - /var/lib/vuzol/secrets/jev-openrouter.key:/run/vuzol-secrets/jev-openrouter.key:ro
 
   # Public MCP endpoint, reverse-proxied by Caddy at https://<public host>/mcp.
   mcp:
@@ -294,6 +298,9 @@ services:
       VUZOL_PROJECT_LEAD__ENABLED: "true"
       VUZOL_REGISTRY_FILE: /app/config/registries.toml
       VUZOL_REGISTRY_OVERLAY_FILE: /app/config/account-profiles.toml
+      VUZOL_EXECUTION__NODES: ${VUZOL_EXECUTION__NODES:-[]}
+      VUZOL_EXECUTION__DATA_ROOT: /srv/vuzol/data
+      VUZOL_SECRET_FILE_ROOT: /run/vuzol-secrets
     ports:
       - 127.0.0.1:8093:8093
     mem_limit: 384m
@@ -305,6 +312,8 @@ services:
       - *registry
       - *accounts
       - /srv/vuzol/repositories:/srv/vuzol/repositories:ro
+      - /srv/vuzol/data:/srv/vuzol/data
+      - /var/lib/vuzol/secrets/jev-openrouter.key:/run/vuzol-secrets/jev-openrouter.key:ro
 
 volumes:
   postgres-data:

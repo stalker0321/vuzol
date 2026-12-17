@@ -309,6 +309,16 @@ class ExecutionEnvelopeFactory:
                     purpose="provider-state",
                 )
             )
+            data_inputs = self._settings.execution.data_root / worktree.project_id / "inputs"
+            if data_inputs.is_dir() and any(data_inputs.iterdir()):
+                mounts.append(
+                    SandboxMount(
+                        source=data_inputs.resolve(strict=True),
+                        target=Path("/data/inputs"),
+                        mode=MountMode.READ_ONLY,
+                        purpose="project-data-inputs",
+                    )
+                )
             spec = SandboxSpec(
                 image=sandbox.image,
                 uid=sandbox.uid,

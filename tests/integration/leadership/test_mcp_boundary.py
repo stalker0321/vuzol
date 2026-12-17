@@ -151,18 +151,29 @@ async def test_http_submit_restart_retry_and_read(postgres_dsn, tmp_path, signer
                 )
                 assert {t["name"] for t in listed.json()["result"]["tools"]} == {
                     "list_projects",
+                    "get_system_overview",
                     "get_project_status",
                     "get_result",
+                    "get_project_history",
+                    "list_files",
+                    "read_file",
+                    "search_code",
+                    "git_inspect",
                     "submit_request",
+                    "approve_plan",
+                    "run_scout",
+                    "get_scout_result",
+                    "list_notes",
+                    "save_note",
                 }
                 submit_tool = next(
                     tool
                     for tool in listed.json()["result"]["tools"]
                     if tool["name"] == "submit_request"
                 )
-                assert "event receipt" in submit_tool["description"]
+                assert "durable receipt" in submit_tool["description"]
                 assert "think" not in submit_tool["description"]
-                assert "Only owner approval grants execution" in submit_tool["description"]
+                assert "risky plans still ask" in submit_tool["description"]
                 result = await _call(client, "submit_request", {"work": work})
                 assert not result.get("isError"), result
                 receipt = result["structuredContent"]

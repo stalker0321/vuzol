@@ -136,6 +136,8 @@ class ProjectEventService:
         intake: TelegramIntakeMessage | None = None,
         reply_to_message_id: int | None = None,
         preapproved: bool = False,
+        auto_approve_plan: bool = False,
+        queue_if_busy: bool = False,
     ) -> EventReceipt:
         """Record a message, never interpret it or grant execution authority.
 
@@ -189,6 +191,8 @@ class ProjectEventService:
             "work_limits": limits,
             "reply_to_message_id": reply_to_message_id,
             "attachments": intake.attachments if intake else [],
+            **({"auto_approve_plan": True} if preapproved and auto_approve_plan else {}),
+            **({"queue_if_busy": True} if queue_if_busy else {}),
         }
         digest = payload_hash(
             LeadCommand(
@@ -222,6 +226,69 @@ class ProjectEventService:
                 ManagedGoal.lifecycle.in_(LIVE_GOAL_LIFECYCLES),
             )
         )
+        auto_plan = bool(preapproved and auto_approve_plan)
+        if queue_if_busy and live is not None:
+            from vuzol.leadership.task_queue import waiting
+            from vuzol.storage.models import ProjectTaskQueueItem
+
+            event_id = uuid.uuid4()
+            received_at = await session.scalar(select(func.clock_timestamp()))
+            assert received_at is not None
+            queue_item = ProjectTaskQueueItem(
+                id=uuid.uuid4(),
+                project_id=project_id,
+                owner_user_id=principal.user_id,
+                discussion_session_id=session_id,
+                source_event_id=event_id,
+                body={
+                    "text": text,
+                    "request_origin": provenance,
+                    "request_scope": scope or text,
+                    "request_criteria": criteria or [],
+                    "request_work_limits": limits,
+                    "owner_user_id": principal.user_id,
+                    "chat_id": discussion.chat_id,
+                    "message_thread_id": discussion.message_thread_id,
+                    "received_at": received_at.astimezone(UTC).isoformat(timespec="microseconds"),
+                    **({"request_preapproved": True} if preapproved else {}),
+                    **({"request_auto_approve_plan": True} if auto_plan else {}),
+                },
+                summary=text.strip().splitlines()[0][:200],
+                state="queued",
+                queued_by_goal_id=live,
+            )
+            session.add(queue_item)
+            receipt = LeadershipCommandReceipt(
+                actor_kind="human",
+                actor_subject=str(principal.user_id),
+                ingress_source=principal.ingress_source,
+                command_name="submit_event",
+                project_id=project_id,
+                goal_id=live,
+                expected_version=None,
+                idempotency_key=idempotency_key,
+                payload_hash=digest,
+                payload={**body, "request_origin": provenance, "queued": True},
+                contract_version=CONTRACT_VERSION,
+                status="applied",
+                result={"event_id": str(event_id), "queue_id": str(queue_item.id)},
+            )
+            session.add(receipt)
+            await session.flush()
+            place = [row.id for row in await waiting(session, project_id)].index(queue_item.id) + 1
+            if origin.channel not in {"telegram", "cli"}:
+                from vuzol.leadership.text import owner_text
+                from vuzol.telegram.projections import enqueue_chat_notice
+
+                await enqueue_chat_notice(
+                    session,
+                    chat_id=discussion.chat_id,
+                    thread_id=discussion.message_thread_id,
+                    key=f"lead:queued-incoming:{event_id}",
+                    text=owner_text(f"В очередь (#{place}) от {origin.display_name}:\n{text}"),  # noqa: RUF001
+                )
+            await session.flush()
+            return EventReceipt("queued", event_id, live, receipt.id, f"queued_place_{place}")
         goal = await live_or_draft(
             session,
             project_id=project_id,
@@ -234,13 +301,14 @@ class ProjectEventService:
                 "work_limits": limits,
                 "project_default_branch": project.default_branch,
                 "request_origin": provenance,
+                **({"auto_approve_plan": True} if auto_plan else {}),
             },
             branch_prefix=settings.project_lead.integration_branch_prefix,
             default_goal_max_cost=settings.project_lead.default_goal_max_cost,
         )
         if preapproved and live is None:
             # A request joining a live goal is granted when the lead amends the goal to it.
-            await grant_preapproval(session, goal, idempotency_key)
+            await grant_preapproval(session, goal, idempotency_key, auto_approve_plan=auto_plan)
         # Use one database clock across ingress nodes, after admission serialized them.
         received_at = await session.scalar(select(func.clock_timestamp()))
         assert received_at is not None
@@ -260,6 +328,7 @@ class ProjectEventService:
                 "request_criteria": criteria or [],
                 "request_work_limits": limits,
                 **({"request_preapproved": True} if preapproved else {}),
+                **({"request_auto_approve_plan": True} if auto_plan else {}),
             },
         )
         receipt = LeadershipCommandReceipt(
@@ -315,13 +384,21 @@ class ProjectEventService:
         return EventReceipt("accepted", event_id, goal.id, receipt.id)
 
 
-async def grant_preapproval(session: AsyncSession, goal: ManagedGoal, source: str) -> None:
+async def grant_preapproval(
+    session: AsyncSession,
+    goal: ManagedGoal,
+    source: str,
+    *,
+    auto_approve_plan: bool = False,
+) -> None:
     """The owner sent this request with the assistant's button: the scope it sets is approved."""
     delegation = await session.get(GoalDelegation, goal.delegation_id, with_for_update=True)
     assert delegation is not None
     grant_owner_mandate(
         goal, delegation, {"owner_user_id": goal.owner_user_id, "preapproved_by": source}
     )
+    if auto_approve_plan:
+        goal.constraints = {**goal.constraints, "auto_approve_plan": True}
     if goal.lifecycle == "draft":
         goal.lifecycle = "active"
     goal.version += 1

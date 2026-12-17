@@ -179,7 +179,12 @@ async def start_next(
         default_goal_max_cost=default_goal_max_cost,
     )
     if body.get("request_preapproved"):
-        await grant_preapproval(session, goal, str(item.source_event_id))
+        await grant_preapproval(
+            session,
+            goal,
+            str(item.source_event_id),
+            auto_approve_plan=bool(body.get("request_auto_approve_plan")),
+        )
     wakeup_id = uuid.uuid5(item.id, "start")
     session.add(
         TransactionalOutbox(

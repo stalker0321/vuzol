@@ -132,7 +132,12 @@ async def restart_draft(
     if body.get("request_preapproved"):
         from vuzol.leadership.events import grant_preapproval
 
-        await grant_preapproval(session, new, str(source.id))
+        await grant_preapproval(
+            session,
+            new,
+            str(source.id),
+            auto_approve_plan=bool(body.get("request_auto_approve_plan")),
+        )
     wakeup_id = uuid.uuid5(source.id, "restart")
     session.add(
         TransactionalOutbox(

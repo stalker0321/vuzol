@@ -178,7 +178,12 @@ async def apply_pending_amendment(session: AsyncSession, goal: ManagedGoal) -> b
     if source is not None and source.payload.get("request_preapproved"):
         from vuzol.leadership.events import grant_preapproval
 
-        await grant_preapproval(session, goal, amendment["source_event_id"])
+        await grant_preapproval(
+            session,
+            goal,
+            amendment["source_event_id"],
+            auto_approve_plan=bool(source.payload.get("request_auto_approve_plan")),
+        )
     goal.version += 1
     goal.fence_epoch += 1
     session.add(

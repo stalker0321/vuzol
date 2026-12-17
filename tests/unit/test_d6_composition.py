@@ -253,6 +253,8 @@ def test_ast_no_call_diagnostic_with_pinned_allowlist() -> None:
         # CPU/address-space limits, wall timeout and cancellation kill+reap.
         # No user program, shell, workspace mutation or provider invocation.
         "interpretation/documents.py",
+        # Read-only git queries with 15 s timeout and secret filtering for MCP.
+        "mcp/repo.py",
         "ops/backup/postgres_dump.py",
         "ops/backup/postgres_restore.py",
         # Read-only `systemctl show` of configured units, 10 s timeout.
@@ -261,6 +263,8 @@ def test_ast_no_call_diagnostic_with_pinned_allowlist() -> None:
         # Fixed restart commands from settings (systemctl, vuzol-compose), 300 s
         # timeout then kill+reap; the root project-setup unit only.
         "projects/setup.py",
+        # Read-only limit probes for claude/agy CLI profiles.
+        "providers/subscription_limits.py",
         "workflows/runtime_preview.py",
     }
     offenders: list[str] = []

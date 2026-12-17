@@ -14,7 +14,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 COPY --from=uv /uv /uvx /bin/
 
-RUN groupadd --system --gid 10001 vuzol \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 vuzol \
     && useradd --system --uid 10001 --gid vuzol --create-home vuzol \
     && mkdir -p /srv/vuzol/artifacts \
     && chown -R vuzol:vuzol /srv/vuzol \

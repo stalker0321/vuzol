@@ -20,6 +20,8 @@ class MCPConfig(BaseModel):
     subjects: dict[str, ProjectAccess] = Field(min_length=1)
     clients: dict[str, str] = Field(default_factory=dict)
     port: int = Field(default=8093, ge=1024, le=65535)
+    # Alias -> CLI profile id the assistant may launch background scouts on.
+    scout_profiles: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def secure_urls(self) -> "MCPConfig":

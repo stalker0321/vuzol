@@ -92,7 +92,9 @@ async def propose_plan(
     revision = await uow.session.get(PlanRevision, result.revision_id)
     assert revision is not None
     approval_required = not has_owner_mandate(goal) or await revision_needs_owner(
-        uow.session, revision
+        uow.session,
+        revision,
+        auto_approve_plan=bool(goal.constraints.get("auto_approve_plan")),
     )
     if approval_required and goal.lifecycle != "paused":
         goal.lifecycle = "waiting"
@@ -126,15 +128,35 @@ _RISK_RANK = {"low": 0, "medium": 1, "high": 2, "privileged": 3}
 DELEGATED_GROWTH = 2
 
 
-def owner_approval_required(revision: PlanRevision, baseline: PlanRevision | None = None) -> bool:
+def owner_approval_required(
+    revision: PlanRevision,
+    baseline: PlanRevision | None = None,
+    *,
+    auto_approve_plan: bool = False,
+) -> bool:
     """Whether only the owner can approve this revision.
 
     ``baseline`` is the owner's last approved revision of the same package. Items the
     owner approved verbatim are already decided; a follow-up item at the risk the owner
     accepted is within the mandate. Live pilot: every review-driven follow-up item asked
     the owner again for a README edit.
+
+    When ``auto_approve_plan`` is explicitly granted by the operator and requested by the
+    owner (e.g. from an authorized assistant chat), multi-step low/medium-risk plans without
+    environment deltas execute on the isolated goal branch without a separate Telegram tap;
+    high-risk, privileged, ``needs_approval`` or ``environment_delta`` plans still ask.
     """
     items = revision.immutable_body.get("items", [])
+    if auto_approve_plan:
+        return (
+            not items
+            or any(
+                _RISK_RANK.get(item.get("suggested_risk", "low"), 3) > _RISK_RANK["medium"]
+                or item.get("needs_approval", False)
+                for item in items
+            )
+            or bool(revision.immutable_body.get("environment_delta"))
+        )
     if baseline is not None:
         approved = baseline.immutable_body.get("items", [])
         if (
@@ -201,8 +223,14 @@ async def owner_baseline(session: AsyncSession, revision: PlanRevision) -> PlanR
     return baseline
 
 
-async def revision_needs_owner(session: AsyncSession, revision: PlanRevision) -> bool:
-    return owner_approval_required(revision, await owner_baseline(session, revision))
+async def revision_needs_owner(
+    session: AsyncSession, revision: PlanRevision, *, auto_approve_plan: bool = False
+) -> bool:
+    return owner_approval_required(
+        revision,
+        await owner_baseline(session, revision),
+        auto_approve_plan=auto_approve_plan,
+    )
 
 
 async def execute_batch(
@@ -246,7 +274,9 @@ async def execute_batch(
         if package.status not in {WorkPackageStatus.DRAFT, WorkPackageStatus.APPROVED}:
             raise DomainError("package_still_live")
         if package.status is WorkPackageStatus.DRAFT and await revision_needs_owner(
-            uow.session, revision
+            uow.session,
+            revision,
+            auto_approve_plan=bool(goal.constraints.get("auto_approve_plan")),
         ):
             goal.lifecycle = "waiting"
             goal.waiting_reason = "plan_approval"

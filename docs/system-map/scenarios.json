@@ -152,6 +152,7 @@
     "cli:vuzol-telegram-delivery": "delivery",
     "cli:vuzol-worker": "execution",
     "mcp:approve_plan": "mcp",
+    "mcp:create_project": "mcp",
     "mcp:get_project_history": "mcp",
     "mcp:get_project_status": "mcp",
     "mcp:get_result": "mcp",

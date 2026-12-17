@@ -815,6 +815,7 @@ async def _refresh_subscription_limits_tick(
                     settings.opencode_usage_root, settings.opencode_snapshots
                 ),
                 sandbox_image=sandbox_image,
+                force_claude_probe=token is not None,
             )
             if force_chat_ids:
                 chats: list[int] = force_chat_ids

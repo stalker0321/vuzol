@@ -151,3 +151,59 @@ def test_config_accepts_owner_level_grant() -> None:
         }
     )
     assert config.subjects["sub"].all_projects
+
+
+@pytest.mark.anyio
+async def test_queue_create_project_validation() -> None:
+    from unittest.mock import MagicMock
+
+    from pydantic import ValidationError
+
+    from vuzol.config import RegistryError
+    from vuzol.leadership.access import ProjectApplication
+    from vuzol.mcp.context import queue_create_project
+
+    runtime = MagicMock()
+    runtime.settings.allowed_user_ids = {1}
+    runtime.registries.projects.get.side_effect = RegistryError("missing")
+
+    cm = MagicMock()
+    cm.__aenter__ = MagicMock()
+    session = MagicMock()
+    cm.__aenter__.return_value = session
+    factory = MagicMock()
+    factory.begin.return_value = cm
+
+    app = ProjectApplication(runtime, factory)
+
+    # Missing allow_submit raises PermissionError.
+    with pytest.raises(PermissionError, match="submission_not_allowed"):
+        await queue_create_project(
+            app,
+            ProjectAccess(user_id=1, allow_submit=False),
+            project_id="my-proj",
+            name="Мой проект",
+            description="Описание",
+        )
+
+    # Bad slug raises ValidationError.
+    with pytest.raises(ValidationError):
+        await queue_create_project(
+            app,
+            ProjectAccess(user_id=1, allow_submit=True),
+            project_id="Bad_Slug!",
+            name="Мой проект",
+            description="Описание",
+        )
+
+    # Existing project raises ValueError.
+    runtime.registries.projects.get.side_effect = None
+    runtime.registries.projects.get.return_value = SimpleNamespace(id="vuzol", enabled=True)
+    with pytest.raises(ValueError, match="project_already_exists"):
+        await queue_create_project(
+            app,
+            ProjectAccess(user_id=1, allow_submit=True),
+            project_id="vuzol",
+            name="Вузол",
+            description="Описание",
+        )

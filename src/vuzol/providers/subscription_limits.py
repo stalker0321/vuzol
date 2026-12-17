@@ -46,7 +46,12 @@ from vuzol.providers.grok_limit_snapshot import (
 )
 from vuzol.providers.opencode_usage import GoUsage
 from vuzol.providers.quota import QuotaWindow
-from vuzol.providers.stream_cli import claude_rate_limit_snapshot_path
+from vuzol.providers.stream_cli import (
+    _events,
+    claude_rate_limit_snapshot_path,
+    extract_claude_rate_limits,
+    record_claude_rate_limits,
+)
 from vuzol.providers.subscription_plan import SubscriptionPlan, reported_plan
 from vuzol.storage.models import SubscriptionLimitSnapshotRow
 
@@ -367,6 +372,7 @@ async def collect_subscription_limits(
     grok_limit_snapshot_max_age: timedelta | None = None,
     opencode_snapshots: tuple[OpenCodeSnapshotBinding, ...] = (),
     sandbox_image: str | None = None,
+    force_claude_probe: bool = False,
 ) -> tuple[SubscriptionLimitSnapshot, ...]:
     """Fetch limit snapshots for every configured subscription profile."""
 
@@ -385,6 +391,7 @@ async def collect_subscription_limits(
                 grok_limit_snapshot_max_age=grok_limit_snapshot_max_age,
                 opencode_snapshots=opencode_snapshots,
                 sandbox_image=sandbox_image,
+                force_claude_probe=force_claude_probe,
             )
 
     return tuple(await asyncio.gather(*(collect(profile) for profile in selected)))
@@ -540,6 +547,7 @@ async def refresh_and_store_subscription_limits(
     grok_limit_snapshot_max_age: timedelta | None = None,
     opencode_snapshots: tuple[OpenCodeSnapshotBinding, ...] = (),
     sandbox_image: str | None = None,
+    force_claude_probe: bool = False,
 ) -> tuple[SubscriptionLimitSnapshot, ...]:
     """Collect limits (legacy host and/or Grok snapshot) and persist for delivery."""
 
@@ -550,6 +558,7 @@ async def refresh_and_store_subscription_limits(
         grok_limit_snapshot_max_age=grok_limit_snapshot_max_age,
         opencode_snapshots=opencode_snapshots,
         sandbox_image=sandbox_image,
+        force_claude_probe=force_claude_probe,
     )
     await persist_subscription_limits(session, snapshots)
     return snapshots
@@ -564,6 +573,7 @@ def collect_profile_limits(
     grok_limit_snapshot_max_age: timedelta | None = None,
     opencode_snapshots: tuple[OpenCodeSnapshotBinding, ...] = (),
     sandbox_image: str | None = None,
+    force_claude_probe: bool = False,
 ) -> SubscriptionLimitSnapshot:
     """Collect one profile's limits.
 
@@ -611,7 +621,12 @@ def collect_profile_limits(
         if profile.provider == "agy":
             return _collect_agy(profile, observed, sandbox_image=sandbox_image)
         if profile.provider == "claude":
-            return _collect_claude(profile, observed, sandbox_image=sandbox_image)
+            return _collect_claude(
+                profile,
+                observed,
+                sandbox_image=sandbox_image,
+                force_claude_probe=force_claude_probe,
+            )
     except Exception as error:  # pragma: no cover - defensive boundary
         return _unavailable(profile, observed, type(error).__name__)
     return _unavailable(profile, observed, "collector_not_supported")
@@ -887,11 +902,14 @@ def _run_sandbox_cli(
     argv: tuple[str, ...],
     network_none: bool = False,
     timeout: float = 25.0,
+    input_text: str | None = None,
+    workspace_tmpfs: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     cmd = [
         "docker",
         "run",
         "--rm",
+        *(["-i"] if input_text is not None else ()),
         "--read-only",
         "--memory",
         "512m",
@@ -900,6 +918,8 @@ def _run_sandbox_cli(
         "--tmpfs",
         "/tmp:size=64m",  # noqa: S108 - bounded container tmpfs
     ]
+    if workspace_tmpfs:
+        cmd.extend(["--tmpfs", "/workspace:size=1m", "-w", "/workspace"])
     if network_none:
         cmd.extend(["--network", "none"])
     cmd.extend(["-v", f"{state_directory}:{mount_target}"])
@@ -910,7 +930,13 @@ def _run_sandbox_cli(
     env = dict(os.environ)
     env.setdefault("DOCKER_HOST", f"unix:///run/user/{os.getuid()}/docker.sock")
     return subprocess.run(  # noqa: S603 - fixed docker sandbox CLI command
-        cmd, capture_output=True, text=True, timeout=timeout, env=env, check=False
+        cmd,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+        check=False,
     )
 
 
@@ -1030,8 +1056,60 @@ def _window_from_claude_cache(
     )
 
 
+_CLAUDE_PROBE_MAX_AGE = timedelta(minutes=60)
+
+
+def _probe_claude_rate_limits(
+    profile: ProviderProfileConfig,
+    observed: datetime,
+    *,
+    sandbox_image: str,
+) -> dict[str, Any] | None:
+    if profile.state_directory is None:
+        return None
+    try:
+        proc = _run_sandbox_cli(
+            sandbox_image,
+            state_directory=profile.state_directory,
+            mount_target="/claude-home",
+            env_vars={"HOME": "/claude-home", "CLAUDE_CONFIG_DIR": "/claude-home"},
+            argv=(
+                "claude",
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--verbose",
+                "--model",
+                "haiku",
+                "--effort",
+                "low",
+                "--permission-mode",
+                "plan",
+                "--max-turns",
+                "1",
+            ),
+            network_none=False,
+            timeout=25.0,
+            input_text="Reply with: ok\n",
+            workspace_tmpfs=True,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    events = _events(proc.stdout)
+    obs = extract_claude_rate_limits(events, observed_at=observed)
+    if obs is not None:
+        record_claude_rate_limits(profile.state_directory, profile.account_id or profile.id, obs)
+    return obs
+
+
 def _collect_claude(
-    profile: ProviderProfileConfig, observed: datetime, *, sandbox_image: str | None
+    profile: ProviderProfileConfig,
+    observed: datetime,
+    *,
+    sandbox_image: str | None,
+    force_claude_probe: bool = False,
+    claude_probe_max_age: timedelta = _CLAUDE_PROBE_MAX_AGE,
 ) -> SubscriptionLimitSnapshot:
     if profile.state_directory is None:
         return _unavailable(profile, observed, "state_directory missing")
@@ -1061,6 +1139,7 @@ def _collect_claude(
     plan = reported_plan("claude", raw_tier, source="claude_cli", observed_at=observed)
     empty = LimitWindow(None, None, available=False, detail="—")
     five_hour, weekly = empty, empty
+    cached_observed_at: datetime | None = None
     cache_path = claude_rate_limit_snapshot_path(
         profile.state_directory, profile.account_id or profile.id
     )
@@ -1070,19 +1149,37 @@ def _collect_claude(
         except (OSError, ValueError):
             cached = None
         if isinstance(cached, dict):
+            cached_observed_at = _parse_datetime(cached.get("observed_at"))
             five_hour = _window_from_claude_cache(
                 cached.get("five_hour"), window_seconds=_FIVE_HOUR_SECONDS, observed=observed
             )
             weekly = _window_from_claude_cache(
                 cached.get("weekly"), window_seconds=_WEEKLY_SECONDS, observed=observed
             )
+    effective_observed = cached_observed_at or observed
+    needs_probe = (
+        force_claude_probe
+        or (not five_hour.available and not weekly.available)
+        or cached_observed_at is None
+        or (observed - cached_observed_at >= claude_probe_max_age)
+    )
+    if needs_probe:
+        probed = _probe_claude_rate_limits(profile, observed, sandbox_image=sandbox_image)
+        if isinstance(probed, dict):
+            five_hour = _window_from_claude_cache(
+                probed.get("five_hour"), window_seconds=_FIVE_HOUR_SECONDS, observed=observed
+            )
+            weekly = _window_from_claude_cache(
+                probed.get("weekly"), window_seconds=_WEEKLY_SECONDS, observed=observed
+            )
+            effective_observed = observed
     return SubscriptionLimitSnapshot(
         profile_id=profile.id,
         company="Anthropic / Claude",
         plan_label=plan.label,
         five_hour=five_hour,
         weekly=weekly,
-        observed_at=observed,
+        observed_at=effective_observed,
         ok=True,
         plan=plan,
     )

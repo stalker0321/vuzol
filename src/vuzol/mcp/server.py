@@ -333,6 +333,38 @@ def create_server(application: ProjectApplication, config: MCPConfig) -> FastMCP
             )
         )
 
+    @server.tool(meta=write_auth, annotations=write)
+    async def create_project(
+        project_id: str,
+        name: str,
+        description: str,
+        first_request: str | None = None,
+    ) -> CallToolResult:
+        """Create a new Vuzol project (Telegram forum topic + isolated git repository).
+
+        project_id must match ^[a-z][a-z0-9-]{1,39}$ (latin slug). name is the Russian topic
+        title (1..60 chars). description explains the project purpose. first_request is an
+        optional initial task sent to the new project's lead right after provisioning.
+        Provisioning runs asynchronously via the assistant and takes a minute or two.
+        """
+        access = grant()
+        if not access.allow_submit:
+            raise PermissionError("submission_not_allowed")
+        if (denied := missing_submit_scope()) is not None:
+            return denied
+        _, display = client_name()
+        return _result(
+            await ctx.queue_create_project(
+                application,
+                access,
+                project_id=project_id,
+                name=name,
+                description=description,
+                first_request=first_request,
+                source_name=display,
+            )
+        )
+
     return server
 
 

@@ -110,3 +110,74 @@ def test_extract_and_collect_claude_limits(tmp_path: Path) -> None:
         snap_later = collect_profile_limits(prof, now=later, sandbox_image="vuzol-sandbox@sha256:x")
     assert snap_later.five_hour.remaining_percent == 100
     assert snap_later.weekly.remaining_percent == 87
+
+
+def test_collect_claude_probes_with_haiku_when_stale_or_forced(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    state_dir = tmp_path / "claude-a"
+    state_dir.mkdir()
+    prof = _prof("claude", state_dir)
+    t0 = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+    reset_5h = int((t0 + timedelta(hours=4)).timestamp())
+    reset_7d = int((t0 + timedelta(days=5)).timestamp())
+    stream_out = "\n".join(
+        [
+            json.dumps({"type": "system", "subtype": "init"}),
+            json.dumps(
+                {
+                    "type": "rate_limit_event",
+                    "rate_limit_info": {
+                        "unifiedWindows": {
+                            "five_hour": {"utilization": 0.12, "resetsAt": reset_5h},
+                            "seven_day": {"utilization": 0.25, "resetsAt": reset_7d},
+                        }
+                    },
+                }
+            ),
+            json.dumps({"type": "result", "subtype": "success", "result": "ok"}),
+        ]
+    )
+    auth_ok = subprocess.CompletedProcess(
+        ["docker"], 0, json.dumps({"loggedIn": True, "subscriptionType": "max"}), ""
+    )
+    probe_ok = subprocess.CompletedProcess(["docker"], 0, stream_out, "")
+
+    calls: list[tuple[str, ...]] = []
+
+    def fake_cli(*args, **kwargs):
+        calls.append(tuple(kwargs["argv"]))
+        if kwargs["argv"][:3] == ("claude", "auth", "status"):
+            return auth_ok
+        return probe_ok
+
+    # No cache yet -> probe runs automatically with haiku + low effort.
+    with patch("vuzol.providers.subscription_limits._run_sandbox_cli", side_effect=fake_cli):
+        snap = collect_profile_limits(prof, now=t0, sandbox_image="vuzol-sandbox@sha256:x")
+    assert (
+        snap.ok and snap.five_hour.remaining_percent == 88 and snap.weekly.remaining_percent == 75
+    )
+    assert len(calls) == 2
+    assert "--model" in calls[1] and "haiku" in calls[1]
+    assert "--effort" in calls[1] and "low" in calls[1]
+    assert claude_rate_limit_snapshot_path(state_dir, "claude-a").is_file()
+
+    # Fresh cache (+10m) without force -> skips probe.
+    calls.clear()
+    with patch("vuzol.providers.subscription_limits._run_sandbox_cli", side_effect=fake_cli):
+        snap_fresh = collect_profile_limits(
+            prof, now=t0 + timedelta(minutes=10), sandbox_image="vuzol-sandbox@sha256:x"
+        )
+    assert len(calls) == 1
+    assert snap_fresh.five_hour.remaining_percent == 88
+
+    # Forced refresh even with fresh cache -> runs probe again.
+    calls.clear()
+    with patch("vuzol.providers.subscription_limits._run_sandbox_cli", side_effect=fake_cli):
+        collect_profile_limits(
+            prof,
+            now=t0 + timedelta(minutes=10),
+            sandbox_image="vuzol-sandbox@sha256:x",
+            force_claude_probe=True,
+        )
+    assert len(calls) == 2

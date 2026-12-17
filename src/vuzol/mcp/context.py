@@ -377,3 +377,62 @@ async def create_assistant_note(
             "title": item.title,
             "tags": item.tags,
         }
+
+
+async def queue_create_project(
+    application: ProjectApplication,
+    access: ProjectAccess,
+    *,
+    project_id: str,
+    name: str,
+    description: str,
+    first_request: str | None = None,
+    source_name: str = "MCP",
+) -> dict[str, Any]:
+    from vuzol.assistant.ingress import schedule
+    from vuzol.assistant.schemas import NewProject
+    from vuzol.config import RegistryError
+
+    if access.user_id not in application.runtime.settings.allowed_user_ids:
+        raise PermissionError("principal_not_available")
+    if not access.allow_submit:
+        raise PermissionError("submission_not_allowed")
+    spec = NewProject(
+        project_id=project_id.strip(),
+        name=" ".join(name.split()),
+        description=description.strip(),
+        first_request=first_request.strip() if first_request and first_request.strip() else None,
+    )
+    try:
+        application.runtime.registries.projects.get(spec.project_id)
+    except (LookupError, RegistryError):
+        pass
+    else:
+        raise ValueError("project_already_exists")
+
+    entry_id = uuid.uuid5(uuid.NAMESPACE_URL, f"vuzol:mcp:create-project:{spec.project_id}")
+    async with application.factory.begin() as session:
+        await schedule(
+            session,
+            operation="mcp_create_project",
+            key=f"mcp:create-project:{spec.project_id}",
+            payload={
+                "entry_id": str(entry_id),
+                "project_id": spec.project_id,
+                "name": spec.name,
+                "description": spec.description,
+                "first_request": spec.first_request,
+                "user_id": access.user_id,
+                "source_name": source_name,
+            },
+        )
+    return {
+        "status": "queued",
+        "entry_id": str(entry_id),
+        "project_id": spec.project_id,
+        "name": spec.name,
+        "message": (
+            "Project creation queued via assistant; Telegram topic and repo will be "
+            "provisioned shortly."
+        ),
+    }

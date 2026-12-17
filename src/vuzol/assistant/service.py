@@ -52,7 +52,6 @@ from vuzol.config.settings import AssistantSettings
 from vuzol.inbox.fetch import describe_link
 from vuzol.inbox.model import InboxModel, ModelChain
 from vuzol.inbox.recall import inbox_hits
-from vuzol.inbox.render import answer_html
 from vuzol.inbox.search import WebSearch
 from vuzol.interpretation.service import voice_heard_text
 from vuzol.leadership.persistence import LIVE_GOAL_LIFECYCLES, ManagedGoal
@@ -76,7 +75,7 @@ from vuzol.storage.models import (
     TransactionalOutbox,
 )
 from vuzol.storage.types import DeliveryStatus, DiscussionSessionStatus
-from vuzol.telegram.formatting import telegram_answer_rich_html
+from vuzol.telegram.formatting import telegram_answer_rich_html, telegram_markdown_html
 from vuzol.telegram.projections import LostTelegramResponse, RichMessageRejected
 
 _LOG = get_logger(__name__)
@@ -157,16 +156,16 @@ def plan_html(
     names: dict[str, str],
     new_project: dict[str, Any] | None = None,
 ) -> str:
-    lines = [answer_html(reply)]
+    lines = [telegram_markdown_html(reply)]
     if new_project:
         lines.append(
             f"\n🆕 <b>Новый проект: {escape(new_project['name'])}</b> "
             f"(<code>{escape(new_project['project_id'])}</code>)\n"
-            f"{escape(new_project['description'])}"
+            f"{telegram_markdown_html(str(new_project['description']))}"
         )
         if new_project.get("first_request"):
             first = str(new_project["first_request"])
-            lines.append(f"<b>Первая задача:</b> {escape(first[:600])}")
+            lines.append(f"<b>Первая задача:</b> {telegram_markdown_html(first[:600])}")
     if dispatches:
         lines.append("\n📋 <b>План</b>")
         for dispatch in dispatches:
@@ -174,7 +173,7 @@ def plan_html(
             request = str(dispatch["request"])
             if len(request) > 600:
                 request = request[:600] + "…"
-            lines.append(f"\n<b>→ {escape(name)}</b>\n{escape(request)}")
+            lines.append(f"\n<b>→ {escape(name)}</b>\n{telegram_markdown_html(request)}")
     return "\n".join(lines)
 
 
@@ -263,6 +262,8 @@ class AssistantWorker:
                 await self._mail_check(payload)
             elif operation == "watch_check":
                 await self._watch_check(payload)
+            elif operation == "mcp_create_project":
+                await self._mcp_create_project(payload)
             else:
                 raise ValueError(f"unknown assistant operation {operation}")
         except LostTelegramResponse:
@@ -900,7 +901,7 @@ class AssistantWorker:
                     payload={
                         "chat_id": int(payload["chat_id"]),
                         "thread_id": int(payload["thread_id"]),
-                        "html": answer_html(text),
+                        "html": telegram_markdown_html(text),
                         "reply_to": None,
                         "buttons": [],
                     },
@@ -1224,8 +1225,8 @@ class AssistantWorker:
                 "html": "\n".join(
                     [
                         f"<b>{escape(header)}</b>",
-                        *([answer_html(intro)] if intro else []),
-                        *(f"• {escape(offer.text)}" for offer in offers),
+                        *([telegram_markdown_html(intro)] if intro else []),
+                        *(f"• {telegram_markdown_html(offer.text)}" for offer in offers),
                     ]
                 ),
                 "reply_to": None,
@@ -1469,6 +1470,71 @@ class AssistantWorker:
             text = f"⚠️ Не получилось создать проект «{entry.new_project['name']}» ({reason})."
             await self._say(session, entry, text, key="project-failed")
 
+    async def _mcp_create_project(self, payload: dict[str, Any]) -> None:
+        if self._create_topic is None:
+            _LOG.warning(
+                "skipping mcp_create_project: project setup is disabled",
+                extra={"event": "assistant.mcp_project_disabled"},
+            )
+            return
+        entry_id = uuid.UUID(str(payload["entry_id"]))
+        project_id = str(payload["project_id"])
+        name = " ".join(str(payload["name"]).split())
+        description = str(payload["description"])
+        first_request = payload.get("first_request")
+        user_id = int(payload["user_id"])
+        source_name = str(payload.get("source_name") or "MCP")
+        notice = f"🆕 Создаю проект «{name}» ({project_id}) по запросу из {source_name}…"
+
+        async with self._factory.begin() as session:
+            entry = await session.get(AssistantEntry, entry_id)
+            if (
+                entry is not None
+                and isinstance(entry.new_project, dict)
+                and entry.new_project.get("state") in {"creating", "ready"}
+            ):
+                return
+            if entry is None:
+                latest = await session.scalar(
+                    select(AssistantEntry).order_by(AssistantEntry.created_at.desc()).limit(1)
+                )
+                if latest is not None:
+                    chat_id, thread_id = latest.chat_id, latest.message_thread_id
+                else:
+                    mapping = await session.scalar(
+                        select(TopicMapping)
+                        .where(
+                            TopicMapping.topic_kind == "assistant", TopicMapping.enabled.is_(True)
+                        )
+                        .limit(1)
+                    )
+                    if mapping is None:
+                        raise RuntimeError("assistant_topic_not_found")
+                    chat_id, thread_id = mapping.chat_id, mapping.message_thread_id
+                entry = AssistantEntry(
+                    id=entry_id,
+                    chat_id=chat_id,
+                    message_thread_id=thread_id,
+                    role="assistant",
+                    body=notice,
+                    new_project={
+                        "project_id": project_id,
+                        "name": name,
+                        "description": description,
+                        "first_request": first_request,
+                    },
+                    plan_status="sent",
+                )
+                session.add(entry)
+                await session.flush()
+            project_spec = dict(entry.new_project or {})
+
+        await self._create_project(entry, project_spec, user_id)
+        async with self._factory.begin() as session:
+            stored = await session.get(AssistantEntry, entry_id)
+            if stored is not None:
+                await self._say(session, stored, notice, key="mcp-create-project")
+
     async def _say(self, session: AsyncSession, entry: AssistantEntry, text: str, key: str) -> None:
         await schedule(
             session,
@@ -1477,7 +1543,7 @@ class AssistantWorker:
             payload={
                 "chat_id": entry.chat_id,
                 "thread_id": entry.message_thread_id,
-                "html": escape(text),
+                "html": telegram_markdown_html(text),
                 "reply_to": entry.telegram_message_id,
                 "buttons": [],
             },

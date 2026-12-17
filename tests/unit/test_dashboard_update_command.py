@@ -240,6 +240,7 @@ async def test_refresh_subscription_limits_tick_force(
         "grok_limit_snapshot_max_age": timedelta(seconds=900),
         "opencode_snapshots": (),
         "sandbox_image": None,
+        "force_claude_probe": True,
     }
     enqueue.assert_awaited_once()
     assert enqueue.await_args is not None

@@ -125,6 +125,11 @@ async def restart_draft(
             "request_origin": body.get("request_origin"),
             "project_default_branch": goal.constraints.get("project_default_branch", "main"),
             "restart_from_event_id": str(source.id),
+            **(
+                {"execution_defaults": body["request_execution_defaults"]}
+                if body.get("request_execution_defaults")
+                else {}
+            ),
         },
         branch_prefix=branch_prefix,
         default_goal_max_cost=default_goal_max_cost,

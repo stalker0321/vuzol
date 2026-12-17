@@ -1350,6 +1350,11 @@ class AssistantWorker:
                 failed.append(f"{name} (нет активного топика)")
                 continue
             try:
+                override_kwargs = {
+                    key: dispatch[key]
+                    for key in ("target_node", "worker_profile", "batch_profile")
+                    if dispatch.get(key) is not None
+                }
                 result = await self._submit(
                     user_id=user_id,
                     project_id=project_id,
@@ -1357,6 +1362,7 @@ class AssistantWorker:
                     # Stable per plan line: a retried button never sends twice.
                     request_id=uuid.uuid5(entry_id, str(index)),
                     text=dispatch["request"],
+                    **override_kwargs,
                 )
             except (PermissionError, ValueError) as error:
                 failed.append(f"{name} ({error})")

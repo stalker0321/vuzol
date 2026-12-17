@@ -409,6 +409,8 @@ class ExecutionNode(BaseModel):
 
     id: str = Field(pattern=r"^[a-z][a-z0-9-]{0,30}$")
     docker_socket: Path
+    label: str = ""
+    aliases: tuple[str, ...] = ()
     model_call_parallelism: int = Field(default=1, ge=0, le=64)
     provider_parallelism: int = Field(default=0, ge=0, le=64)
     max_copy_back_bytes: int = Field(default=2 * 1024**3, ge=1)

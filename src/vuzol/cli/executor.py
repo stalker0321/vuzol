@@ -217,7 +217,9 @@ async def run() -> None:
             retention_days=settings.retention.artifact_days,
             redaction_patterns=settings.redaction_patterns,
         )
-        envelope_factory = ExecutionEnvelopeFactory(factory, settings, runtime.registries)
+        envelope_factory = ExecutionEnvelopeFactory(
+            factory, settings, runtime.registries, resolver=resolver
+        )
         networked = any(
             sandbox.enabled and sandbox.network_mode is SandboxNetworkMode.HTTPS_PROXY
             for sandbox in runtime.registries.sandboxes.items()
@@ -413,6 +415,7 @@ async def run() -> None:
             owner=f"{owner}:provider",
             handlers=executor_provider_handlers(provider_handler),
             queue_classes=frozenset({QueueClass.HEAVY}),
+            node_id="local",
         )
         control_worker = RoutedWorkflowWorker(
             settings,
@@ -622,7 +625,9 @@ def _node_providers(
             if proxy_image is not None and helper_image is not None
             else None
         )
-        envelopes = ExecutionEnvelopeFactory(factory, settings, registries, node=node.id)
+        envelopes = ExecutionEnvelopeFactory(
+            factory, settings, registries, node=node.id, resolver=resolver
+        )
         transport = SandboxCodexTransport(node_runtime, envelopes, artifacts, node_proxy)
         adapters = {profile.id: cli_adapter(profile, transport) for profile in profiles}
         registry = AdapterRegistry(
@@ -653,6 +658,7 @@ def _node_providers(
             queue_classes=frozenset({QueueClass.HEAVY}),
             profile_ids=frozenset(adapters),
             ready=node.docker_socket.is_socket,
+            node_id=node.id,
         )
         groups.append(
             (

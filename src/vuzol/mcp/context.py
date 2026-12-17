@@ -140,12 +140,18 @@ async def get_system_overview(
                     }
                 )
 
+    from vuzol.leadership.overrides import describe_available_targets
+
     return {
         "project_count": len(project_ids),
         "projects": projects_out,
         "limits": limits_out,
         "reminders": reminders,
         "watches": watches,
+        "execution_targets": describe_available_targets(
+            application.runtime.settings.execution.nodes,
+            application.runtime.registries.profiles.items(),
+        ),
     }
 
 

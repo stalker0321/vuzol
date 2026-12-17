@@ -233,6 +233,10 @@ def create_server(application: ProjectApplication, config: MCPConfig) -> FastMCP
         without the Telegram approval tap (risky plans still ask).
         queue_if_busy=true: if the project already has a live goal, put this task in the
         project queue; it starts by itself when the current goal is accepted.
+        Optional execution overrides: target_node (e.g. 'local', 'gcp', 'nl', 'нл' — check
+        get_system_overview().execution_targets), worker_profile (e.g. 'opus', 'neon',
+        'deepseek'), batch_profile (e.g. 'deepseek' for high-concurrency LLM bridge inside a
+        single container), batch_max_concurrency (1..64).
         Calls consume model quota. No push to the default branch or deploy permission.
         """
         access = grant()

@@ -448,6 +448,8 @@ class _TurnModels:
                     limits=self._settings.limits,
                     timeout_seconds=self._settings.project_lead.inference_timeout_seconds,
                     fallback_round=1,
+                    nodes=self._settings.execution.nodes,
+                    profiles=self._profiles.items(),
                 )
             try:
                 pins = await self._pins()
@@ -464,6 +466,8 @@ class _TurnModels:
                 repository=self._repositories.get(snapshot.project_id),
                 limits=self._settings.limits,
                 timeout_seconds=self._settings.project_lead.inference_timeout_seconds,
+                nodes=self._settings.execution.nodes,
+                profiles=self._profiles.items(),
             )
             fallbacks = self._settings.project_lead.planner_fallback_profile_ids
             for index, fallback_id in enumerate(fallbacks, start=1):
@@ -482,6 +486,8 @@ class _TurnModels:
                     limits=self._settings.limits,
                     timeout_seconds=self._settings.project_lead.inference_timeout_seconds,
                     fallback_round=index,
+                    nodes=self._settings.execution.nodes,
+                    profiles=self._profiles.items(),
                 )
             outcome = decision.planning_outcome or {}
             if outcome.get("reason") == "planner_quota_exhausted":

@@ -230,10 +230,20 @@ def build_assistant_worker(
         session_id: uuid.UUID,
         request_id: uuid.UUID,
         text: str,
+        target_node: str | None = None,
+        worker_profile: str | None = None,
+        batch_profile: str | None = None,
     ) -> dict[str, Any]:
         return await application.submit(
             ProjectAccess(user_id=user_id, projects={project_id: session_id}, allow_submit=True),
-            WorkRequest(project_id=project_id, request_id=request_id, request=text),
+            WorkRequest(
+                project_id=project_id,
+                request_id=request_id,
+                request=text,
+                target_node=target_node,
+                worker_profile=worker_profile,
+                batch_profile=batch_profile,
+            ),
             origin=RequestOrigin(
                 channel="telegram_assistant",
                 display_name="Ассистент",

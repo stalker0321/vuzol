@@ -174,6 +174,11 @@ async def start_next(
                 else "main"
             ),
             "queued_from_event_id": str(item.source_event_id),
+            **(
+                {"execution_defaults": body["request_execution_defaults"]}
+                if body.get("request_execution_defaults")
+                else {}
+            ),
         },
         branch_prefix=branch_prefix,
         default_goal_max_cost=default_goal_max_cost,

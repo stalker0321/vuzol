@@ -16,6 +16,9 @@ class Dispatch(_Model):
     project_id: str = Field(min_length=1, max_length=100)
     # A self-contained message to that project's lead, as the owner would write it.
     request: str = Field(min_length=1, max_length=6000)
+    target_node: str | None = Field(default=None, max_length=64)
+    worker_profile: str | None = Field(default=None, max_length=100)
+    batch_profile: str | None = Field(default=None, max_length=100)
 
 
 class NewProject(_Model):
@@ -128,7 +131,10 @@ TURN_PROMPT = (
     "«почини», «реализуй», «отправь в работу», «передай лиду»). project_id comes from the "
     "projects list. request is a self-contained message to that lead in the owner's voice: what to "
     "do, the context from this conversation the lead lacks, the expected result. Do not plan the "
-    "work in detail: the lead plans. Do not invent requirements.\n"
+    "work in detail: the lead plans. Do not invent requirements. If the owner specifies a server "
+    "(e.g. «на нл тачке», «локально»), a one-off worker model (e.g. «опусом», «неоном», "
+    "«дипсиком»), or parallel batch LLM calls inside one container («батч-режим дипсиком»), "
+    "also fill target_node / worker_profile / batch_profile on the Dispatch item.\n"
     "- Personal todos & reminders to self («запиши в ту ду», «добавь в туду», «в список дел», "
     '«запомни идею», «не забыть»): ALWAYS put them in save (kind="note" or "idea", include '
     '"todo" in tags) and NEVER in dispatches, even if a project name like «в вузле» is '

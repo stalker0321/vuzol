@@ -59,6 +59,10 @@ class WorkRequest(BaseModel):
     work_limits: WorkLimits = Field(default_factory=WorkLimits)
     auto_execute: bool = False
     queue_if_busy: bool = False
+    target_node: str | None = Field(default=None, max_length=64)
+    worker_profile: str | None = Field(default=None, max_length=100)
+    batch_profile: str | None = Field(default=None, max_length=100)
+    batch_max_concurrency: int | None = Field(default=None, ge=1, le=64)
 
 
 class ProjectApplication:
@@ -240,6 +244,29 @@ class ProjectApplication:
         effective_preapproved = preapproved or request.auto_execute
         effective_auto_plan = auto_approve_plan or request.auto_execute
         effective_queue = queue_if_busy or request.queue_if_busy
+        execution_defaults: dict[str, Any] | None = None
+        if any(
+            value is not None
+            for value in (
+                request.target_node,
+                request.worker_profile,
+                request.batch_profile,
+                request.batch_max_concurrency,
+            )
+        ):
+            from vuzol.leadership.overrides import resolve_step_override
+
+            resolved_override = resolve_step_override(
+                target_node=request.target_node,
+                worker_profile=request.worker_profile,
+                batch_profile=request.batch_profile,
+                batch_max_concurrency=request.batch_max_concurrency,
+                nodes=self.runtime.settings.execution.nodes,
+                profiles=self.runtime.registries.profiles.items(),
+            )
+            compact = resolved_override.as_compact_dict()
+            if compact:
+                execution_defaults = compact
         explicit_session_id = access.projects.get(request.project_id)
         async with UnitOfWork(self.factory) as uow:
             if explicit_session_id is not None:
@@ -251,6 +278,9 @@ class ProjectApplication:
                 )
             if session_id is None:
                 raise PermissionError("project_session_not_available")
+            submit_kwargs: dict[str, Any] = {}
+            if execution_defaults is not None:
+                submit_kwargs["execution_defaults"] = execution_defaults
             result = await ProjectEventService(self.runtime).submit_event(
                 uow,
                 Principal(user_id=access.user_id, ingress_source="api"),
@@ -271,6 +301,7 @@ class ProjectApplication:
                 preapproved=effective_preapproved,
                 auto_approve_plan=effective_auto_plan,
                 queue_if_busy=effective_queue,
+                **submit_kwargs,
             )
         # Receipt is committed before the transport can acknowledge submission.
         return asdict(result)

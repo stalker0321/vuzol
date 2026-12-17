@@ -138,6 +138,7 @@ class ProjectEventService:
         preapproved: bool = False,
         auto_approve_plan: bool = False,
         queue_if_busy: bool = False,
+        execution_defaults: dict[str, Any] | None = None,
     ) -> EventReceipt:
         """Record a message, never interpret it or grant execution authority.
 
@@ -193,6 +194,7 @@ class ProjectEventService:
             "attachments": intake.attachments if intake else [],
             **({"auto_approve_plan": True} if preapproved and auto_approve_plan else {}),
             **({"queue_if_busy": True} if queue_if_busy else {}),
+            **({"execution_defaults": execution_defaults} if execution_defaults else {}),
         }
         digest = payload_hash(
             LeadCommand(
@@ -252,6 +254,11 @@ class ProjectEventService:
                     "received_at": received_at.astimezone(UTC).isoformat(timespec="microseconds"),
                     **({"request_preapproved": True} if preapproved else {}),
                     **({"request_auto_approve_plan": True} if auto_plan else {}),
+                    **(
+                        {"request_execution_defaults": execution_defaults}
+                        if execution_defaults
+                        else {}
+                    ),
                 },
                 summary=text.strip().splitlines()[0][:200],
                 state="queued",
@@ -302,6 +309,7 @@ class ProjectEventService:
                 "project_default_branch": project.default_branch,
                 "request_origin": provenance,
                 **({"auto_approve_plan": True} if auto_plan else {}),
+                **({"execution_defaults": execution_defaults} if execution_defaults else {}),
             },
             branch_prefix=settings.project_lead.integration_branch_prefix,
             default_goal_max_cost=settings.project_lead.default_goal_max_cost,
@@ -329,6 +337,9 @@ class ProjectEventService:
                 "request_work_limits": limits,
                 **({"request_preapproved": True} if preapproved else {}),
                 **({"request_auto_approve_plan": True} if auto_plan else {}),
+                **(
+                    {"request_execution_defaults": execution_defaults} if execution_defaults else {}
+                ),
             },
         )
         receipt = LeadershipCommandReceipt(

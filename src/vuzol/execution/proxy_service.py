@@ -107,6 +107,8 @@ class ProxyServiceManager:
         targets: tuple[AllowedConnectTarget, ...],
         *,
         turn_binding: TurnProcessBinding | None = None,
+        llm_bridge: dict[str, Any] | None = None,
+        tunnel_timeout_seconds: int = 1800,
     ) -> ProxyServiceLease:
         if lease_generation < 1 or not targets:
             raise ProxyServiceError("proxy identity and targets must be non-empty")
@@ -114,7 +116,11 @@ class ProxyServiceManager:
             {} if turn_binding is None else {"turn_binding": turn_binding}
         )
         name = _make_proxy_name(task_id, run_id, step_id, lease_generation, **binding)
-        policy = _render_policy(targets)
+        policy = _render_policy(
+            targets,
+            tunnel_timeout_seconds=tunnel_timeout_seconds,
+            llm_bridge=llm_bridge,
+        )
         policy_hash = hashlib.sha256(policy).hexdigest()
         runtime_dir = self._runtime_directory(task_id, run_id, step_id, lease_generation, **binding)
         policy_path = runtime_dir / "policy.json"
@@ -805,18 +811,25 @@ class ProxyServiceManager:
         return stdout.decode("utf-8", "replace")
 
 
-def _render_policy(targets: tuple[AllowedConnectTarget, ...]) -> bytes:
+def _render_policy(
+    targets: tuple[AllowedConnectTarget, ...],
+    *,
+    tunnel_timeout_seconds: int = 1800,
+    llm_bridge: dict[str, Any] | None = None,
+) -> bytes:
     unique = sorted({(target.hostname, target.port) for target in targets})
     if not unique:
         raise ProxyServiceError("proxy policy cannot be empty")
-    body = {
+    body: dict[str, Any] = {
         "version": 1,
         "targets": [{"hostname": hostname, "port": port} for hostname, port in unique],
         "connect_timeout_seconds": 10,
         "idle_timeout_seconds": 120,
-        "tunnel_timeout_seconds": 1800,
+        "tunnel_timeout_seconds": tunnel_timeout_seconds,
         "maximum_bytes_per_direction": 268_435_456,
     }
+    if llm_bridge is not None:
+        body["llm_bridge"] = llm_bridge
     return (json.dumps(body, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 

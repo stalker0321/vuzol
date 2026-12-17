@@ -138,6 +138,7 @@ async def claim_routed_step(
     step_types: frozenset[str] = frozenset(PROVIDER_STEP_ROLES),
     profile_ids: frozenset[str] | None = None,
     free_space_probe: FreeSpaceProbe | None = None,
+    node_id: str | None = None,
 ) -> LeaseToken | None:
     if candidate_limit < 1 or not step_types or profile_ids == frozenset():
         return None
@@ -148,6 +149,16 @@ async def claim_routed_step(
     profiles = registries.profiles.items()
     heavy_disk_blocked: bool | None = None
     for step, run, task in candidates:
+        step_override = (run.selected_route or {}).get("step_override")
+        target_node = step_override.get("target_node") if isinstance(step_override, dict) else None
+        if (
+            step.step_type == "execute_code"
+            and isinstance(target_node, str)
+            and target_node
+            and node_id is not None
+            and target_node != node_id
+        ):
+            continue
         if step.queue_class is QueueClass.HEAVY:
             if heavy_disk_blocked is None:
                 # settings is required on this API; assess_heavy_claim_gate still
@@ -618,6 +629,41 @@ async def _resolve_route_pins(
     pin_eligible_step = (
         step.step_type in {"execute_code", "execute_agent"} and chat_profile_id is None
     )
+    step_override = (run.selected_route or {}).get("step_override")
+    override_worker_id = (
+        step_override.get("worker_profile") if isinstance(step_override, dict) else None
+    )
+    target_node = step_override.get("target_node") if isinstance(step_override, dict) else None
+    if pin_eligible_step and isinstance(override_worker_id, str) and override_worker_id:
+        override_profile = next((p for p in profiles if p.id == override_worker_id), None)
+        if (
+            override_profile is None
+            or not override_profile.enabled
+            or override_profile.launch_mode is not LaunchMode.CLI
+            or ProviderRole.EXECUTOR not in override_profile.roles
+        ):
+            return _RouteRejection(
+                category="project_pin_unresolved",
+                quota=False,
+                summary=f"Requested worker profile '{override_worker_id}' is unavailable.",
+            )
+        return _RoutePinResolution(
+            role=role,
+            routing_task_type=routing_task_type,
+            trusted_profile_id=override_profile.id,
+            failed_profile_id=None,
+            allowed_fallbacks=(),
+            pin_family_ids=frozenset({override_profile.id}),
+            matrix_slot=None,
+            matrix_choice=None,
+            matrix_profile=None,
+            project_pin=None,
+            pin_preference_revision=None,
+            pin_worker_key=None,
+            chat_profile_id=None,
+            default_executor_applied=False,
+            default_executor_id=settings.execution.default_executor_profile_id,
+        )
     matrix_slot = slot_for_role(role, strong=run.budget_mode == "strong")
     if chat_profile_id is not None or (role is ProviderRole.EXECUTOR and not pin_eligible_step):
         matrix_slot = None
@@ -733,6 +779,29 @@ async def _resolve_route_pins(
         trusted_profile_id = primary.id
         default_executor_applied = True
         allowed_fallbacks = tuple(value for value in allowed_fallbacks if value in pin_family_ids)
+    if pin_eligible_step and isinstance(target_node, str) and target_node not in ("", "local"):
+        selected_profile = next((p for p in profiles if p.id == trusted_profile_id), None)
+        if selected_profile is None or selected_profile.provider != "pi":
+            pi_ids = tuple(
+                p.id
+                for p in profiles
+                if p.enabled
+                and p.launch_mode is LaunchMode.CLI
+                and p.provider == "pi"
+                and ProviderRole.EXECUTOR in p.roles
+            )
+            if pi_ids:
+                trusted_profile_id = pi_ids[0]
+                pin_family_ids = frozenset(pi_ids)
+                allowed_fallbacks = pi_ids[1:]
+                failed_profile_id = None
+                matrix_slot = None
+                matrix_choice = None
+                matrix_profile = None
+                project_pin = None
+                pin_preference_revision = None
+                pin_worker_key = None
+                default_executor_applied = False
     return _RoutePinResolution(
         role=role,
         routing_task_type=routing_task_type,

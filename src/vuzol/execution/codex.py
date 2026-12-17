@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import json
 import stat
 import uuid
@@ -17,8 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vuzol.config.models import EgressDestination, NetworkPolicy, SandboxNetworkMode
 from vuzol.config.registries import ConfigurationBundle
+from vuzol.config.secrets import ScopedSecretResolver
 from vuzol.config.settings import Settings
 from vuzol.execution.artifacts import ArtifactStore
+from vuzol.execution.batch_bridge import BatchBridgeSpec, build_batch_bridge_spec
 from vuzol.execution.diagnostics import (
     build_cli_forensic_diagnostics,
     should_capture_cli_forensics,
@@ -63,7 +66,7 @@ from vuzol.providers.kimi import canonical_kimi_argv
 from vuzol.providers.pi import canonical_pi_argv
 from vuzol.providers.ports import CodexInvocation, CodexProcessResult
 from vuzol.providers.stream_cli import decode_stream_stdin
-from vuzol.storage.models import ProjectDependencySource, Step, SupervisedProcess, Worktree
+from vuzol.storage.models import ProjectDependencySource, Run, Step, SupervisedProcess, Worktree
 from vuzol.storage.types import ProcessOutcome, ProcessStatus, StepStatus, TerminationStage
 from vuzol.workflows.ports import CancellationContext, StepExecutionRequest
 
@@ -94,13 +97,39 @@ class ExecutionEnvelopeFactory:
         registries: ConfigurationBundle,
         *,
         node: str | None = None,
+        resolver: ScopedSecretResolver | None = None,
     ) -> None:
         self._factory = factory
         self._node = node
         self._settings = settings
         self._registries = registries
+        self._resolver = resolver
         self._worktree_root = trusted_root(settings.worktree_root, create=True)
         self._artifact_root = trusted_root(settings.artifact_root, create=True)
+
+    async def build_batch_bridge(self, invocation: CodexInvocation) -> BatchBridgeSpec | None:
+        if invocation.step_id is None or invocation.run_id is None:
+            return None
+        async with self._factory() as session:
+            step = await session.get(Step, invocation.step_id)
+            run = await session.get(Run, invocation.run_id)
+            if step is None or run is None or step.step_type != "execute_code":
+                return None
+            step_override = (run.selected_route or {}).get("step_override")
+            if not isinstance(step_override, dict):
+                return None
+            batch_profile_id = step_override.get("batch_profile")
+            if not isinstance(batch_profile_id, str) or not batch_profile_id:
+                return None
+            raw_conc = step_override.get("batch_max_concurrency")
+            raw_reqs = step_override.get("batch_max_requests")
+            return build_batch_bridge_spec(
+                batch_profile_id,
+                self._registries,
+                self._resolver,
+                max_concurrency=raw_conc if isinstance(raw_conc, int) else 32,
+                max_requests=raw_reqs if isinstance(raw_reqs, int) else 5000,
+            )
 
     async def proxy_targets(self, invocation: CodexInvocation) -> tuple[AllowedConnectTarget, ...]:
         _require_invocation_identity(invocation)
@@ -157,6 +186,7 @@ class ExecutionEnvelopeFactory:
         *,
         proxy_network: str | None = None,
         https_proxy_url: str | None = None,
+        batch_bridge: BatchBridgeSpec | None = None,
     ) -> tuple[ProcessEnvelope, uuid.UUID]:
         _require_invocation_identity(invocation)
         assert invocation.sandbox_reference is not None
@@ -252,6 +282,8 @@ class ExecutionEnvelopeFactory:
             )
             mounts.extend(dependency_runtime.mounts)
             environment.update(dict(dependency_runtime.environment))
+            if batch_bridge is not None:
+                environment.update(batch_bridge.sandbox_env)
             if profile.provider == "grok":
                 staging = (
                     self._artifact_root
@@ -892,6 +924,18 @@ class SandboxCodexTransport:
 
         try:
             targets = await self._envelopes.proxy_targets(invocation)
+            maybe_bridge = self._envelopes.build_batch_bridge(invocation)
+            batch_bridge = await maybe_bridge if inspect.isawaitable(maybe_bridge) else None
+            if batch_bridge is not None and targets:
+                existing_hosts = {t.hostname for t in targets}
+                extra = tuple(
+                    AllowedConnectTarget(
+                        hostname=host, port=443, purpose="batch LLM bridge upstream"
+                    )
+                    for host in batch_bridge.allowed_hosts
+                    if host not in existing_hosts
+                )
+                targets = (*targets, *extra)
         except (ValueError, LookupError) as error:
             raise ProviderNotStartedError("provider preparation rejected before launch") from error
         proxy_lease: ProxyServiceLease | None = None
@@ -905,18 +949,27 @@ class SandboxCodexTransport:
                 assert invocation.run_id is not None
                 assert invocation.step_id is not None
                 assert invocation.lease_generation is not None
+                proxy_kwargs: dict[str, Any] = {}
+                if batch_bridge is not None:
+                    proxy_kwargs["llm_bridge"] = batch_bridge.proxy_config
+                    proxy_kwargs["tunnel_timeout_seconds"] = 7200
                 proxy_lease = await self._proxy.create(
                     invocation.task_id,
                     invocation.run_id,
                     invocation.step_id,
                     invocation.lease_generation,
                     targets,
+                    **proxy_kwargs,
                 )
-            envelope, process_id = await self._envelopes.build(
-                invocation,
-                proxy_network=(proxy_lease.networks.internal_name if proxy_lease else None),
-                https_proxy_url=(proxy_lease.proxy_url if proxy_lease else None),
-            )
+            elif batch_bridge is not None:
+                raise ProviderNotStartedError("batch LLM bridge requires networked sandbox")
+            build_kwargs: dict[str, Any] = {
+                "proxy_network": (proxy_lease.networks.internal_name if proxy_lease else None),
+                "https_proxy_url": (proxy_lease.proxy_url if proxy_lease else None),
+            }
+            if batch_bridge is not None:
+                build_kwargs["batch_bridge"] = batch_bridge
+            envelope, process_id = await self._envelopes.build(invocation, **build_kwargs)
             container_name = f"vuzol-{str(envelope.step_id)[:12]}-{envelope.lease_generation}"
             await self._envelopes.mark_running(process_id, container_name)
             from vuzol.execution.sandbox import SandboxInterrupted

@@ -1,4 +1,4 @@
-"""Minimal CONNECT-only proxy with pinned, post-resolution destination checks.
+"""Minimal CONNECT-only proxy with pinned DNS checks and optional LLM batch bridge.
 
 The process that validates DNS is also the process that opens the outbound
 socket.  It connects to the validated numeric sockaddr, so the operating
@@ -10,19 +10,86 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hmac
 import ipaddress
 import json
 import socket
+import ssl
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 MAX_HEADER_BYTES = 8192
+MAX_BRIDGE_BODY_BYTES = 4 * 1024 * 1024
 MAX_DNS_RESULTS = 16
+_LOCAL_BRIDGE_HOSTS = frozenset({"vuzol-proxy", "127.0.0.1", "localhost"})
 
 
 class ConnectProxyError(RuntimeError):
     """A request or runtime condition violated the closed proxy contract."""
+
+
+@dataclass(frozen=True)
+class LlmBridgeConfig:
+    token: str
+    upstream_host: str
+    upstream_port: int
+    upstream_path_prefix: str
+    upstream_api_key: str
+    allowed_models: frozenset[str]
+    max_concurrency: int
+    max_requests: int
+    request_timeout_seconds: float
+
+    @classmethod
+    def from_raw(cls, raw: object) -> LlmBridgeConfig:
+        expected = {
+            "token",
+            "upstream_host",
+            "upstream_port",
+            "upstream_path_prefix",
+            "upstream_api_key",
+            "allowed_models",
+            "max_concurrency",
+            "max_requests",
+            "request_timeout_seconds",
+        }
+        if not isinstance(raw, dict) or set(raw) != expected:
+            raise ConnectProxyError("proxy llm_bridge has an unexpected shape")
+        token = raw["token"]
+        upstream_host = raw["upstream_host"]
+        upstream_port = raw["upstream_port"]
+        upstream_path_prefix = raw["upstream_path_prefix"]
+        upstream_api_key = raw["upstream_api_key"]
+        allowed_models = raw["allowed_models"]
+        if (
+            not isinstance(token, str)
+            or not token
+            or not isinstance(upstream_host, str)
+            or not _is_canonical_hostname(upstream_host)
+            or isinstance(upstream_port, bool)
+            or upstream_port != 443
+            or not isinstance(upstream_path_prefix, str)
+            or not upstream_path_prefix.startswith("/")
+            or not isinstance(upstream_api_key, str)
+            or not upstream_api_key
+            or not isinstance(allowed_models, list)
+            or not allowed_models
+            or any(not isinstance(item, str) or not item for item in allowed_models)
+        ):
+            raise ConnectProxyError("proxy llm_bridge configuration is invalid")
+        return cls(
+            token=token,
+            upstream_host=upstream_host,
+            upstream_port=443,
+            upstream_path_prefix=upstream_path_prefix.rstrip("/"),
+            upstream_api_key=upstream_api_key,
+            allowed_models=frozenset(allowed_models),
+            max_concurrency=_bounded_integer(raw, "max_concurrency", 1, 64),
+            max_requests=_bounded_integer(raw, "max_requests", 1, 100_000),
+            request_timeout_seconds=_bounded_number(raw, "request_timeout_seconds", 1, 600),
+        )
 
 
 @dataclass(frozen=True)
@@ -32,6 +99,7 @@ class ConnectProxyPolicy:
     idle_timeout_seconds: float
     tunnel_timeout_seconds: float
     maximum_bytes_per_direction: int
+    llm_bridge: LlmBridgeConfig | None = None
 
     @classmethod
     def load(cls, path: Path) -> ConnectProxyPolicy:
@@ -39,14 +107,15 @@ class ConnectProxyPolicy:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as error:
             raise ConnectProxyError("proxy policy is unavailable or malformed") from error
-        if not isinstance(raw, dict) or set(raw) != {
+        base_keys = {
             "version",
             "targets",
             "connect_timeout_seconds",
             "idle_timeout_seconds",
             "tunnel_timeout_seconds",
             "maximum_bytes_per_direction",
-        }:
+        }
+        if not isinstance(raw, dict) or set(raw) not in (base_keys, base_keys | {"llm_bridge"}):
             raise ConnectProxyError("proxy policy has an unexpected shape")
         if raw["version"] != 1 or not isinstance(raw["targets"], list) or not raw["targets"]:
             raise ConnectProxyError("proxy policy version or targets are invalid")
@@ -55,20 +124,36 @@ class ConnectProxyPolicy:
             if not isinstance(item, dict) or set(item) != {"hostname", "port"}:
                 raise ConnectProxyError("proxy target has an unexpected shape")
             hostname, port = item["hostname"], item["port"]
+            if isinstance(port, bool):
+                raise ConnectProxyError("proxy target port is prohibited")
             if not isinstance(hostname, str) or not _is_canonical_hostname(hostname):
                 raise ConnectProxyError("proxy target hostname is not canonical")
             if port != 443:
                 raise ConnectProxyError("proxy target port is prohibited")
             targets.add((hostname, port))
+        bridge = (
+            LlmBridgeConfig.from_raw(raw["llm_bridge"])
+            if raw.get("llm_bridge") is not None
+            else None
+        )
         return cls(
             targets=frozenset(targets),
             connect_timeout_seconds=_bounded_number(raw, "connect_timeout_seconds", 0.1, 30),
             idle_timeout_seconds=_bounded_number(raw, "idle_timeout_seconds", 1, 300),
-            tunnel_timeout_seconds=_bounded_number(raw, "tunnel_timeout_seconds", 1, 3600),
+            tunnel_timeout_seconds=_bounded_number(raw, "tunnel_timeout_seconds", 1, 86400),
             maximum_bytes_per_direction=_bounded_integer(
                 raw, "maximum_bytes_per_direction", 1024, 1_073_741_824
             ),
+            llm_bridge=bridge,
         )
+
+
+class _BridgeState:
+    def __init__(self, config: LlmBridgeConfig) -> None:
+        self.config = config
+        self.semaphore = asyncio.Semaphore(config.max_concurrency)
+        self.request_count = 0
+        self.ssl_context = ssl.create_default_context()
 
 
 def _bounded_number(raw: dict[str, Any], key: str, minimum: float, maximum: float) -> float:
@@ -93,9 +178,9 @@ def _is_canonical_hostname(hostname: str) -> bool:
         return False
     if hostname.startswith(".") or hostname.endswith(".") or ".." in hostname:
         return False
-    if hostname == "localhost" or hostname == "metadata.google.internal":
+    if hostname == "localhost" or hostname.endswith((".local", ".localhost")):
         return False
-    if hostname.endswith((".local", ".localhost")):
+    if hostname == "metadata.google.internal":
         return False
     with contextlib.suppress(ValueError):
         ipaddress.ip_address(hostname)
@@ -142,6 +227,37 @@ def _parse_connect_request(header: bytes) -> tuple[str, int] | None:
     return hostname, 443
 
 
+def _parse_http_headers(header: bytes) -> tuple[str, str, str, dict[str, str]]:
+    try:
+        text = header.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise ConnectProxyError("proxy request headers must be ASCII") from error
+    lines = text.split("\r\n")
+    if not lines or lines[-2:] != ["", ""]:
+        raise ConnectProxyError("proxy request headers are malformed")
+    request = lines[0].split(" ")
+    if len(request) != 3 or request[2] != "HTTP/1.1":
+        raise ConnectProxyError("unsupported HTTP request line")
+    headers: dict[str, str] = {}
+    for line in lines[1:-2]:
+        if line[:1] in {" ", "\t"} or ":" not in line:
+            raise ConnectProxyError("proxy request contains a malformed header")
+        key, value = line.split(":", 1)
+        headers[key.strip().lower()] = value.strip()
+    return request[0], request[1], request[2], headers
+
+
+def _normalize_bridge_path(raw_target: str) -> str | None:
+    if raw_target.startswith(("http://", "https://")):
+        parsed = urlsplit(raw_target)
+        if parsed.scheme != "http" or (parsed.hostname or "").lower() not in _LOCAL_BRIDGE_HOSTS:
+            return None
+        return parsed.path or "/"
+    if raw_target.startswith("/"):
+        return raw_target.split("?", 1)[0]
+    return None
+
+
 def _address_is_public(address: str) -> bool:
     try:
         parsed = ipaddress.ip_address(address)
@@ -185,17 +301,204 @@ async def _resolve_public(hostname: str, port: int) -> tuple[int, tuple[Any, ...
 
 
 async def _open_pinned_connection(
-    family: int, sockaddr: tuple[Any, ...], timeout_seconds: float
+    family: int,
+    sockaddr: tuple[Any, ...],
+    timeout_seconds: float,
+    *,
+    ssl_context: ssl.SSLContext | None = None,
+    server_hostname: str | None = None,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     sock = socket.socket(family, socket.SOCK_STREAM)
     sock.setblocking(False)
     try:
         async with asyncio.timeout(timeout_seconds):
             await asyncio.get_running_loop().sock_connect(sock, sockaddr)
+        if ssl_context is not None:
+            return await asyncio.open_connection(
+                sock=sock, ssl=ssl_context, server_hostname=server_hostname
+            )
         return await asyncio.open_connection(sock=sock)
     except BaseException:
         sock.close()
         raise
+
+
+async def _send_json_error(
+    writer: asyncio.StreamWriter, status: int, reason: str, code: str
+) -> None:
+    payload = json.dumps({"error": {"code": code, "message": code}}).encode("utf-8")
+    response = (
+        f"HTTP/1.1 {status} {reason}\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(payload)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii") + payload
+    writer.write(response)
+    with contextlib.suppress(OSError):
+        await writer.drain()
+
+
+async def _read_chunked_body(reader: asyncio.StreamReader, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        size_line = await reader.readline()
+        if not size_line:
+            raise ConnectProxyError("incomplete chunked request body")
+        size = int(size_line.split(b";", 1)[0].strip(), 16)
+        if size == 0:
+            while True:
+                trailer = await reader.readline()
+                if trailer in (b"", b"\r\n"):
+                    break
+            return b"".join(chunks)
+        total += size
+        if total > max_bytes:
+            raise ConnectProxyError("bridge request body exceeded limit")
+        chunks.append(await reader.readexactly(size))
+        crlf = await reader.readexactly(2)
+        if crlf != b"\r\n":
+            raise ConnectProxyError("malformed chunked request framing")
+
+
+async def _read_bridge_body(
+    reader: asyncio.StreamReader, headers: dict[str, str], timeout_seconds: float
+) -> bytes:
+    if "chunked" in headers.get("transfer-encoding", "").lower():
+        return await asyncio.wait_for(
+            _read_chunked_body(reader, MAX_BRIDGE_BODY_BYTES), timeout_seconds
+        )
+    raw_len = headers.get("content-length")
+    if raw_len is None:
+        return b""
+    try:
+        length = int(raw_len)
+    except ValueError as error:
+        raise ConnectProxyError("invalid content-length") from error
+    if length < 0 or length > MAX_BRIDGE_BODY_BYTES:
+        raise ConnectProxyError("bridge request body out of bounds")
+    if length == 0:
+        return b""
+    return await asyncio.wait_for(reader.readexactly(length), timeout_seconds)
+
+
+async def _handle_bridge_request(
+    method: str,
+    raw_target: str,
+    headers: dict[str, str],
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    policy: ConnectProxyPolicy,
+    state: _BridgeState,
+) -> None:
+    bridge = state.config
+    path = _normalize_bridge_path(raw_target)
+    if path not in {"/v1/chat/completions", "/v1/models"} or (
+        (path == "/v1/chat/completions" and method != "POST")
+        or (path == "/v1/models" and method != "GET")
+    ):
+        await _send_json_error(writer, 404, "Not Found", "unsupported_bridge_route")
+        return
+
+    auth = headers.get("authorization", "")
+    provided = auth[7:].strip() if auth.startswith("Bearer ") else ""
+    if not provided or not hmac.compare_digest(provided, bridge.token):
+        await _send_json_error(writer, 401, "Unauthorized", "invalid_bridge_token")
+        return
+
+    if state.request_count >= bridge.max_requests:
+        await _send_json_error(writer, 429, "Too Many Requests", "bridge_request_limit_exceeded")
+        return
+
+    body_bytes = b""
+    if method == "POST":
+        try:
+            body_bytes = await _read_bridge_body(reader, headers, policy.idle_timeout_seconds)
+            payload = json.loads(body_bytes.decode("utf-8"))
+        except (ConnectProxyError, UnicodeDecodeError, json.JSONDecodeError, TimeoutError):
+            await _send_json_error(writer, 400, "Bad Request", "invalid_json_body")
+            return
+        if not isinstance(payload, dict):
+            await _send_json_error(writer, 400, "Bad Request", "invalid_json_body")
+            return
+        requested_model = payload.get("model")
+        if requested_model is None and len(bridge.allowed_models) == 1:
+            payload["model"] = next(iter(bridge.allowed_models))
+            body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        elif not isinstance(requested_model, str) or requested_model not in bridge.allowed_models:
+            await _send_json_error(writer, 403, "Forbidden", "model_not_allowed")
+            return
+
+    state.request_count += 1
+    upstream_writer: asyncio.StreamWriter | None = None
+    try:
+        async with state.semaphore, asyncio.timeout(bridge.request_timeout_seconds):
+            family, sockaddr = await asyncio.wait_for(
+                _resolve_public(bridge.upstream_host, bridge.upstream_port),
+                policy.connect_timeout_seconds,
+            )
+            upstream_reader, upstream_writer = await _open_pinned_connection(
+                family,
+                sockaddr,
+                policy.connect_timeout_seconds,
+                ssl_context=state.ssl_context,
+                server_hostname=bridge.upstream_host,
+            )
+            subpath = path.removeprefix("/v1")
+            upstream_path = f"{bridge.upstream_path_prefix}{subpath}" or "/"
+            req_lines = [
+                f"{method} {upstream_path} HTTP/1.1",
+                f"Host: {bridge.upstream_host}",
+                f"Authorization: Bearer {bridge.upstream_api_key}",
+                "Accept: application/json",
+                "Accept-Encoding: identity",
+                "Connection: close",
+            ]
+            if method == "POST":
+                req_lines.append("Content-Type: application/json")
+                req_lines.append(f"Content-Length: {len(body_bytes)}")
+            raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii") + body_bytes
+            upstream_writer.write(raw_req)
+            await upstream_writer.drain()
+
+            resp_head = await upstream_reader.readuntil(b"\r\n\r\n")
+            resp_lines = resp_head.decode("latin-1").split("\r\n")
+            status_line = resp_lines[0]
+            forwarded_headers = [status_line]
+            skip_headers = {
+                "connection",
+                "keep-alive",
+                "proxy-authenticate",
+                "proxy-authorization",
+            }
+            for line in resp_lines[1:-2]:
+                name = line.split(":", 1)[0].strip().lower()
+                if name in skip_headers:
+                    continue
+                forwarded_headers.append(line)
+            forwarded_headers.append("Connection: close")
+            writer.write(("\r\n".join(forwarded_headers) + "\r\n\r\n").encode("latin-1"))
+            await writer.drain()
+
+            total_resp = 0
+            while True:
+                chunk = await upstream_reader.read(65_536)
+                if not chunk:
+                    break
+                total_resp += len(chunk)
+                if total_resp > policy.maximum_bytes_per_direction:
+                    raise ConnectProxyError("bridge response exceeded byte limit")
+                writer.write(chunk)
+                await writer.drain()
+    except TimeoutError:
+        await _send_json_error(writer, 504, "Gateway Timeout", "upstream_timeout")
+    except (ConnectProxyError, asyncio.IncompleteReadError, OSError, ssl.SSLError):
+        await _send_json_error(writer, 502, "Bad Gateway", "upstream_connection_failed")
+    finally:
+        if upstream_writer is not None:
+            upstream_writer.close()
+            with contextlib.suppress(OSError):
+                await upstream_writer.wait_closed()
 
 
 async def _relay(
@@ -265,13 +568,26 @@ async def _relay_tunnel(
 
 
 async def _handle_client(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, policy: ConnectProxyPolicy
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    policy: ConnectProxyPolicy,
+    bridge_state: _BridgeState | None = None,
 ) -> None:
     upstream: asyncio.StreamWriter | None = None
     try:
         header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), policy.idle_timeout_seconds)
         if len(header) > MAX_HEADER_BYTES:
             raise ConnectProxyError("proxy request headers are too large")
+        method, raw_target, _version, req_headers = _parse_http_headers(header)
+        if method == "GET" and raw_target == "/healthz":
+            writer.write(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            return
+        if method != "CONNECT" and policy.llm_bridge is not None and bridge_state is not None:
+            await _handle_bridge_request(
+                method, raw_target, req_headers, reader, writer, policy, bridge_state
+            )
+            return
         target = _parse_connect_request(header)
         if target is None:
             writer.write(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
@@ -307,8 +623,9 @@ async def serve(
     port: int = 8888,
 ) -> None:
     policy = ConnectProxyPolicy.load(policy_path)
+    bridge_state = _BridgeState(policy.llm_bridge) if policy.llm_bridge is not None else None
     server = await asyncio.start_server(
-        lambda reader, writer: _handle_client(reader, writer, policy), host, port
+        lambda reader, writer: _handle_client(reader, writer, policy, bridge_state), host, port
     )
     async with server:
         await server.serve_forever()

@@ -1084,6 +1084,34 @@ class ProviderStepHandler:
                 repair = repair_context_item(step)
                 if repair is not None:
                     context = (*context, repair)
+                step_override = (run.selected_route or {}).get("step_override")
+                if (
+                    step.step_type == "execute_code"
+                    and isinstance(step_override, dict)
+                    and step_override.get("batch_profile")
+                ):
+                    conc = step_override.get("batch_max_concurrency") or 32
+                    note = (
+                        "Batch LLM bridge active inside this container via local proxy.\n"
+                        "Environment variables available for OpenAI-compatible async requests:\n"
+                        "- VUZOL_BATCH_BASE_URL (use /chat/completions)\n"
+                        "- VUZOL_BATCH_API_KEY (ephemeral proxy token)\n"
+                        "- VUZOL_BATCH_MODEL\n"
+                        f"- VUZOL_BATCH_MAX_CONCURRENCY (max {conc})\n"
+                        "When using httpx or openai AsyncOpenAI inside Python, passing "
+                        "trust_env=False (or httpx.AsyncClient(trust_env=False)) avoids proxy env "
+                        "conflicts with VUZOL_BATCH_BASE_URL, though both modes are supported. "
+                        "Handle HTTP 429 retries/backoff and checkpoint partial results to disk."
+                    )
+                    context = (
+                        *context,
+                        ContextItem(
+                            source="vuzol_batch_bridge",
+                            reference=f"batch:{step_override['batch_profile']}",
+                            content=note,
+                            content_hash=hashlib.sha256(note.encode("utf-8")).hexdigest(),
+                        ),
+                    )
             elif step.step_type == "synthesize":
                 # Vertical slice: a research result bound to this step is packed
                 # into the synthesis input. No binding rows => legacy behavior.

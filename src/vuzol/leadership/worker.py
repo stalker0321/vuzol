@@ -375,6 +375,11 @@ class ProjectLeadWorker:
                             "project_default_branch": goal.constraints.get(
                                 "project_default_branch", "main"
                             ),
+                            **(
+                                {"execution_defaults": item.payload["request_execution_defaults"]}
+                                if item.payload.get("request_execution_defaults")
+                                else {}
+                            ),
                         },
                         branch_prefix=self._branch_prefix,
                         default_goal_max_cost=self._default_goal_max_cost,

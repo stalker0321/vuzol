@@ -183,6 +183,10 @@ class PlanItemDraft:
     derived: bool = True
     source_turn_ref: str | None = None
     source_spec_revision: str | None = None
+    worker_profile: str | None = None
+    target_node: str | None = None
+    batch_profile: str | None = None
+    batch_max_concurrency: int | None = None
 
     def __post_init__(self) -> None:
         if not self.summary.strip() or len(self.summary) > 240:
@@ -292,6 +296,18 @@ def canonical_plan_body(plan: PlanDraft, item_ids: tuple[uuid.UUID, ...]) -> dic
                 "derived": item.derived,
                 "source_turn_ref": item.source_turn_ref,
                 "source_spec_revision": item.source_spec_revision,
+                **(
+                    {"worker_profile": item.worker_profile}
+                    if item.worker_profile is not None
+                    else {}
+                ),
+                **({"target_node": item.target_node} if item.target_node is not None else {}),
+                **({"batch_profile": item.batch_profile} if item.batch_profile is not None else {}),
+                **(
+                    {"batch_max_concurrency": item.batch_max_concurrency}
+                    if item.batch_max_concurrency is not None
+                    else {}
+                ),
             }
             for ordinal, (item, item_id) in enumerate(zip(plan.items, item_ids, strict=True), 1)
         ],

@@ -175,6 +175,11 @@ async def apply_pending_amendment(session: AsyncSession, goal: ManagedGoal) -> b
             goal.lifecycle = "draft"
     goal.scope_revision += 1
     source = await session.get(TransactionalOutbox, uuid.UUID(amendment["source_event_id"]))
+    if source is not None and source.payload.get("request_execution_defaults"):
+        goal.constraints = {
+            **goal.constraints,
+            "execution_defaults": source.payload["request_execution_defaults"],
+        }
     if source is not None and source.payload.get("request_preapproved"):
         from vuzol.leadership.events import grant_preapproval
 

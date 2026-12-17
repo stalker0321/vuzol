@@ -93,6 +93,8 @@ async def materialize_run(
     binding = await execution_binding(session, task)
     if binding is not None:
         selected_route["managed_task"] = binding
+        if isinstance(binding.get("step_override"), dict) and binding["step_override"]:
+            selected_route["step_override"] = dict(binding["step_override"])
     from vuzol.workflows.compiler import EXECUTION_CONTRACT_VERSION
 
     fixed = workflow.workflow_type == "fixed_executor"

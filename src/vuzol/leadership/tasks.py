@@ -86,13 +86,34 @@ async def execution_binding(session: AsyncSession, task: Task) -> dict[str, Any]
     goal = await session.get(ManagedGoal, package.managed_goal_id)
     if goal is None:
         raise DomainError("managed_goal_missing")
-    return {
+    revision = await session.get(PlanRevision, link.plan_revision_id)
+    defaults = goal.constraints.get("execution_defaults")
+    step_override: dict[str, Any] = dict(defaults) if isinstance(defaults, dict) else {}
+    if revision is not None:
+        matched_item = next(
+            (
+                item
+                for item in revision.immutable_body.get("items", [])
+                if item.get("item_id") == str(link.plan_revision_item_id)
+                or item.get("ordinal") == link.ordinal
+            ),
+            None,
+        )
+        if isinstance(matched_item, dict):
+            for key in ("worker_profile", "target_node", "batch_profile", "batch_max_concurrency"):
+                value = matched_item.get(key)
+                if value is not None:
+                    step_override[key] = value
+    result: dict[str, Any] = {
         "goal_id": str(goal.id),
         "scope_revision": goal.scope_revision,
         "plan_revision_id": str(link.plan_revision_id),
         "plan_revision_item_id": str(link.plan_revision_item_id),
         "spec_revision": task.spec_revision,
     }
+    if step_override:
+        result["step_override"] = step_override
+    return result
 
 
 async def scoped_task(session: AsyncSession, goal: ManagedGoal, task_id: object) -> Task:

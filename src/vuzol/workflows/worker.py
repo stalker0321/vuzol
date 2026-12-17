@@ -244,6 +244,7 @@ class RoutedWorkflowWorker(WorkflowWorker):
         free_space_probe: FreeSpaceProbe | None = None,
         profile_ids: frozenset[str] | None = None,
         ready: Callable[[], bool] = lambda: True,
+        node_id: str | None = None,
     ) -> None:
         effective_queues = queue_classes or frozenset({QueueClass.LIGHT})
         super().__init__(
@@ -257,6 +258,7 @@ class RoutedWorkflowWorker(WorkflowWorker):
         self._registries = registries
         self._profile_ids = profile_ids
         self._ready = ready
+        self._node_id = node_id
 
     async def process_one(self) -> bool:
         if not self._ready():
@@ -277,4 +279,5 @@ class RoutedWorkflowWorker(WorkflowWorker):
             step_types=frozenset(self._handlers),
             profile_ids=self._profile_ids,
             free_space_probe=self._free_space_probe,
+            node_id=self._node_id,
         )

@@ -1266,6 +1266,23 @@ def _plan_from_revision_body(body: dict[str, object]) -> PlanDraft:
                     derived=bool(raw.get("derived", True)),
                     source_turn_ref=raw.get("source_turn_ref"),
                     source_spec_revision=raw.get("source_spec_revision"),
+                    worker_profile=(
+                        str(raw["worker_profile"])
+                        if raw.get("worker_profile") is not None
+                        else None
+                    ),
+                    target_node=(
+                        str(raw["target_node"]) if raw.get("target_node") is not None else None
+                    ),
+                    batch_profile=(
+                        str(raw["batch_profile"]) if raw.get("batch_profile") is not None else None
+                    ),
+                    batch_max_concurrency=(
+                        int(raw["batch_max_concurrency"])
+                        if isinstance(raw.get("batch_max_concurrency"), int)
+                        and not isinstance(raw.get("batch_max_concurrency"), bool)
+                        else None
+                    ),
                 )
             )
     except (KeyError, TypeError, ValueError) as error:

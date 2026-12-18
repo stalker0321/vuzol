@@ -31,8 +31,8 @@ x-roles: &roles
   VUZOL_PROJECT_LEAD__PROFILE_ID: pi-opencode-go-a
   VUZOL_PROJECT_LEAD__REVIEWER_PROFILE_ID: claude-a-sonnet
   VUZOL_PROJECT_LEAD__INFERENCE_TIMEOUT_SECONDS: "180"
-  # Owner 2026-10-29: new goals get a $1 cost cap unless the request sets one.
-  VUZOL_PROJECT_LEAD__DEFAULT_GOAL_MAX_COST: "1.0"
+  # Owner 2026-12-18: subscription CLIs report notional API cost; cap at $20 per goal.
+  VUZOL_PROJECT_LEAD__DEFAULT_GOAL_MAX_COST: "20.0"
   # Owner 2026-10-31: private-chat inbox. Ingress routes private messages, the
   # interpreter runs it. Off until the key exists in /var/lib/vuzol/secrets/inbox.
   VUZOL_INBOX__ENABLED: ${VUZOL_INBOX_ENABLED:-false}

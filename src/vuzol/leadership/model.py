@@ -67,6 +67,7 @@ class LeadSnapshot:
     project_notebook: tuple[NotebookNote, ...] = ()
     global_notebook: tuple[NotebookNote, ...] = ()
     vocabulary: tuple[str, ...] = ()
+    data_inputs: tuple[dict[str, Any], ...] = ()
     budget: dict[str, float | None] = field(default_factory=dict)
 
 

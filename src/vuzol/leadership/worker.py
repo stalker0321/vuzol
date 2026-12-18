@@ -128,7 +128,9 @@ class ProjectLeadWorker:
         repository_paths: Mapping[str, Path] | None = None,
         verifier: GoalVerification | None = None,
         job_runner: ResearchJobRunner | None = None,
+        data_root: Path | None = None,
     ) -> None:
+        self._data_root = data_root
         self._factory = session_factory
         self._owner = owner
         self._model = model
@@ -678,6 +680,7 @@ class ProjectLeadWorker:
                         for t in reversed(prior_turns)
                     ]
 
+            from vuzol.execution.data_fetch import summarize_project_inputs
             from vuzol.leadership.notebooks import note_view
             from vuzol.leadership.vocabulary import active_terms
             from vuzol.storage.types import MemoryScope
@@ -687,6 +690,11 @@ class ProjectLeadWorker:
             )
             global_notebook = await uow.memory_units.notebook(scope=MemoryScope.GLOBAL)
             spent, reserved = await goal_cost_totals(uow.session, goal.id)
+            data_inputs = (
+                tuple(summarize_project_inputs(self._data_root, goal.project_id))
+                if self._data_root is not None
+                else ()
+            )
             return LeadSnapshot(
                 goal_id=goal.id,
                 project_id=goal.project_id,
@@ -711,6 +719,7 @@ class ProjectLeadWorker:
                 project_notebook=tuple(note_view(note) for note in project_notebook.notes),
                 global_notebook=tuple(note_view(note) for note in global_notebook.notes),
                 vocabulary=await active_terms(uow.session),
+                data_inputs=data_inputs,
                 budget={
                     "spent": float(spent),
                     "reserved": float(reserved),

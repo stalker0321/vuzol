@@ -89,6 +89,7 @@ def build_project_lead_worker(
         default_branches=default_branches,
         repository_paths=repository_paths,
         verifier=selection,
+        data_root=settings.execution.data_root,
         job_runner=ResearchJobRunner(
             session_factory,
             owner=f"{owner}:jobs",
@@ -455,6 +456,7 @@ class _TurnModels:
                     profiles=self._profiles.items(),
                     jev_credential=jev_credential,
                     jev_endpoint=jev_endpoint,
+                    data_root=self._settings.execution.data_root,
                 )
             try:
                 pins = await self._pins()
@@ -475,6 +477,7 @@ class _TurnModels:
                 profiles=self._profiles.items(),
                 jev_credential=jev_credential,
                 jev_endpoint=jev_endpoint,
+                data_root=self._settings.execution.data_root,
             )
             fallbacks = self._settings.project_lead.planner_fallback_profile_ids
             for index, fallback_id in enumerate(fallbacks, start=1):
@@ -497,6 +500,7 @@ class _TurnModels:
                     profiles=self._profiles.items(),
                     jev_credential=jev_credential,
                     jev_endpoint=jev_endpoint,
+                    data_root=self._settings.execution.data_root,
                 )
             outcome = decision.planning_outcome or {}
             if outcome.get("reason") == "planner_quota_exhausted":

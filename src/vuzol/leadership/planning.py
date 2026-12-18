@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from vuzol.config.models import LaunchMode, ProviderProfileConfig, ProviderRole
 from vuzol.config.settings import ExecutionNode, HardLimits
 from vuzol.discussion.domain import DomainError
+from vuzol.execution.data_fetch import summarize_project_inputs
 from vuzol.execution.git import GitError, LocalGit
 from vuzol.execution.repo_snapshot import read_repo
 from vuzol.leadership.commands import LeadCommand, parse_command_name
@@ -229,6 +230,7 @@ async def generate_plan(
     profiles: Iterable[ProviderProfileConfig] | None = None,
     jev_credential: SecretStr | None = None,
     jev_endpoint: str | None = None,
+    data_root: Path | None = None,
 ) -> LeadDecision:
     context = current_turn.get()
     assert context is not None
@@ -260,6 +262,11 @@ async def generate_plan(
                     from vuzol.leadership.overrides import describe_available_targets
 
                     execution_targets = describe_available_targets(nodes or (), profiles or ())
+                data_inputs = (
+                    summarize_project_inputs(data_root, goal.project_id)
+                    if data_root is not None
+                    else []
+                )
                 data = {
                     **state,
                     "source_repo_commit": commit,
@@ -274,6 +281,7 @@ async def generate_plan(
                     "project_notebook": snapshot.project_notebook,
                     "global_notebook": snapshot.global_notebook,
                     **({"execution_targets": execution_targets} if execution_targets else {}),
+                    **({"data_inputs": data_inputs} if data_inputs else {}),
                 }
                 request = await _request(
                     invocation_id, data, profile, repository, limits, timeout_seconds
@@ -519,7 +527,10 @@ def planner_request(
         "batch_max_concurrency ONLY when the owner requested a specific model (e.g. opus/neon/"
         "deepseek), server node (e.g. 'local' or a node from execution_targets.nodes), or "
         "single-container batch LLM bridge (batch_profile from execution_targets.batch_profiles). "
-        "Remote nodes support only pi worker profiles; leave these override fields null otherwise."
+        "Remote nodes support only pi worker profiles; leave these override fields null otherwise. "
+        "data_inputs lists real project input files already mounted read-only at "
+        "/data/inputs/<name> in the sandbox (with inspected structure/previews); plan to use "
+        "them directly instead of assuming synthetic-only data."
     )
     input_tokens = (
         len(json.dumps(data).encode())

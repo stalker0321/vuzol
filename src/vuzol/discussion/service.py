@@ -528,7 +528,11 @@ class WorkPackageService:
         ):
             raise DomainError("delegation_inactive")
         self._require_managed_revision(goal, package, revision)
-        if await revision_needs_owner(self._uow.session, revision):
+        if await revision_needs_owner(
+            self._uow.session,
+            revision,
+            auto_approve_plan=bool(goal.constraints.get("auto_approve_plan")),
+        ):
             raise DomainError("owner_plan_approval_required")
         revision.state = PlanRevisionState.APPROVED
         revision.approved_at = datetime.now(UTC)

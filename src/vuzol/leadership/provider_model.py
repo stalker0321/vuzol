@@ -742,6 +742,11 @@ def _prompt(snapshot: LeadSnapshot) -> str:
         lines.append(f"waiting: {snapshot.waiting_reason}")
     lines.append(render_notebooks(snapshot.project_notebook, snapshot.global_notebook))
     lines.append("vocabulary: " + json.dumps(list(snapshot.vocabulary), ensure_ascii=False))
+    if snapshot.data_inputs:
+        lines.append(
+            "data_inputs (mounted read-only at /data/inputs/ in the sandbox): "
+            + json.dumps(list(snapshot.data_inputs), ensure_ascii=False)
+        )
     lines.append("result_context: " + json.dumps(snapshot.result_context, ensure_ascii=False))
     return "\n".join(lines)
 

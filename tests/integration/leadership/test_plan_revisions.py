@@ -97,6 +97,40 @@ async def start(factory, goal_id):
     return await command(factory, goal_id, "start_task", {"spec": spec})
 
 
+@pytest.mark.parametrize("kind", ["low_medium", "needs_approval", "high"])
+async def test_delegated_approval_honours_auto_approve_plan(postgres_dsn, kind):
+    async with _factory(postgres_dsn) as factory:
+        goal_id = await _enable(factory, await _session(factory))
+        plan = plan_items(2)
+        if kind == "low_medium":
+            plan["items"][1]["suggested_risk"] = "medium"
+        if kind == "needs_approval":
+            plan["items"][0]["needs_approval"] = True
+        if kind == "high":
+            plan["items"][0]["suggested_risk"] = "high"
+        proposed = await seed_plan(factory, goal_id, {"plan": plan})
+        assert proposed.status == "applied", proposed
+        async with UnitOfWork(factory) as uow:
+            goal = await uow.session.get(ManagedGoal, goal_id)
+            goal.constraints = {**goal.constraints, "auto_approve_plan": True}
+            package = await uow.session.get(WorkPackage, goal.current_package_id)
+            revision = await uow.session.get(PlanRevision, package.head_revision_id)
+            service = WorkPackageService(uow)
+            arguments = {
+                "package_id": package.id,
+                "revision_number": revision.revision_number,
+                "h8": revision.content_hash[:8],
+                "expected_status_generation": package.version,
+                "delegation_id": goal.delegation_id,
+            }
+            if kind == "low_medium":
+                await service.bind_delegated_approval(**arguments)
+                assert package.status is WorkPackageStatus.APPROVED
+            else:
+                with pytest.raises(DomainError, match="owner_plan_approval_required"):
+                    await service.bind_delegated_approval(**arguments)
+
+
 @pytest.mark.parametrize("kind", ["multi", "high", "large"])
 async def test_owner_gate_cannot_be_bypassed_and_approval_wakes_once(postgres_dsn, kind):
     async with _factory(postgres_dsn) as factory:

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import zipfile
 from pathlib import Path
 
 import httpx
 import pytest
 
-from vuzol.execution.data_fetch import fetch_project_data
+from vuzol.execution.data_fetch import fetch_project_data, summarize_project_inputs
 from vuzol.telegram.work_package_projections import _format_item_override_line
 
 
@@ -119,3 +120,57 @@ def test_telegram_plan_card_renders_step_overrides() -> None:
     assert "agy-a-neon" in rendered
     assert "local" in rendered
     assert "batch: pi-opencode-go-a (x32)" in rendered
+
+
+def _inputs(tmp_path: Path) -> Path:
+    inputs = tmp_path / "proj" / "inputs"
+    inputs.mkdir(parents=True)
+    return inputs
+
+
+def test_summarize_inputs_missing_dir(tmp_path: Path) -> None:
+    assert summarize_project_inputs(tmp_path, "nope") == []
+
+
+def test_summarize_inputs_inpx_shows_schema(tmp_path: Path) -> None:
+    inputs = _inputs(tmp_path)
+    with zipfile.ZipFile(inputs / "lib.inpx", "w") as archive:
+        archive.writestr("structure.info", "AUTHOR;GENRE;TITLE;SERIES")
+        archive.writestr("version.info", "20240101")
+        archive.writestr("a.inp", "Ivanov:;sf;Book;;\nPetrov:;sf;Other;;\nthird\n")
+        archive.writestr("b.inp", "x")
+    (inputs / "lib.inpx.meta.json").write_text(json.dumps({"source_url": "https://x.org/lib.inpx"}))
+    [entry] = summarize_project_inputs(tmp_path, "proj")
+    assert entry["sandbox_path"] == "/data/inputs/lib.inpx"
+    assert entry["source_url"] == "https://x.org/lib.inpx"
+    summary = entry["summary"]
+    assert "4 entries" in summary
+    assert ".inp=2" in summary
+    assert "AUTHOR;GENRE;TITLE;SERIES" in summary
+    assert "Ivanov:;sf;Book" in summary
+    assert "third" not in summary
+
+
+def test_summarize_inputs_csv_and_jsonl_skip_sidecars(tmp_path: Path) -> None:
+    inputs = _inputs(tmp_path)
+    (inputs / "a.csv").write_text("\n".join(f"col{i},v" for i in range(50)))
+    (inputs / "b.jsonl").write_text('{"k": 1}\n{"k": 2}\n{"k": 3}\n')
+    (inputs / "c.json").write_text('{"alpha": 1, "beta": 2}')
+    (inputs / "a.csv.meta.json").write_text("not json")
+    entries = summarize_project_inputs(tmp_path, "proj")
+    assert [e["name"] for e in entries] == ["a.csv", "b.jsonl", "c.json"]
+    assert "col4" in entries[0]["summary"] and "col5" not in entries[0]["summary"]
+    assert len(entries[0]["summary"]) <= 400
+    assert entries[1]["summary"] == '{"k": 1} | {"k": 2}'
+    assert entries[2]["summary"] == "object keys: alpha, beta"
+    assert "source_url" not in entries[0]
+    assert len(summarize_project_inputs(tmp_path, "proj", max_files=2)) == 2
+
+
+def test_summarize_inputs_corrupt_zip_does_not_raise(tmp_path: Path) -> None:
+    inputs = _inputs(tmp_path)
+    (inputs / "bad.zip").write_bytes(b"PK\x03\x04garbage")
+    (inputs / "bad.json").write_text("{broken")
+    entries = summarize_project_inputs(tmp_path, "proj")
+    assert [e["name"] for e in entries] == ["bad.json", "bad.zip"]
+    assert all(e["summary"] for e in entries)

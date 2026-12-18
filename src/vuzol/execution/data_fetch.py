@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import tempfile
+import zipfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -274,3 +275,124 @@ async def fetch_project_data(
     except BaseException:
         await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
         raise
+
+
+_PREVIEW_CHARS = 400
+_TEXT_PREVIEW_SUFFIXES = frozenset({".csv", ".tsv", ".txt", ".md"})
+_JSON_PREVIEW_SUFFIXES = frozenset({".json", ".jsonl"})
+
+
+def _human_size(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    value = float(size)
+    for unit in ("KiB", "MiB"):
+        value /= 1024
+        if value < 1024:
+            return f"{value:.1f} {unit}"
+    return f"{value / 1024:.1f} GiB"
+
+
+def _clip(text: str, limit: int = _PREVIEW_CHARS) -> str:
+    text = text.replace("\x00", "")
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _head_lines(path: Path, count: int) -> list[str]:
+    with path.open("rb") as handle:
+        raw = handle.read(4096)
+    return raw.decode("utf-8", errors="replace").splitlines()[:count]
+
+
+def _zip_summary(path: Path) -> str:
+    with zipfile.ZipFile(path) as archive:
+        entries = [i for i in archive.infolist() if not i.is_dir()]
+        counts: dict[str, int] = {}
+        for info in entries:
+            suffix = Path(info.filename).suffix.lower() or "(none)"
+            counts[suffix] = counts.get(suffix, 0) + 1
+        parts = [
+            f"{len(entries)} entries",
+            "extensions: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())[:10]),
+            "first: " + ", ".join(i.filename[:80] for i in entries[:5]),
+        ]
+        by_name = {Path(i.filename).name.lower(): i for i in entries}
+        previews: list[str] = []
+        for key in ("structure.info", "version.info"):
+            meta_info = by_name.get(key)
+            if meta_info is not None:
+                with archive.open(meta_info) as handle:
+                    text = handle.read(1024).decode("utf-8", errors="replace")
+                previews.append(f"{key}: " + " | ".join(text.splitlines()[:3]))
+        inp = next((i for i in entries if i.filename.lower().endswith(".inp")), None)
+        if inp is not None:
+            with archive.open(inp) as handle:
+                lines = handle.read(2048).decode("utf-8", errors="replace").splitlines()[:2]
+            previews.append(f"{inp.filename[:80]} head: " + " | ".join(lines))
+    if previews:
+        parts.append(_clip("; ".join(previews)))
+    return "; ".join(parts)
+
+
+def _json_summary(path: Path) -> str:
+    if path.suffix.lower() == ".json" and path.stat().st_size <= 5 * 1024 * 1024:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            document = json.load(handle)
+        if isinstance(document, dict):
+            return _clip("object keys: " + ", ".join(str(k) for k in list(document)[:20]))
+        if isinstance(document, list):
+            return f"array of {len(document)} items"
+    return _clip(" | ".join(_head_lines(path, 2)))
+
+
+def _summarize_file(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in {".zip", ".inpx"} and zipfile.is_zipfile(path):
+        return _zip_summary(path)
+    if suffix in _TEXT_PREVIEW_SUFFIXES:
+        return _clip(" | ".join(_head_lines(path, 5)))
+    if suffix in _JSON_PREVIEW_SUFFIXES:
+        return _json_summary(path)
+    return "binary or unknown format"
+
+
+def summarize_project_inputs(
+    data_root: Path, project_id: str, *, max_files: int = 20
+) -> list[dict[str, Any]]:
+    """Bounded, safe descriptions of the files mounted at /data/inputs for planners."""
+    inputs = data_root / project_id / "inputs"
+    if not inputs.is_dir():
+        return []
+    try:
+        names = sorted(p.name for p in inputs.iterdir())
+    except OSError:
+        return []
+    result: list[dict[str, Any]] = []
+    for name in names:
+        path = inputs / name
+        if name.endswith(".meta.json") or path.is_symlink() or not path.is_file():
+            continue
+        if len(result) >= max_files:
+            break
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        entry: dict[str, Any] = {
+            "sandbox_path": f"/data/inputs/{name}",
+            "name": name,
+            "size_bytes": size,
+            "size_human": _human_size(size),
+        }
+        try:
+            entry["summary"] = _summarize_file(path)
+        except (OSError, zipfile.BadZipFile, UnicodeDecodeError, ValueError):
+            entry["summary"] = "unreadable or corrupt file"
+        try:
+            sidecar = json.loads((inputs / f"{name}.meta.json").read_text(encoding="utf-8"))
+            if isinstance(sidecar, dict) and isinstance(sidecar.get("source_url"), str):
+                entry["source_url"] = sidecar["source_url"][:300]
+        except (OSError, ValueError):
+            pass
+        result.append(entry)
+    return result

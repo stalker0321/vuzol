@@ -75,7 +75,12 @@ def canonical_stream_argv(
         else ["--mode", "plan" if read_only else "accept-edits", "--dangerously-skip-permissions"]
     )
     if output_json_schema is not None:
-        args.extend(["--json-schema", json.dumps(output_json_schema, ensure_ascii=False)])
+        args.extend(
+            [
+                "--json-schema",
+                json.dumps(output_json_schema, ensure_ascii=False, sort_keys=True),
+            ]
+        )
     return tuple(args)
 
 

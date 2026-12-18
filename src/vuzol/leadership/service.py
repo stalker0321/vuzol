@@ -32,7 +32,7 @@ from vuzol.leadership.commands import (
     parse_command_name,
     payload_hash,
 )
-from vuzol.leadership.evidence import assess_completion
+from vuzol.leadership.evidence import PENDING_CHECKER, _current_head, assess_completion
 from vuzol.leadership.fence import lock_project_admission
 from vuzol.leadership.fencing import TurnClaim, claim_current
 from vuzol.leadership.persistence import (
@@ -42,6 +42,7 @@ from vuzol.leadership.persistence import (
     GoalDelegation,
     LeadershipCommandReceipt,
     ManagedGoal,
+    ManagedGoalEvidence,
     current_request,
     has_owner_mandate,
 )
@@ -685,8 +686,6 @@ class LeadershipCommandService:
         return _Outcome(CommandStatus.APPLIED, None, {"amendment": amendment}, goal)
 
     async def _propose_completion(self, ctx: _CommandContext) -> _Outcome:
-        from vuzol.leadership.evidence import _current_head
-
         session, goal = ctx.session, ctx.goal
         rework_from = goal.constraints.get("rework_from_head")
         if rework_from is not None and await _current_head(session, goal) == rework_from:
@@ -695,6 +694,17 @@ class LeadershipCommandService:
         assessment = await assess_completion(session, goal, check_live_head=True)
         if assessment.satisfied:
             return await _complete_goal(ctx, list(assessment.covered))
+        head = await _current_head(session, goal, check_live_head=True)
+        if head is not None and await _has_pending_evidence(session, goal, head):
+            # GoalVerifier has not judged this head yet; run it instead of asking the owner.
+            await enqueue_goal_wakeup(
+                session,
+                goal_id=goal.id,
+                package_id=goal.current_package_id,
+                idempotency_key=f"lead:verify:{goal.id}:{goal.scope_revision}:{head}",
+                kind="goal_verify",
+            )
+            return _Outcome(CommandStatus.APPLIED, "verification_enqueued", {}, goal)
         question = evidence_question(goal.criteria, assessment.missing)
         goal.wakeup_condition = {
             "kind": "owner",
@@ -1165,6 +1175,20 @@ async def _finish_close(
     )
     queue_close(session, goal)
     return outcome
+
+
+async def _has_pending_evidence(session: AsyncSession, goal: ManagedGoal, head: str) -> bool:
+    found = await session.scalar(
+        select(ManagedGoalEvidence.id)
+        .where(
+            ManagedGoalEvidence.goal_id == goal.id,
+            ManagedGoalEvidence.scope_revision == goal.scope_revision,
+            ManagedGoalEvidence.result_commit == head,
+            ManagedGoalEvidence.checker == PENDING_CHECKER,
+        )
+        .limit(1)
+    )
+    return found is not None
 
 
 async def finish_pending_close(session: AsyncSession, goal: ManagedGoal) -> bool:

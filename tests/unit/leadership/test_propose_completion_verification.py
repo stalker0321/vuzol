@@ -1,0 +1,82 @@
+"""propose_completion verifies pending evidence before it asks the owner."""
+
+import uuid
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from vuzol.leadership.actor import Actor
+from vuzol.leadership.commands import CommandStatus
+from vuzol.leadership.evidence import CompletionAssessment
+from vuzol.leadership.persistence import ManagedGoal
+from vuzol.leadership.service import LeadershipCommandService
+
+HEAD = "a" * 40
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+def _setup(monkeypatch: pytest.MonkeyPatch, *, pending: bool) -> SimpleNamespace:
+    goal = ManagedGoal(
+        id=uuid.uuid4(),
+        project_id="demo",
+        lifecycle="active",
+        version=3,
+        fence_epoch=1,
+        scope_revision=2,
+        constraints={},
+        criteria=[{"id": "tests", "description": "Tests pass."}],
+    )
+    session = AsyncMock()
+    session.scalar.return_value = uuid.uuid4() if pending else None
+    enqueue, question = AsyncMock(), AsyncMock()
+    monkeypatch.setattr("vuzol.leadership.service._current_head", AsyncMock(return_value=HEAD))
+    monkeypatch.setattr(
+        "vuzol.leadership.service.assess_completion",
+        AsyncMock(return_value=CompletionAssessment(False, (), ("tests",))),
+    )
+    monkeypatch.setattr("vuzol.leadership.service.enqueue_goal_wakeup", enqueue)
+    monkeypatch.setattr("vuzol.leadership.service._enqueue_owner_question", question)
+    ctx = SimpleNamespace(
+        session=session, goal=goal, actor=Actor.agent("agent:demo", "worker"), uow=MagicMock()
+    )
+    return SimpleNamespace(
+        service=LeadershipCommandService(AsyncMock(), enabled=True),
+        ctx=ctx,
+        goal=goal,
+        enqueue=enqueue,
+        question=question,
+    )
+
+
+@pytest.mark.anyio
+async def test_pending_evidence_enqueues_verification(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = _setup(monkeypatch, pending=True)
+    outcome = await h.service._propose_completion(h.ctx)
+    assert outcome.status is CommandStatus.APPLIED
+    assert h.goal.lifecycle == "active"
+    assert h.goal.wakeup_condition is None
+    h.question.assert_not_awaited()
+    h.enqueue.assert_awaited_once()
+    kwargs = h.enqueue.await_args.kwargs
+    assert kwargs["idempotency_key"] == f"lead:verify:{h.goal.id}:2:{HEAD}"
+    assert kwargs["goal_id"] == h.goal.id
+
+
+@pytest.mark.anyio
+async def test_verified_but_missing_evidence_asks_the_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _setup(monkeypatch, pending=False)
+    outcome = await h.service._propose_completion(h.ctx)
+    assert outcome.status is CommandStatus.WAITING
+    assert outcome.reason == "evidence_not_recorded"
+    assert h.goal.lifecycle == "waiting"
+    assert h.goal.wakeup_condition is not None
+    assert h.goal.wakeup_condition["missing"] == ["tests"]
+    h.enqueue.assert_not_awaited()
+    h.question.assert_awaited_once()

@@ -24,12 +24,12 @@ x-roles: &roles
   VUZOL_CHAT__PROFILE_ID: claude-a-opus-medium
   VUZOL_CHAT__RICH_MESSAGES: "true"
   VUZOL_CHAT__MEMORY_ENABLED: "true"
-  VUZOL_EXECUTION__REVIEWER_PROFILE_ID: pi-opencode-go-a-mimo
+  VUZOL_EXECUTION__REVIEWER_PROFILE_ID: claude-a-sonnet
   VUZOL_INTERPRETATION__AUTOMATIC_EXECUTION_ENABLED: "false"
   # Every process must agree on the lead switch; the interpreter checks it too.
   VUZOL_PROJECT_LEAD__ENABLED: "true"
-  VUZOL_PROJECT_LEAD__PROFILE_ID: pi-opencode-go-a-muse
-  VUZOL_PROJECT_LEAD__REVIEWER_PROFILE_ID: pi-opencode-go-a-mimo
+  VUZOL_PROJECT_LEAD__PROFILE_ID: pi-opencode-go-a
+  VUZOL_PROJECT_LEAD__REVIEWER_PROFILE_ID: claude-a-sonnet
   VUZOL_PROJECT_LEAD__INFERENCE_TIMEOUT_SECONDS: "180"
   # Owner 2026-10-29: new goals get a $1 cost cap unless the request sets one.
   VUZOL_PROJECT_LEAD__DEFAULT_GOAL_MAX_COST: "1.0"

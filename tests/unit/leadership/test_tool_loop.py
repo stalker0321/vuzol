@@ -417,9 +417,11 @@ async def test_excess_call_batch_stays_replayable_and_audits_every_attempt(monke
 
 @pytest.mark.anyio
 async def test_oversized_snapshot_keeps_the_existing_context_limit_failure(monkeypatch):
+    # The request is an essential that compaction never trims; above the
+    # lead input cap it still fails as lead_context_limit.
     script = Scripted(FINAL)
     with pytest.raises(LeadModelUnavailable, match="lead_context_limit"):
-        await model(monkeypatch, script).decide(replace(snapshot(), request="x" * 50000))
+        await model(monkeypatch, script).decide(replace(snapshot(), request="x" * 95000))
     assert not script.requests
 
 

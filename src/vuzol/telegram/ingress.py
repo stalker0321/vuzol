@@ -54,6 +54,7 @@ from vuzol.telegram.layout import (
     parse_receipt_amount,
 )
 from vuzol.telegram.model_command import enqueue_worker_picker
+from vuzol.telegram.model_matrix import enqueue_global_matrix
 from vuzol.telegram.policy import TelegramPolicyError, authorize, validate_message
 from vuzol.telegram.projections import enqueue_project_status_dashboard
 from vuzol.telegram.work_package_projections import enqueue_project_topic_status
@@ -149,8 +150,12 @@ class TelegramIngressService:
                     raise TelegramPolicyError("status dashboard topic is disabled")
                 return await self._handle_dashboard_update(update, topic)
             if is_model_command(update.text):
-                if topic.kind is not TopicKind.PROJECT or topic.project_id is None:
-                    raise TelegramPolicyError("/model is only available in a project topic")
+                if topic.kind is not TopicKind.SYSTEM and (
+                    topic.kind is not TopicKind.PROJECT or topic.project_id is None
+                ):
+                    raise TelegramPolicyError(
+                        "/model is only available in a project or System topic"
+                    )
                 if not topic.enabled:
                     raise TelegramPolicyError("project topic is disabled")
                 return await self._handle_model_command(update, topic)
@@ -1147,7 +1152,6 @@ class TelegramIngressService:
     ) -> IngressResult:
         """Handle ``/model`` in a project topic: show the project executor picker."""
 
-        assert topic.project_id is not None
         async with UnitOfWork(self._session_factory) as uow:
             inbox_id, created = await uow.inbox.receive_once(
                 source="telegram",
@@ -1159,14 +1163,25 @@ class TelegramIngressService:
                 return IngressResult(status=IngressStatus.DUPLICATE)
 
             assert uow.session is not None
-            await enqueue_worker_picker(
-                uow.session,
-                runtime=self._runtime,
-                project_id=topic.project_id,
-                chat_id=update.chat_id,
-                message_thread_id=update.message_thread_id,
-                inbox_id=inbox_id,
-            )
+            if topic.kind is TopicKind.SYSTEM:
+                assert update.message_thread_id is not None
+                await enqueue_global_matrix(
+                    uow.session,
+                    runtime=self._runtime,
+                    chat_id=update.chat_id,
+                    thread_id=update.message_thread_id,
+                    identity=inbox_id,
+                )
+            else:
+                assert topic.project_id is not None
+                await enqueue_worker_picker(
+                    uow.session,
+                    runtime=self._runtime,
+                    project_id=topic.project_id,
+                    chat_id=update.chat_id,
+                    message_thread_id=update.message_thread_id,
+                    inbox_id=inbox_id,
+                )
             await uow.outbox.enqueue(
                 destination="telegram",
                 operation_type="delete_message",

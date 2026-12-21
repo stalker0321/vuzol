@@ -223,29 +223,46 @@ async def test_empty_low_relevance_and_disabled_monitor_send_nothing(factory):
         assert list(await session.scalars(select(MonitorDigest))) == []
 
 
-@pytest.mark.parametrize("mistake", ["missing", "duplicate", "unknown"])
-async def test_invalid_batch_identity_keeps_every_item_new(factory, mistake):
-    await seed(factory, 2)
+async def classify_with(factory, count, tamper):
+    await seed(factory, count)
 
     class BadModel(Model):
         async def ask(self, output, *, system, user, images=()):
             answer = await super().ask(output, system=system, user=user, images=images)
-            if mistake == "missing":
-                answer.items.pop()
-            elif mistake == "duplicate":
-                answer.items[1].id = answer.items[0].id
-            else:
-                answer.items[0].id = "invented"
+            tamper(answer)
             return answer
 
-    await MonitorWorker(
+    worker = MonitorWorker(
         factory, settings(), model=BadModel(), send=AsyncMock(), clock=lambda: NOW
-    ).process_one()
+    )
+    async with factory.begin() as session:
+        done = await worker._classify(session)
     async with factory() as session:
-        assert all(
-            event.state == "new" and event.relevance is None
-            for event in await session.scalars(select(MonitorEvent))
-        )
+        states = [e.state for e in await session.scalars(select(MonitorEvent))]
+    return done, states
+
+
+async def test_partial_batch_classifies_what_matched_and_leaves_the_rest_new(factory):
+    done, states = await classify_with(factory, 20, lambda a: a.items.pop())
+    assert done and sorted(states) == ["classified"] * 19 + ["new"]
+
+
+async def test_duplicate_and_unknown_ids_are_ignored_safely(factory):
+    def tamper(answer):
+        answer.items[1].id = answer.items[0].id
+        answer.items[2].id = "invented"
+
+    done, states = await classify_with(factory, 4, tamper)
+    assert done and sorted(states) == ["classified", "classified", "new", "new"]
+
+
+async def test_batch_matching_nothing_changes_nothing_and_does_not_crash(factory):
+    def tamper(answer):
+        for item in answer.items:
+            item.id = "invented"
+
+    done, states = await classify_with(factory, 3, tamper)
+    assert not done and states == ["new"] * 3
 
 
 async def test_fetch_identity_survives_next_interval_and_new_guids_share_url(factory):

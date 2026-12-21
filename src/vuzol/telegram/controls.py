@@ -189,7 +189,7 @@ class TelegramControlService:
                     status=IngressStatus.REJECTED, reason="control_binding_missing"
                 )
             naming_action = update.action_kind.startswith("project_name_")
-            model_action = update.action_kind.startswith("project_model_")
+            model_action = update.action_kind.startswith(("project_model_", "global_model_"))
             secret_action = update.action_kind == "secret_cancel"
             if (
                 update.task_id is None

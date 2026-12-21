@@ -232,6 +232,47 @@ async def set_assignment(
     await session.flush()
 
 
+async def set_global_assignment(
+    session: AsyncSession,
+    *,
+    slot: str,
+    profile_id: str | None,
+    user_id: int,
+    registries: ConfigurationBundle,
+) -> tuple[int, int]:
+    """Apply one slot choice to every enabled project; return (updated, skipped).
+
+    Projects for which the profile is ineligible (e.g. network egress policy) are
+    skipped rather than failing the whole change. ``None`` clears the pin everywhere.
+    """
+    if slot not in SLOT_LABELS:
+        raise ExecutorPreferenceError("unknown model role")
+    updated = skipped = 0
+    for project in registries.projects.items():
+        if not project.enabled:
+            continue
+        if profile_id is not None and not any(
+            profile.id == profile_id
+            for profile in eligible_profiles(registries, slot, project_id=project.id)
+        ):
+            skipped += 1
+            continue
+        row = await ensure_preference_row(session, project.id)
+        await set_assignment(
+            session,
+            project_id=project.id,
+            slot=slot,
+            profile_id=profile_id,
+            expected_revision=row.revision,
+            user_id=user_id,
+            registries=registries,
+        )
+        updated += 1
+    if profile_id is not None and updated == 0:
+        raise ExecutorPreferenceError("selected model profile is unavailable; send /model")
+    return updated, skipped
+
+
 async def upgrade_assignment_revisions(session: AsyncSession, profiles: ProfileRegistry) -> int:
     """Re-pin choices made with full profile revisions to assignment revisions.
 

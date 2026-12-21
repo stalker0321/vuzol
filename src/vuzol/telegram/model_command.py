@@ -122,6 +122,8 @@ class ProjectModelController:
         *,
         action_id: uuid.UUID,
     ) -> ModelCommandOutcome:
+        if update.action_kind.startswith("global_model_matrix_"):
+            return await self._apply_global(session, update, action_id=action_id)
         if update.message_thread_id is None or update.preference_revision is None:
             raise ExecutorPreferenceError("model preference target is incomplete")
         try:
@@ -297,6 +299,24 @@ class ProjectModelController:
             )
             return ModelCommandOutcome(project_id=project_id, stage=ModelPickerStage.CONFIRM)
         raise ExecutorPreferenceError("unsupported model preference action")
+
+    async def _apply_global(
+        self, session: AsyncSession, update: ControlUpdate, *, action_id: uuid.UUID
+    ) -> ModelCommandOutcome:
+        from vuzol.telegram.model_matrix import apply_global_matrix
+
+        if update.message_thread_id is None:
+            raise ExecutorPreferenceError("model preference target is incomplete")
+        try:
+            topic = self._runtime.registries.topics.resolve(
+                update.chat_id, update.message_thread_id
+            )
+        except RegistryError as error:
+            raise ExecutorPreferenceError("System topic is not mapped") from error
+        if topic.kind is not TopicKind.SYSTEM:
+            raise ExecutorPreferenceError("global models are only available in the System topic")
+        await apply_global_matrix(session, runtime=self._runtime, update=update, identity=action_id)
+        return ModelCommandOutcome(project_id="", stage=ModelPickerStage.CONNECTION)
 
     async def _enqueue_confirm(
         self,

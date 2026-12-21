@@ -55,14 +55,16 @@ from vuzol.assistant.schemas import (
     WatchVerdict,
 )
 from vuzol.config.settings import AssistantSettings
+from vuzol.discussion.memory import ensure_memory_safe
 from vuzol.inbox.fetch import describe_link
 from vuzol.inbox.model import InboxModel, ModelChain
 from vuzol.inbox.recall import inbox_hits
 from vuzol.inbox.search import WebSearch
 from vuzol.interpretation.service import voice_heard_text
+from vuzol.leadership.notebooks import NOTEBOOK_BYTES, check_budget
 from vuzol.leadership.persistence import LIVE_GOAL_LIFECYCLES, ManagedGoal
 from vuzol.observability import get_logger
-from vuzol.storage.errors import LeaseLost
+from vuzol.storage.errors import DomainError, LeaseLost
 from vuzol.storage.leasing import (
     claim_outbox_item,
     complete_outbox_item,
@@ -74,13 +76,20 @@ from vuzol.storage.models import (
     AssistantEntry,
     InboxCategory,
     InboxItem,
+    MemoryUnit,
     MonitorEvent,
     ProjectDiscussionSession,
     ProjectTaskQueueItem,
     TopicMapping,
     TransactionalOutbox,
 )
-from vuzol.storage.types import DeliveryStatus, DiscussionSessionStatus
+from vuzol.storage.repositories.memory_units import MemoryUnitRepository
+from vuzol.storage.types import (
+    DeliveryStatus,
+    DiscussionSessionStatus,
+    MemoryScope,
+    MemoryUnitStatus,
+)
 from vuzol.telegram.formatting import telegram_answer_rich_html, telegram_markdown_html
 from vuzol.telegram.projections import LostTelegramResponse, RichMessageRejected
 
@@ -464,6 +473,11 @@ class AssistantWorker:
             pending_reminders = await self._pending_reminders(session)
             pending_watches = await self._pending_watches(session)
             news = await self._replied_news(session, entry, history)
+            global_notes = (
+                await MemoryUnitRepository(session).notebook(
+                    scope=MemoryScope.GLOBAL, project_id=None
+                )
+            ).notes
         history.reverse()
         # The burst since the last reply is the latest message; earlier turns are history.
         last_reply = max(
@@ -479,6 +493,7 @@ class AssistantWorker:
             "projects": projects,
             "reminders": self._reminders_view(pending_reminders),
             "watches": self._watches_view(pending_watches),
+            "owner_memory": [{"id": str(note.id), "text": note.text} for note in global_notes],
             "conversation": [_entry_view(item) for item in earlier],
             "latest_owner_message": "\n".join(item.body for item in latest if item.body),
         }
@@ -885,11 +900,79 @@ class AssistantWorker:
                 break
             # Google ids are base32hex; the turn's id keeps a retried turn from adding it twice.
             lines.append(await self._add_event(f"{entry.id.hex}{index}", event))
+        if turn.forget or turn.remember:
+            lines.extend(await self._keep_owner_memory(session, turn))
         if turn.save:
             kinds = set(await session.scalars(select(InboxCategory.slug)))
             for note in turn.save:
                 session.add(_inbox_item(note, owner, kinds))
             lines.append("📝 Сохранил: " + ", ".join(note.title for note in turn.save))
+        return lines
+
+    async def _keep_owner_memory(self, session: AsyncSession, turn: Turn) -> list[str]:
+        """Global notebook notes the turn asked to forget or remember; never fails the reply."""
+        lines: list[str] = []
+        units = MemoryUnitRepository(session)
+        scope = MemoryScope.GLOBAL
+        await units.lock_notebook(scope, None)
+
+        async def active(value: str) -> MemoryUnit | None:
+            try:
+                note = await units.lock_note(uuid.UUID(value))
+            except ValueError:
+                return None
+            if (
+                note is None
+                or note.scope != scope
+                or note.project_id is not None
+                or note.status != MemoryUnitStatus.OBSERVATION
+            ):
+                return None
+            return note
+
+        for value in turn.forget:
+            note = await active(value)
+            if note is None:
+                _LOG.warning("assistant_forget_unknown_note", extra={"note_id": value})
+                continue
+            await units.retract_note(note)
+            lines.append(f"🧹 Забыла: {note.text}")
+        for item in turn.remember:
+            old = await active(item.replaces) if item.replaces else None
+            if item.replaces and old is None:
+                _LOG.warning(
+                    "assistant_remember_unknown_replaces", extra={"note_id": item.replaces}
+                )
+            try:
+                text = ensure_memory_safe(item.text)
+                used = (await units.notebook(scope=scope, project_id=None)).text_bytes
+                check_budget(
+                    scope,
+                    text=text,
+                    used=used,
+                    replaced=len(old.text.encode("utf-8")) if old else 0,
+                )
+            except DomainError as error:
+                _LOG.warning("assistant_remember_rejected", extra={"code": error.code})
+                if error.code == "notebook_full":
+                    lines.append(
+                        f"⚠️ Память о тебе заполнена ({NOTEBOOK_BYTES[scope]} байт): "
+                        f"не запомнила «{item.text[:80]}»."
+                    )
+                continue
+            note = await units.create_unit(
+                scope=scope,
+                project_id=None,
+                text=text,
+                unit_type="notebook_note",
+                status=MemoryUnitStatus.OBSERVATION,
+                extractor_version="assistant-owner-memory.v1",
+                extraction_identity=f"assistant-note:{uuid.uuid4()}",
+                effective_at=datetime.now(UTC),
+            )
+            if old is not None:
+                await units.supersede_note(old, superseded_by=note.id)
+            lines.append(f"📌 Запомнила: {text}")
         return lines
 
     async def _remind(

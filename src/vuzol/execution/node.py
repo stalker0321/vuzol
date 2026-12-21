@@ -200,8 +200,13 @@ class NodeVolumes:
         protected: tuple[Path, ...],
         max_bytes: int,
         cancellation: CancellationContext,
+        normalize_permissions: bool = False,
     ) -> None:
-        """Extract beside the source, then swap without an await between renames."""
+        """Extract beside the source, then swap without an await between renames.
+
+        ``normalize_permissions`` makes the tree readable by host users and other services
+        (files 0644, directories 0755, the root left open at 0777 for the next sandbox).
+        """
         try:
             source = await asyncio.to_thread(source.resolve, strict=True)
             staging = Path(tempfile.mkdtemp(prefix=f".{source.name}-node-", dir=source.parent))
@@ -263,6 +268,12 @@ class NodeVolumes:
                 statuses = await asyncio.gather(packer.wait(), unpacker.wait())
                 if any(status != 0 for status in statuses):
                     raise SandboxError("node copy-back failed")
+            if normalize_permissions:
+                await self._local_helper(
+                    image,
+                    (f"type=bind,src={staging},dst=/w",),
+                    "chmod -R a-st,u=rwX,go=rX /w && chmod 0777 /w",
+                )
             # The overlaid metadata belongs to its own mount, never the outer volume.
             if protected:
                 await self._local_helper(
@@ -405,8 +416,7 @@ class NodeDockerRuntime(RootlessDockerRuntime):
             and not (
                 (mount.target == Path("/workspace") and mount.purpose == "task-worktree")
                 or (
-                    mount.target == Path("/data/outputs")
-                    and mount.purpose == OUTPUTS_MOUNT_PURPOSE
+                    mount.target == Path("/data/outputs") and mount.purpose == OUTPUTS_MOUNT_PURPOSE
                 )
             )
             for mount in envelope.sandbox.mounts
@@ -463,6 +473,11 @@ class NodeDockerRuntime(RootlessDockerRuntime):
                 protected=protected,
                 max_bytes=self._max_copy_back_bytes,
                 cancellation=cancellation,
+                **(
+                    {"normalize_permissions": True}
+                    if mount.purpose == OUTPUTS_MOUNT_PURPOSE
+                    else {}
+                ),
             )
 
     async def _save_outputs(

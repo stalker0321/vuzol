@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Callable
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any, Literal, get_args
 
@@ -13,10 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vuzol.config.models import ProviderProfileConfig, ProviderRole
 from vuzol.config.settings import HardLimits
+from vuzol.discussion.context_budget import CHAT_INPUT_CHARS
 from vuzol.leadership.commands import MAX_MEMORY_COMMANDS, MEMORY_COMMANDS
 from vuzol.leadership.inference import invoke
 from vuzol.leadership.invocation_context import current_turn
-from vuzol.leadership.jobs import ResearchInput
+from vuzol.leadership.jobs import NONTERMINAL_STATES, ResearchInput
 from vuzol.leadership.model import (
     LeadCommandDraft,
     LeadDecision,
@@ -331,7 +334,7 @@ class ProviderLeadModel:
         request = await self._stored_request(0)
         if request is None:
             try:
-                request = _request(snapshot, root_id)
+                request = _request(snapshot, root_id, profile=self._profile, limits=self._limits)
             except ValueError as error:
                 raise LeadModelUnavailable("lead_context_limit") from error
             if self._limits.lead_tool_rounds == 0:
@@ -497,15 +500,9 @@ def prepare_request(
 ) -> ProviderRequest:
     """Bound one lead call by the profile and hard limits."""
     context_bytes = sum(len(item.content.encode()) for item in request.context)
-    input_tokens = (len((request.original_input or "").encode()) + context_bytes + 2) // 3 + 1500
-    output_tokens = min(
-        profile.output_limit or limits.provider_call_output_tokens,
-        limits.provider_call_output_tokens,
-        2000,
-    )
-    if input_tokens > limits.provider_call_input_tokens or input_tokens + output_tokens > (
-        profile.context_limit or limits.provider_call_input_tokens + output_tokens
-    ):
+    input_tokens = _input_tokens(len((request.original_input or "").encode()) + context_bytes)
+    output_tokens = _output_tokens(profile, limits)
+    if not _within_token_limits(input_tokens, output_tokens, profile, limits):
         raise LeadModelUnavailable("lead_context_limit")
     return request.model_copy(
         update={
@@ -516,9 +513,36 @@ def prepare_request(
     )
 
 
-def lead_request(snapshot: LeadSnapshot, invocation_id: uuid.UUID) -> ProviderRequest:
+def _input_tokens(input_bytes: int) -> int:
+    """The conservative lead input estimate: three UTF-8 bytes per token plus framing."""
+    return (input_bytes + 2) // 3 + 1500
+
+
+def _output_tokens(profile: ProviderProfileConfig, limits: HardLimits) -> int:
+    return min(
+        profile.output_limit or limits.provider_call_output_tokens,
+        limits.provider_call_output_tokens,
+        2000,
+    )
+
+
+def _within_token_limits(
+    input_tokens: int, output_tokens: int, profile: ProviderProfileConfig, limits: HardLimits
+) -> bool:
+    return input_tokens <= limits.provider_call_input_tokens and input_tokens + output_tokens <= (
+        profile.context_limit or limits.provider_call_input_tokens + output_tokens
+    )
+
+
+def lead_request(
+    snapshot: LeadSnapshot,
+    invocation_id: uuid.UUID,
+    *,
+    profile: ProviderProfileConfig | None = None,
+    limits: HardLimits | None = None,
+) -> ProviderRequest:
     """The production first-round lead request for one snapshot."""
-    return _request(snapshot, invocation_id)
+    return _request(snapshot, invocation_id, profile=profile, limits=limits)
 
 
 _NUDGE = (
@@ -546,7 +570,242 @@ def _startable(snapshot: LeadSnapshot) -> bool:
     )
 
 
-def _request(snapshot: LeadSnapshot, invocation_id: uuid.UUID) -> ProviderRequest:
+# A long goal (live: Pharos) accumulates terminal tasks, steps, jobs and turns until
+# its full result_context no longer fits and the goal freezes on lead_context_limit.
+# Above this size the prompt is compacted progressively; the essentials stay whole.
+LEAD_PROMPT_SOFT_CHARS = 32_000
+# Room for the nudge / final-round instructions later appended to original_input.
+_APPENDIX_RESERVE_CHARS = 1_000
+_TERMINAL_STEP_STATUSES = frozenset(
+    {"blocked", "failed", "cancelled", "completed", "skipped", "rolled_back"}
+)
+_PASSING_VERDICTS = frozenset({"pass", "passed", "satisfied"})
+_CLIP_CHARS = 300
+_COMPACTION_NOTE = (
+    "Older history was summarized to fit the model context. Active tasks, specs, "
+    "the plan and notebooks are complete; use read tools for earlier details."
+)
+# stage -> (terminal tasks, terminal steps, terminal jobs, conversation turns); None keeps all.
+_STAGE_LIMITS: dict[int, tuple[int | None, int, int, int | None]] = {
+    1: (None, 6, 4, None),
+    2: (None, 6, 4, 8),
+    3: (3, 2, 2, 2),
+}
+
+
+def _clip(value: object, limit: int = _CLIP_CHARS) -> object:
+    if isinstance(value, str) and len(value) > limit:
+        return value[: limit - 3] + "..."
+    return value
+
+
+def _pick(source: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {key: _clip(source[key]) for key in keys if source.get(key) not in (None, "", [], {})}
+
+
+def _task_summary(task: dict[str, Any]) -> dict[str, Any]:
+    summary = _pick(
+        task,
+        (
+            "task_id",
+            "local_id",
+            "item_id",
+            "ordinal",
+            "status",
+            "title",
+            "summary",
+            "failure_reason",
+            "no_change",
+            "result_commit",
+        ),
+    )
+    accept = task.get("accept_spec")
+    commit = accept.get("result_commit") if isinstance(accept, dict) else None
+    if commit and "result_commit" not in summary:
+        summary["result_commit"] = commit
+    return summary
+
+
+def _step_summary(step: dict[str, Any]) -> dict[str, Any]:
+    summary = _pick(step, ("step_id", "task_id", "type", "status", "run_status", "no_change"))
+    text = step.get("summary") or step.get("implementation_summary")
+    if text:
+        summary["summary"] = _clip(text)
+    failure = step.get("failure")
+    if isinstance(failure, dict) and (failure.get("category") or failure.get("summary")):
+        summary["failure"] = _pick(failure, ("category", "summary"))
+    review = step.get("review")
+    if isinstance(review, dict):
+        summary.update(
+            {f"review_{key}": value for key, value in _pick(review, ("verdict",)).items()}
+        )
+        if review.get("result_commit"):
+            summary["result_commit"] = review["result_commit"]
+    return summary
+
+
+def _job_summary(job: dict[str, Any]) -> dict[str, Any]:
+    summary = _pick(
+        job, ("id", "kind", "state", "question", "pinned_commit", "stale", "failure_reason")
+    )
+    if job.get("result_text"):
+        summary["result_text"] = _clip(job["result_text"], 600)
+    return summary
+
+
+def _trim(
+    items: list[Any],
+    *,
+    active: Callable[[dict[str, Any]], bool],
+    summarize: Callable[[dict[str, Any]], dict[str, Any]],
+    limit: int | None,
+    latest_first: bool,
+) -> tuple[list[Any], int]:
+    """Keep active items whole; summarize up to `limit` of the latest finished ones."""
+    ordered = items if latest_first else list(reversed(items))
+    kept: list[Any] = []
+    finished = omitted = 0
+    for item in ordered:
+        if not isinstance(item, dict) or active(item):
+            kept.append(item)
+        elif limit is None or finished < limit:
+            finished += 1
+            kept.append(summarize(item))
+        else:
+            omitted += 1
+    return (kept if latest_first else list(reversed(kept))), omitted
+
+
+def _compact_result_context(context: dict[str, Any], stage: int) -> dict[str, Any]:
+    """A deterministic, progressively smaller view of one lead result_context.
+
+    Never touches binding, plan, event, amendments, task_queue, owner_answer or
+    active tasks with their start_spec/next_item/accept_spec. Stage 1 summarizes
+    finished tasks, steps and jobs; stage 2 also trims old conversation turns;
+    stage 3 keeps only the latest few of each and failing criterion reviews.
+    """
+    if stage <= 0:
+        return context
+    task_limit, step_limit, job_limit, turn_limit = _STAGE_LIMITS[min(stage, 3)]
+    compacted = dict(context)
+    control = context.get("task_control")
+    if isinstance(control, dict) and isinstance(control.get("tasks"), list):
+        tasks, omitted = _trim(
+            control["tasks"],
+            active=lambda task: task.get("status") not in _TERMINAL_TASK_STATUSES,
+            summarize=_task_summary,
+            limit=task_limit,
+            latest_first=True,
+        )
+        compacted["task_control"] = {
+            **control,
+            "tasks": tasks,
+            **({"compacted_task_count": omitted} if omitted else {}),
+        }
+    # Steps come newest first.
+    if isinstance(context.get("steps"), list):
+        compacted["steps"], omitted = _trim(
+            context["steps"],
+            active=lambda step: step.get("status") not in _TERMINAL_STEP_STATUSES,
+            summarize=_step_summary,
+            limit=step_limit,
+            latest_first=True,
+        )
+        if omitted:
+            compacted["steps_compacted_count"] = omitted
+    # Jobs come oldest first.
+    if isinstance(context.get("jobs"), list):
+        compacted["jobs"], omitted = _trim(
+            context["jobs"],
+            active=lambda job: job.get("state") in NONTERMINAL_STATES,
+            summarize=_job_summary,
+            limit=job_limit,
+            latest_first=False,
+        )
+        if omitted:
+            compacted["jobs_compacted_count"] = omitted
+    turns = context.get("conversation")
+    if turn_limit is not None and isinstance(turns, list):
+        recent = turns[-turn_limit:]
+        # The four most recent turns stay verbatim; older kept ones are shortened.
+        recent = [
+            {**turn, "text": _clip(turn.get("text"), 500)}
+            if isinstance(turn, dict) and index < len(recent) - 4
+            else turn
+            for index, turn in enumerate(recent)
+        ]
+        omitted = len(turns) - len(recent)
+        compacted["conversation"] = (
+            [{"omitted_earlier_turns": omitted}, *recent] if omitted else recent
+        )
+    reviews = context.get("criterion_reviews")
+    if stage >= 3 and isinstance(reviews, list) and len(reviews) > 5:
+        # Every failing review stays; passing ones fill up to five, latest first.
+        passing = [
+            index
+            for index, review in enumerate(reviews)
+            if isinstance(review, dict) and review.get("verdict") in _PASSING_VERDICTS
+        ]
+        room = max(0, 5 - (len(reviews) - len(passing)))
+        dropped = set(passing[: len(passing) - room])
+        kept = [review for index, review in enumerate(reviews) if index not in dropped]
+        compacted["criterion_reviews"] = [
+            {**review, "explanation": _clip(review.get("explanation"), 400)}
+            if isinstance(review, dict)
+            else review
+            for review in kept
+        ]
+        compacted["criterion_reviews_compacted_count"] = len(reviews) - len(kept)
+    compacted["context_compaction"] = {"stage": stage, "note": _COMPACTION_NOTE}
+    return compacted
+
+
+def _prompt_fits(
+    prompt: str, profile: ProviderProfileConfig | None, limits: HardLimits | None
+) -> bool:
+    """Whether a prompt leaves room for appended instructions and tool rounds."""
+    if len(prompt) + _APPENDIX_RESERVE_CHARS > CHAT_INPUT_CHARS:
+        return False
+    if profile is None or limits is None:
+        return True
+    tool_bytes = limits.lead_tool_total_bytes if limits.lead_tool_rounds else 0
+    input_tokens = _input_tokens(len(prompt.encode()) + 2 * _APPENDIX_RESERVE_CHARS + tool_bytes)
+    return _within_token_limits(input_tokens, _output_tokens(profile, limits), profile, limits)
+
+
+def _compacted_prompt(snapshot: LeadSnapshot, stage: int) -> str:
+    context = _compact_result_context(snapshot.result_context, stage)
+    return _prompt(replace(snapshot, result_context=context))
+
+
+def _bounded_prompt(
+    snapshot: LeadSnapshot,
+    profile: ProviderProfileConfig | None = None,
+    limits: HardLimits | None = None,
+) -> str:
+    """The least compacted prompt that fits; maximal compaction as the last resort.
+
+    Stages 0-2 aim at LEAD_PROMPT_SOFT_CHARS. When even stage 2 is larger, it is
+    still used if it fits the hard limits; otherwise stage 3. prepare_request
+    makes the final token decision, so only oversized essentials still fail.
+    """
+    prompt = ""
+    for stage in range(3):
+        prompt = _compacted_prompt(snapshot, stage)
+        if len(prompt) <= LEAD_PROMPT_SOFT_CHARS and _prompt_fits(prompt, profile, limits):
+            return prompt
+    if _prompt_fits(prompt, profile, limits):
+        return prompt
+    return _compacted_prompt(snapshot, 3)
+
+
+def _request(
+    snapshot: LeadSnapshot,
+    invocation_id: uuid.UUID,
+    *,
+    profile: ProviderProfileConfig | None = None,
+    limits: HardLimits | None = None,
+) -> ProviderRequest:
     # The adapter does not insert these ids. The ledger row leaves the task
     # foreign keys empty and keeps this value only as invocation_id.
     return ProviderRequest(
@@ -555,7 +814,7 @@ def _request(snapshot: LeadSnapshot, invocation_id: uuid.UUID) -> ProviderReques
         step_id=invocation_id,
         provider_attempt=1,
         role=ProviderRole.LEAD,
-        original_input=_prompt(snapshot),
+        original_input=_bounded_prompt(snapshot, profile, limits),
         output_schema_name="lead_decision",
         output_schema_version="project-lead-decision.v2",
         output_json_schema=decision_schema(tools_allowed=True),

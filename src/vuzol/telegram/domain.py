@@ -55,6 +55,7 @@ class ControlUpdate(TelegramModel):
             r"project_name_select|project_name_regenerate|"
             r"project_model_select_auto|project_model_select_connection|"
             r"project_model_matrix_menu|project_model_matrix_slot|project_model_matrix_pick|"
+            r"global_model_matrix_menu|global_model_matrix_slot|global_model_matrix_pick|"
             r"project_model_select_worker|project_model_select_effort|secret_cancel|chat_retry)$"
         )
     )

@@ -272,6 +272,7 @@ class MonitorWorker:
         )
         if not events:
             return False
+        expected = {str(event.id) for event in events}
         try:
             answer = await self._model.ask(
                 Classifications,
@@ -294,15 +295,28 @@ class MonitorWorker:
                     ensure_ascii=False,
                 ),
             )
-            expected = {str(event.id) for event in events}
-            if len(answer.items) != len(events) or {item.id for item in answer.items} != expected:
-                raise ValueError("classification must cover each item exactly once")
         except Exception:
             self._log.exception("monitor classification failed; retry next tick")
             return False
-        by_id = {item.id: item for item in answer.items}
+        # A partial answer still makes progress: keep the first verdict per known id and
+        # leave the rest "new" for the next batch.
+        by_id: dict[str, Classification] = {}
+        for item in answer.items:
+            if item.id in expected:
+                by_id.setdefault(item.id, item)
+        if len(by_id) != len(events) or len(answer.items) != len(by_id):
+            self._log.warning(
+                "monitor classification partial: %d missing, %d extra or duplicate",
+                len(events) - len(by_id),
+                len(answer.items) - len(by_id),
+            )
+        if not by_id:
+            self._log.error("monitor classification matched none of %d items", len(events))
+            return False
         for event in events:
-            result = by_id[str(event.id)]
+            result = by_id.get(str(event.id))
+            if result is None:
+                continue
             event.state = "classified"
             event.relevance, event.summary, event.reason = (
                 result.relevance,

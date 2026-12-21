@@ -189,6 +189,8 @@ def build_help_card(kind: TopicKind) -> str:
                 "<code>/source</code> — источники.",
             )
         )
+    elif kind is TopicKind.SYSTEM:
+        lines.append("<code>/model</code> — модели всех проектов сразу.")
     elif kind is TopicKind.INBOX:
         lines.extend(
             (

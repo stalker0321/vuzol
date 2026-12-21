@@ -111,8 +111,11 @@ class ProviderRequest(FrozenProviderModel):
     def validate_reasoning_budget(self) -> "ProviderRequest":
         if self.document_text_chars > len(self.original_input or ""):
             raise ValueError("document text count exceeds original_input")
+        # A lead prompt embeds the goal's structured result_context; it is bounded
+        # by CHAT_INPUT_CHARS (the field limit) and by prepare_request's token budget.
         if (
-            self.original_input is not None
+            self.role is not ProviderRole.LEAD
+            and self.original_input is not None
             and len(self.original_input) - self.document_text_chars > CHAT_TEXT_CHARS
         ):
             raise ValueError("non-chat original_input exceeds 40000 characters")

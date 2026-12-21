@@ -247,6 +247,52 @@ async def test_copy_back_replaces_tree_preserves_nested_metadata_and_deletions(
 
 
 @pytest.mark.anyio
+async def test_outputs_copy_back_normalizes_permissions_but_default_preserves_them(
+    tmp_path,
+    local_tar_docker,
+):
+    from vuzol.execution.node import NodeVolumes
+
+    volume, _calls = local_tar_docker
+    (volume / "sub").mkdir()
+    (volume / "sub" / "report.txt").write_text("r")
+    (volume / "sub" / "report.txt").chmod(0o600)
+    (volume / "sub").chmod(0o700)
+    (volume / "run.sh").write_text("#!/bin/sh")
+    (volume / "run.sh").chmod(0o700)
+    volumes = NodeVolumes(tmp_path / "local.sock", tmp_path / "node.sock")
+    kwargs = {"protected": (), "max_bytes": 100_000, "cancellation": CancellationContext()}
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    await volumes.copy_back(plain, "volume", "image", **kwargs)
+    assert (plain / "sub" / "report.txt").stat().st_mode & 0o777 == 0o600
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    await volumes.copy_back(outputs, "volume", "image", normalize_permissions=True, **kwargs)
+    assert (outputs / "sub" / "report.txt").stat().st_mode & 0o777 == 0o644
+    assert (outputs / "sub").stat().st_mode & 0o777 == 0o755
+    assert (outputs / "run.sh").stat().st_mode & 0o777 == 0o755
+    assert outputs.stat().st_mode & 0o777 == 0o777
+
+
+@pytest.mark.anyio
+async def test_only_the_outputs_mount_requests_permission_normalization(tmp_path, monkeypatch):
+    configured, _outputs = _coding_envelope(tmp_path)
+    runtime = NodeDockerRuntime("gcp", tmp_path / "node.sock", tmp_path / "local.sock")
+    runtime._volumes = AsyncMock()
+    runtime._volumes.copy.return_value = None
+    monkeypatch.setattr(
+        RootlessDockerRuntime, "run", AsyncMock(return_value=CodexProcessResult(0, "", "", 1))
+    )
+    await runtime.run(configured, CancellationContext())
+    flags = sorted(
+        call.kwargs.get("normalize_permissions", False)
+        for call in runtime._volumes.copy_back.await_args_list
+    )
+    assert flags == [False, True]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("failure", ["cap", "cancelled", "lost", "timeout", "unpack"])
 async def test_copy_back_failure_leaves_original_tree_untouched(
     tmp_path,

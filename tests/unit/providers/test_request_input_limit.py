@@ -4,6 +4,8 @@ import pytest
 from pydantic import ValidationError
 
 from tests.unit.providers._test_providers_helpers import provider_request
+from vuzol.config.models import ProviderRole
+from vuzol.discussion.context_budget import CHAT_INPUT_CHARS
 from vuzol.providers.domain import ProviderRequest
 
 
@@ -55,6 +57,31 @@ def test_document_partition_does_not_relax_other_input_guards(length, documents)
     data = provider_request().model_dump()
     data.update(original_input="я" * length, document_text_chars=documents)
     with pytest.raises(ValidationError):
+        ProviderRequest.model_validate(data)
+
+
+@pytest.mark.parametrize("length", [40_001, 60_000, CHAT_INPUT_CHARS])
+def test_lead_input_may_exceed_40k_up_to_chat_input_chars(length: int) -> None:
+    data = provider_request().model_dump()
+    data.update(role=ProviderRole.LEAD, original_input="я" * length)
+    parsed = ProviderRequest.model_validate(data)
+    assert parsed.original_input == data["original_input"]
+    assert parsed.max_input_tokens == data["max_input_tokens"]
+    assert ProviderRequest.model_validate_json(parsed.model_dump_json()) == parsed
+
+
+def test_lead_input_above_chat_input_chars_is_rejected() -> None:
+    data = provider_request().model_dump()
+    data.update(role=ProviderRole.LEAD, original_input="я" * (CHAT_INPUT_CHARS + 1))
+    with pytest.raises(ValidationError):
+        ProviderRequest.model_validate(data)
+
+
+@pytest.mark.parametrize("role", [ProviderRole.EXECUTOR, ProviderRole.PLANNER])
+def test_non_lead_roles_keep_the_40k_guard(role: ProviderRole) -> None:
+    data = provider_request().model_dump()
+    data.update(role=role, original_input="я" * 40_001)
+    with pytest.raises(ValidationError, match="40000"):
         ProviderRequest.model_validate(data)
 
 

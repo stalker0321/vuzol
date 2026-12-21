@@ -876,7 +876,9 @@ def build_request(
     """The production request for a case: a final lead turn or a planner call."""
     invocation_id = _case_uuid(case, "invocation")
     if case.kind == "lead":
-        request = final_request(lead_request(lead_snapshot(case), invocation_id))
+        request = final_request(
+            lead_request(lead_snapshot(case), invocation_id, profile=profile, limits=limits)
+        )
         return prepare_request(request, profile, limits, timeout_seconds=timeout_seconds)
     data = planner_data(case)
     contents = repo_context(data["source_repo_commit"], planner_repo(case))

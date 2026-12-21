@@ -106,6 +106,14 @@ class NewEvent(_Model):
         return [m for m in dict.fromkeys(numbers) if 0 <= m <= 40320][:5]
 
 
+class RememberNote(_Model):
+    """A durable fact about the owner, saved into the global memory shared with the leads."""
+
+    text: str = Field(min_length=1, max_length=600)
+    # Id of an owner_memory note this one replaces (an update of the same fact).
+    replaces: str | None = Field(default=None, max_length=64)
+
+
 class BrowserAction(_Model):
     action: Literal[
         "open", "click", "fill", "select", "press", "scroll", "back", "screenshot", "state"
@@ -147,6 +155,9 @@ class Turn(_Model):
     calendar: Period | None = None
     mail: list[str] = Field(default_factory=list, max_length=3)
     add_events: list[NewEvent] = Field(default_factory=list, max_length=5)
+    # Durable facts about the owner for global memory, and owner_memory ids to retract.
+    remember: list[RememberNote] = Field(default_factory=list, max_length=5)
+    forget: list[str] = Field(default_factory=list, max_length=5)
     # Browser steps run before the reply; state-changing ones wait for the owner's button.
     browser: list[BrowserAction] = Field(default_factory=list, max_length=3)
     browser_confirm: list[BrowserAction] = Field(default_factory=list, max_length=3)
@@ -208,6 +219,15 @@ TURN_PROMPT = (
     "on one Reminder instead of truncating at 5. The pending ones are in reminders; "
     "to cancel or move one, put its id in cancel_reminders (and a new one in remind). The "
     "system confirms saves, watches and reminders under your reply: do not repeat them.\n"
+    "- owner_memory holds durable notes about the owner (facts, preferences, habits, long-term "
+    "context), shared with the project leads. Use them naturally in replies, without "
+    "announcing that you remember. When the owner reveals something durable about themselves "
+    "(a preference, habit, family or work context, a standing rule), put it in remember: one "
+    "short Russian sentence per item, and set replaces to the id of an existing note when it "
+    "updates or nearly duplicates it. Never remember transient chatter, one-off todos "
+    "(those go in save), secrets, passwords or tokens. When a note is outdated or wrong, or "
+    "the owner asks to forget it, put its id from owner_memory in forget. The system confirms "
+    "these under your reply: do not repeat them.\n"
     "{google}"
     "{browser}"
     "- In the owner's news topic, news holds the news items they reply to (title, link, "

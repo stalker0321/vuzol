@@ -193,6 +193,11 @@ async def invoke(
                 # after exhaustion, but count their receipts against the goal.
                 enforce_lifetime_budget=purpose
                 not in {"project_lead", "lead_retrospective", "lead_dreaming"},
+                # Lead turns carry the whole goal; prepare_request already bounded
+                # them by lead_call_input_tokens and the model context.
+                input_token_limit=limits.lead_call_input_tokens
+                if purpose == "project_lead"
+                else None,
             )
             reservation_id = reservation.id
             if context is not None:

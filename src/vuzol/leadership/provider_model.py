@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from collections.abc import Callable
@@ -30,10 +31,10 @@ from vuzol.leadership.notebooks import ForgetPayload, RememberPayload, render_no
 from vuzol.leadership.persistence import POLICY_REVISION, LeadershipInference
 from vuzol.leadership.read_tools import ToolBatch, run_tool_batch
 from vuzol.leadership.vocabulary import AddVocabularyPayload, RemoveVocabularyPayload
-from vuzol.providers.domain import ProviderRequest, ProviderResultStatus
+from vuzol.providers.domain import ContextItem, ProviderRequest, ProviderResultStatus
 from vuzol.providers.ports import ProviderAdapter
 
-PROMPT_REVISION = "project-lead-prompt.v23"
+PROMPT_REVISION = "project-lead-prompt.v24"
 LEDGER_PURPOSE = "project_lead"
 
 
@@ -414,6 +415,10 @@ class ProviderLeadModel:
                     limits=self._limits,
                 )
                 identity = uuid.uuid5(root_id, f"lead:{round + 1}")
+                # Keep one slot for a final-round instruction; a saved request must
+                # still validate (at most _MAX_CONTEXT_ITEMS) when replayed.
+                if len(request.context) + len(items) + 1 > _MAX_CONTEXT_ITEMS:
+                    raise LeadModelUnavailable("lead_context_limit")
                 following = request.model_copy(
                     update={
                         "task_id": identity,
@@ -463,7 +468,7 @@ class ProviderLeadModel:
                 "task_id": identity,
                 "run_id": identity,
                 "step_id": identity,
-                "original_input": (request.original_input or "") + "\n" + _NUDGE,
+                **_appended(request, _NUDGE, "nudge"),
                 "output_json_schema": decision_schema(tools_allowed=False),
                 "task_draft": {
                     **request.task_draft,
@@ -483,12 +488,41 @@ def final_request(request: ProviderRequest) -> ProviderRequest:
     """The no-tools request a lead must answer with a final decision."""
     return request.model_copy(
         update={
-            "original_input": (request.original_input or "") + "\nRead limit reached: decide now. "
-            "Return a final decision; tools are disallowed.",
+            **_appended(request, _FINAL_ROUND, "final"),
             "output_json_schema": decision_schema(tools_allowed=False),
             "task_draft": {**request.task_draft, "lead_tools_exhausted": True},
         }
     )
+
+
+_FINAL_ROUND = "Read limit reached: decide now. Return a final decision; tools are disallowed."
+
+
+def _context_item(source: str, reference: str, content: str) -> ContextItem:
+    return ContextItem(
+        source=source,
+        reference=reference,
+        content=content,
+        content_hash=hashlib.sha256(content.encode()).hexdigest(),
+    )
+
+
+def _appended(request: ProviderRequest, text: str, reference: str) -> dict[str, Any]:
+    """The update that adds one instruction after everything the request already holds.
+
+    A prompt that fits original_input keeps the instruction there, as before. A split
+    prompt (or one without room) gets it as a trailing context item instead, so
+    original_input never exceeds CHAT_INPUT_CHARS and the cached prompt chunks stay
+    byte-identical ahead of it.
+    """
+    original = request.original_input or ""
+    split = any(item.source == LEAD_SNAPSHOT_SOURCE for item in request.context)
+    if not split and len(original) + 1 + len(text) <= CHAT_INPUT_CHARS:
+        return {"original_input": original + "\n" + text}
+    if len(request.context) >= _MAX_CONTEXT_ITEMS:
+        raise LeadModelUnavailable("lead_context_limit")
+    item = _context_item(LEAD_INSTRUCTION_SOURCE, reference, text)
+    return {"context": (*request.context, item)}
 
 
 def prepare_request(
@@ -502,7 +536,7 @@ def prepare_request(
     context_bytes = sum(len(item.content.encode()) for item in request.context)
     input_tokens = _input_tokens(len((request.original_input or "").encode()) + context_bytes)
     output_tokens = _output_tokens(profile, limits)
-    if not _within_token_limits(input_tokens, output_tokens, profile, limits):
+    if input_tokens > _lead_input_limit(profile, limits):
         raise LeadModelUnavailable("lead_context_limit")
     return request.model_copy(
         update={
@@ -526,12 +560,12 @@ def _output_tokens(profile: ProviderProfileConfig, limits: HardLimits) -> int:
     )
 
 
-def _within_token_limits(
-    input_tokens: int, output_tokens: int, profile: ProviderProfileConfig, limits: HardLimits
-) -> bool:
-    return input_tokens <= limits.provider_call_input_tokens and input_tokens + output_tokens <= (
-        profile.context_limit or limits.provider_call_input_tokens + output_tokens
-    )
+def _lead_input_limit(profile: ProviderProfileConfig | None, limits: HardLimits) -> int:
+    """The lead input-token ceiling: lead_call_input_tokens, capped by the model context."""
+    limit = limits.lead_call_input_tokens
+    if profile is not None and profile.context_limit:
+        limit = min(limit, max(1, profile.context_limit - _output_tokens(profile, limits)))
+    return limit
 
 
 def lead_request(
@@ -572,10 +606,21 @@ def _startable(snapshot: LeadSnapshot) -> bool:
 
 # A long goal (live: Pharos) accumulates terminal tasks, steps, jobs and turns until
 # its full result_context no longer fits and the goal freezes on lead_context_limit.
-# Above this size the prompt is compacted progressively; the essentials stay whole.
-LEAD_PROMPT_SOFT_CHARS = 32_000
+# Above the soft target the prompt is compacted progressively; the essentials stay
+# whole. The target is the upper quarter of the real lead input limit, so a normal
+# goal stays append-only and its prompt prefix stays cacheable from turn to turn.
+LEAD_SOFT_TARGET_RATIO = 0.75
 # Room for the nudge / final-round instructions later appended to original_input.
 _APPENDIX_RESERVE_CHARS = 1_000
+# A longer prompt is split: its head (the stable prefix) stays in original_input and
+# the rest follows as ordered lead_snapshot context items at fixed offsets, so the
+# chunks of an unchanged prefix are byte-identical from turn to turn.
+LEAD_SPLIT_CHARS = CHAT_INPUT_CHARS - _APPENDIX_RESERVE_CHARS
+_HEAD_CHARS = 88_000
+_CHUNK_CHARS = 20_000  # ContextItem.content max_length
+_MAX_CONTEXT_ITEMS = 50  # ProviderRequest.context max_length
+LEAD_SNAPSHOT_SOURCE = "lead_snapshot"
+LEAD_INSTRUCTION_SOURCE = "lead_instruction"
 _TERMINAL_STEP_STATUSES = frozenset(
     {"blocked", "failed", "cancelled", "completed", "skipped", "rolled_back"}
 )
@@ -628,9 +673,10 @@ def _task_summary(task: dict[str, Any]) -> dict[str, Any]:
 
 def _step_summary(step: dict[str, Any]) -> dict[str, Any]:
     summary = _pick(step, ("step_id", "task_id", "type", "status", "run_status", "no_change"))
-    text = step.get("summary") or step.get("implementation_summary")
-    if text:
-        summary["summary"] = _clip(text)
+    if step.get("summary"):
+        summary["summary"] = _clip(step["summary"])
+    if step.get("implementation_summary"):
+        summary["implementation_summary"] = _clip(step["implementation_summary"])
     failure = step.get("failure")
     if isinstance(failure, dict) and (failure.get("category") or failure.get("summary")):
         summary["failure"] = _pick(failure, ("category", "summary"))
@@ -760,17 +806,33 @@ def _compact_result_context(context: dict[str, Any], stage: int) -> dict[str, An
     return compacted
 
 
+def _max_snapshot_parts(limits: HardLimits) -> int:
+    """Context slots a split prompt may use: the rest is kept for tool results
+    (up to two items a round) and the final-round / nudge instructions."""
+    return _MAX_CONTEXT_ITEMS - 2 * limits.lead_tool_rounds - 2
+
+
+def _snapshot_parts(prompt_chars: int) -> int:
+    if prompt_chars <= LEAD_SPLIT_CHARS:
+        return 0
+    return -(-(prompt_chars - _HEAD_CHARS) // _CHUNK_CHARS)
+
+
+def lead_soft_token_target(profile: ProviderProfileConfig | None, limits: HardLimits) -> int:
+    """Prompt tokens above which the lead prompt is compacted."""
+    return int(_lead_input_limit(profile, limits) * LEAD_SOFT_TARGET_RATIO)
+
+
 def _prompt_fits(
     prompt: str, profile: ProviderProfileConfig | None, limits: HardLimits | None
 ) -> bool:
     """Whether a prompt leaves room for appended instructions and tool rounds."""
-    if len(prompt) + _APPENDIX_RESERVE_CHARS > CHAT_INPUT_CHARS:
+    limits = limits or HardLimits()
+    if _snapshot_parts(len(prompt)) > _max_snapshot_parts(limits):
         return False
-    if profile is None or limits is None:
-        return True
     tool_bytes = limits.lead_tool_total_bytes if limits.lead_tool_rounds else 0
     input_tokens = _input_tokens(len(prompt.encode()) + 2 * _APPENDIX_RESERVE_CHARS + tool_bytes)
-    return _within_token_limits(input_tokens, _output_tokens(profile, limits), profile, limits)
+    return input_tokens <= _lead_input_limit(profile, limits)
 
 
 def _compacted_prompt(snapshot: LeadSnapshot, stage: int) -> str:
@@ -785,18 +847,46 @@ def _bounded_prompt(
 ) -> str:
     """The least compacted prompt that fits; maximal compaction as the last resort.
 
-    Stages 0-2 aim at LEAD_PROMPT_SOFT_CHARS. When even stage 2 is larger, it is
-    still used if it fits the hard limits; otherwise stage 3. prepare_request
-    makes the final token decision, so only oversized essentials still fail.
+    Stages 0-2 aim at lead_soft_token_target (75% of the effective lead input
+    limit). When even stage 2 is larger, it is still used if it fits the hard
+    limits; otherwise stage 3. prepare_request makes the final token decision,
+    so only oversized essentials still fail.
     """
+    limits = limits or HardLimits()
+    target = lead_soft_token_target(profile, limits)
     prompt = ""
     for stage in range(3):
         prompt = _compacted_prompt(snapshot, stage)
-        if len(prompt) <= LEAD_PROMPT_SOFT_CHARS and _prompt_fits(prompt, profile, limits):
+        soft = _input_tokens(len(prompt.encode())) <= target
+        if soft and _prompt_fits(prompt, profile, limits):
             return prompt
     if _prompt_fits(prompt, profile, limits):
         return prompt
     return _compacted_prompt(snapshot, 3)
+
+
+def split_lead_prompt(prompt: str, limits: HardLimits) -> tuple[str, tuple[ContextItem, ...]]:
+    """original_input and ordered lead_snapshot items for one rendered lead prompt.
+
+    A prompt up to LEAD_SPLIT_CHARS is returned whole with no items. A longer one
+    keeps its first _HEAD_CHARS (the stable prefix) in original_input and the rest
+    in _CHUNK_CHARS parts at fixed offsets.
+    """
+    parts = _snapshot_parts(len(prompt))
+    if not parts:
+        return prompt, ()
+    if parts > _max_snapshot_parts(limits):
+        raise ValueError("lead prompt has too many context parts")
+    rest = prompt[_HEAD_CHARS:]
+    items = tuple(
+        _context_item(
+            LEAD_SNAPSHOT_SOURCE,
+            f"part:{index}",
+            rest[index * _CHUNK_CHARS : (index + 1) * _CHUNK_CHARS],
+        )
+        for index in range(parts)
+    )
+    return prompt[:_HEAD_CHARS], items
 
 
 def _request(
@@ -806,6 +896,8 @@ def _request(
     profile: ProviderProfileConfig | None = None,
     limits: HardLimits | None = None,
 ) -> ProviderRequest:
+    limits = limits or HardLimits()
+    original_input, context = split_lead_prompt(_bounded_prompt(snapshot, profile, limits), limits)
     # The adapter does not insert these ids. The ledger row leaves the task
     # foreign keys empty and keeps this value only as invocation_id.
     return ProviderRequest(
@@ -814,7 +906,8 @@ def _request(
         step_id=invocation_id,
         provider_attempt=1,
         role=ProviderRole.LEAD,
-        original_input=_bounded_prompt(snapshot, profile, limits),
+        original_input=original_input,
+        context=context,
         output_schema_name="lead_decision",
         output_schema_version="project-lead-decision.v2",
         output_json_schema=decision_schema(tools_allowed=True),
@@ -978,31 +1071,23 @@ def _prompt(snapshot: LeadSnapshot) -> str:
         "finish_current stops future dispatch; cancel_current cancels without rollback; "
         "queue waits for the package. Amendment does not resume a paused goal. "
         "A wait, question, amendment, pause, goal cancellation or completion must be last.",
-        f"package_id: {snapshot.current_package_id or 'none'}",
-        f"integration_head: {snapshot.integration_head_commit or 'none'}",
-        f"request: {snapshot.request}",
-        *(
-            (
-                f"superseded_request (owner replaced it, never work on it): "
-                f"{snapshot.superseded_request}",
-            )
-            if snapshot.superseded_request
-            else ()
-        ),
-        f"scope: {snapshot.scope_text}",
-        f"lifecycle: {snapshot.lifecycle}",
-        f"package: {snapshot.current_package_status or 'none'}",
-        f"criteria: {'; '.join(criteria)}",
-        f"satisfied: {', '.join(snapshot.satisfied_criteria) or 'none'}",
-        f"completed_packages: {snapshot.completed_package_count}",
-        "budget: " + json.dumps(snapshot.budget, ensure_ascii=False),
+        "Layout: the goal, criteria and notebooks come first; history_* lines list finished "
+        "work oldest first (conversation turns, terminal tasks, steps and jobs); the current "
+        "state (package, budget, owner_event, then result_context with active tasks, "
+        "task_control.start_spec and next_item) comes last. history_stale_job_ids in "
+        "result_context lists finished jobs that read an older repository commit. A long "
+        "prompt continues in context items with source lead_snapshot in reference order "
+        "part:0, part:1, ...: read them as one continuous text.",
     ]
-    if snapshot.owner_event is not None:
-        lines.append("owner_event: " + json.dumps(snapshot.owner_event, ensure_ascii=False))
-    if snapshot.owner_answer:
-        lines.append(f"owner_answer: {snapshot.owner_answer}")
-    if snapshot.waiting_reason:
-        lines.append(f"waiting: {snapshot.waiting_reason}")
+    # Block 2: the goal and project context, stable for the whole goal.
+    lines.append(f"request: {snapshot.request}")
+    if snapshot.superseded_request:
+        lines.append(
+            "superseded_request (owner replaced it, never work on it): "
+            f"{snapshot.superseded_request}"
+        )
+    lines.append(f"scope: {snapshot.scope_text}")
+    lines.append(f"criteria: {'; '.join(criteria)}")
     lines.append(render_notebooks(snapshot.project_notebook, snapshot.global_notebook))
     lines.append("vocabulary: " + json.dumps(list(snapshot.vocabulary), ensure_ascii=False))
     if snapshot.data_inputs:
@@ -1010,8 +1095,86 @@ def _prompt(snapshot: LeadSnapshot) -> str:
             "data_inputs (mounted read-only at /data/inputs/ in the sandbox): "
             + json.dumps(list(snapshot.data_inputs), ensure_ascii=False)
         )
-    lines.append("result_context: " + json.dumps(snapshot.result_context, ensure_ascii=False))
+    # Block 3: append-only history. A new turn or finished item only adds bytes at
+    # the end of its line, so everything before it stays a cacheable prefix.
+    history, volatile = _split_history(snapshot.result_context)
+    lines.extend(f"{key}: " + json.dumps(items, ensure_ascii=False) for key, items in history)
+    # Block 4: the volatile current-turn state, always last.
+    lines.extend(
+        (
+            f"package_id: {snapshot.current_package_id or 'none'}",
+            f"integration_head: {snapshot.integration_head_commit or 'none'}",
+            f"lifecycle: {snapshot.lifecycle}",
+            f"package: {snapshot.current_package_status or 'none'}",
+            f"satisfied: {', '.join(snapshot.satisfied_criteria) or 'none'}",
+            f"completed_packages: {snapshot.completed_package_count}",
+            "budget: " + json.dumps(snapshot.budget, ensure_ascii=False),
+        )
+    )
+    if snapshot.waiting_reason:
+        lines.append(f"waiting: {snapshot.waiting_reason}")
+    if snapshot.owner_answer:
+        lines.append(f"owner_answer: {snapshot.owner_answer}")
+    if snapshot.owner_event is not None:
+        lines.append("owner_event: " + json.dumps(snapshot.owner_event, ensure_ascii=False))
+    lines.append("result_context: " + json.dumps(volatile, ensure_ascii=False))
     return "\n".join(lines)
+
+
+def _partition(
+    items: list[Any], finished: Callable[[dict[str, Any]], bool]
+) -> tuple[list[Any], list[Any]]:
+    """(finished, live); anything that is not a dict stays live, as in _trim."""
+    done = [item for item in items if isinstance(item, dict) and finished(item)]
+    live = [item for item in items if not (isinstance(item, dict) and finished(item))]
+    return done, live
+
+
+def _split_history(
+    context: dict[str, Any],
+) -> tuple[list[tuple[str, list[Any]]], dict[str, Any]]:
+    """The append-only history lines and the volatile rest of one result_context.
+
+    Pure: the snapshot's own result_context is never mutated. Conversation turns
+    and terminal tasks, steps and jobs move to history (oldest first); active ones,
+    counts, specs and everything else stay in the volatile result_context.
+    """
+    volatile = dict(context)
+    history: list[tuple[str, list[Any]]] = []
+    turns = context.get("conversation")
+    if isinstance(turns, list):
+        del volatile["conversation"]
+        if turns:
+            history.append(("history_conversation", turns))
+    control = context.get("task_control")
+    if isinstance(control, dict) and isinstance(control.get("tasks"), list):
+        done, live = _partition(
+            control["tasks"], lambda task: task.get("status") in _TERMINAL_TASK_STATUSES
+        )
+        volatile["task_control"] = {**control, "tasks": live}
+        if done:
+            # task_context lists tasks newest first.
+            history.append(("history_completed_tasks", done[::-1]))
+    steps = context.get("steps")
+    if isinstance(steps, list):
+        done, live = _partition(steps, lambda step: step.get("status") in _TERMINAL_STEP_STATUSES)
+        volatile["steps"] = live
+        if done:
+            # Steps come newest first.
+            history.append(("history_completed_steps", done[::-1]))
+    jobs = context.get("jobs")
+    if isinstance(jobs, list):
+        done, live = _partition(jobs, lambda job: job.get("state") not in NONTERMINAL_STATES)
+        volatile["jobs"] = live
+        # Staleness follows the integration head; keep it out of the stable history.
+        stale = [job.get("id") for job in done if job.get("stale")]
+        if stale:
+            volatile["history_stale_job_ids"] = stale
+        if done:
+            # Jobs come oldest first.
+            settled = [{k: v for k, v in job.items() if k != "stale"} for job in done]
+            history.append(("history_completed_jobs", settled))
+    return history, volatile
 
 
 def strict_response_schema(model: type[BaseModel]) -> dict[str, Any]:

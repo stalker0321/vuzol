@@ -1192,7 +1192,7 @@ def _provider_worker(factory, settings, *, owner, transport=None):
 
     profiles = ProfileRegistry(
         (
-            _profile().model_copy(update={"context_limit": 16000}),
+            _profile().model_copy(update={"context_limit": 32000}),
             planner_profile(),
             _profile().model_copy(
                 update={

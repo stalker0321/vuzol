@@ -110,6 +110,19 @@ def context_of(request):
     return json.loads(request.original_input.split("\nresult_context: ", 1)[1])
 
 
+def steps_of(request):
+    """Live steps from result_context plus finished ones from the prompt history."""
+    finished = next(
+        (
+            json.loads(line.removeprefix("history_completed_steps: "))
+            for line in request.original_input.splitlines()
+            if line.startswith("history_completed_steps: ")
+        ),
+        [],
+    )
+    return [*context_of(request)["steps"], *finished]
+
+
 def response(payload):
     return ProviderResult(
         status=ProviderResultStatus.SUCCEEDED,
@@ -196,8 +209,8 @@ async def test_review_drives_a_corrective_package_through_actual_provider_inputs
                 assert critique["result_commit"] == context["binding"]["result_commit"]
                 assert context["plan"]["plan"]["title"] == "Package A"
                 assert any(
-                    step["implementation_summary"] == "Wrote the marker."
-                    for step in context["steps"]
+                    step.get("implementation_summary") == "Wrote the marker."
+                    for step in steps_of(request)
                 )
                 if context["plan"]["plan"]["title"] == "Add the missing SECOND marker":
                     commands = [

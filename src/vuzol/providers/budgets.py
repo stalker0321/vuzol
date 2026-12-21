@@ -998,6 +998,7 @@ async def reserve_invocation_budget(
     task_id: uuid.UUID | None = None,
     run_id: uuid.UUID | None = None,
     enforce_lifetime_budget: bool = True,
+    input_token_limit: int | None = None,
 ) -> ProviderBudgetReservation:
     """Reserve a step-less invocation (D3, lead Q3): intake/planning/scout.
 
@@ -1016,7 +1017,8 @@ async def reserve_invocation_budget(
     )
     if existing is not None:
         return existing
-    if estimate.input_tokens > limits.provider_call_input_tokens:
+    # A caller with its own per-call ceiling (the project lead) passes it here.
+    if estimate.input_tokens > (input_token_limit or limits.provider_call_input_tokens):
         raise BudgetExceeded("provider call input-token limit exceeded")
     if estimate.output_tokens > limits.provider_call_output_tokens:
         raise BudgetExceeded("provider call output-token limit exceeded")

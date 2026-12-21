@@ -241,6 +241,9 @@ class HardLimits(BaseModel):
     step_input_tokens: int = Field(default=100_000, ge=1)
     step_output_tokens: int = Field(default=25_000, ge=1)
     provider_call_input_tokens: int = Field(default=100_000, ge=1)
+    # The project lead reads a whole goal (history, notebooks, state) every turn,
+    # so its calls get a larger input ceiling, still capped by the model context.
+    lead_call_input_tokens: int = Field(default=150_000, ge=1)
     provider_call_output_tokens: int = Field(default=25_000, ge=1)
     lead_jobs_nonterminal_per_goal: int = Field(default=2, ge=1, le=100)
     lead_jobs_total_per_goal: int = Field(default=10, ge=1, le=1000)

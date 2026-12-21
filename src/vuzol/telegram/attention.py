@@ -258,6 +258,7 @@ async def pending_owner_plan(
     session: AsyncSession, goal: ManagedGoal
 ) -> tuple[WorkPackage, str] | None:
     from vuzol.leadership.batches import revision_needs_owner
+    from vuzol.leadership.persistence import has_owner_mandate
     from vuzol.storage.models import PlanRevision
     from vuzol.storage.types import PlanRevisionState
 
@@ -273,11 +274,14 @@ async def pending_owner_plan(
     ):
         return None
     revision = await session.get(PlanRevision, package.head_revision_id)
-    if (
-        revision is None
-        or revision.state is not PlanRevisionState.DRAFT
-        or not await revision_needs_owner(session, revision)
-    ):
+    if revision is None or revision.state is not PlanRevisionState.DRAFT:
+        return None
+    needs_owner = not has_owner_mandate(goal) or await revision_needs_owner(
+        session,
+        revision,
+        auto_approve_plan=bool(goal.constraints.get("auto_approve_plan")),
+    )
+    if not needs_owner:
         return None
     return package, str(revision.id)
 

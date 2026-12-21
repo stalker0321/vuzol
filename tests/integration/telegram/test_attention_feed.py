@@ -569,3 +569,36 @@ async def test_idle_lead_with_a_plan_on_the_owner_card_waits_for_approval(postgr
         async with factory() as session:
             goal = await session.get(ManagedGoal, goal_id)
             assert (goal.lifecycle, goal.waiting_reason) == ("waiting", "plan_approval")
+
+
+async def test_auto_approved_low_risk_plan_does_not_escalate_to_owner_attention(
+    postgres_dsn, topics
+):
+    from tests.integration.leadership.planning_helpers import seed_plan
+    from vuzol.telegram.attention import pending_owner_plan
+
+    async with _factory(postgres_dsn) as factory:
+        goal_id = await seed(factory)
+        async with factory.begin() as session:
+            goal = await session.get(ManagedGoal, goal_id)
+            goal.constraints = {**goal.constraints, "auto_approve_plan": True}
+        plan = plan_items(1)
+        plan["items"][0]["suggested_risk"] = "medium"
+        assert (await seed_plan(factory, goal_id, {"plan": plan})).status == "applied"
+        client = FakeTelegramClient()
+        async with factory.begin() as session:
+            goal = await session.get(ManagedGoal, goal_id)
+            assert await pending_owner_plan(session, goal) is None
+            await sync_goal_attention(session, goal)
+        await drain(factory, client, topics)
+        assert [m for m in client.sent if m[1] == 7] == []
+
+        high_plan = plan_items(1)
+        high_plan["items"][0]["suggested_risk"] = "high"
+        assert (await seed_plan(factory, goal_id, {"plan": high_plan})).status == "applied"
+        async with factory.begin() as session:
+            goal = await session.get(ManagedGoal, goal_id)
+            assert await pending_owner_plan(session, goal) is not None
+            await sync_goal_attention(session, goal)
+        await drain(factory, client, topics)
+        assert len([m for m in client.sent if m[1] == 7]) == 1

@@ -584,6 +584,7 @@ class LeadershipCommandService:
         goal.lease_owner = None
         goal.lease_until = None
         from vuzol.leadership.batches import revision_needs_owner
+        from vuzol.leadership.persistence import has_owner_mandate
         from vuzol.storage.models import PlanRevision
 
         revision = (
@@ -591,7 +592,14 @@ class LeadershipCommandService:
             if package.status is WorkPackageStatus.DRAFT and package.head_revision_id
             else None
         )
-        if revision is not None and await revision_needs_owner(session, revision):
+        if revision is not None and (
+            not has_owner_mandate(goal)
+            or await revision_needs_owner(
+                session,
+                revision,
+                auto_approve_plan=bool(goal.constraints.get("auto_approve_plan")),
+            )
+        ):
             # Waiting on a draft only the owner can approve is a plan approval,
             # whatever the lead called it; the card and attention depend on it.
             goal.wakeup_condition = {"kind": "plan_approval", "revision_id": str(revision.id)}

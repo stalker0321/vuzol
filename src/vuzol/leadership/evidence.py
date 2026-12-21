@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import uuid
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,17 +40,107 @@ class CompletionAssessment:
     missing: tuple[str, ...]
 
 
-async def observe_commit(path: str, commit: str) -> dict[str, str]:
-    """Read a bounded Git object, never dirty/untracked files or symlink targets."""
+# The whole tree may be this big, but the reviewer only ever sees a bounded selection:
+# live `pharos` (~240 KB of source) used to fail the whole snapshot at a 120 KB limit.
+ARCHIVE_MAX_BYTES = 1_000_000
+FILE_CHARS = 12_000
+FILES_BUDGET = 20_000
+CHANGES_PROMPT_CHARS = 8_000
+OMITTED_KEY = "(omitted files)"
+BINARY_PLACEHOLDER = "[binary]"
+_OMITTED_LISTED = 100
+_MIN_USEFUL_CHARS = 200
+_DIFF_PATH = re.compile(r"^diff --git a/.+? b/(.+)$", re.MULTILINE)
+
+
+def clip_text(text: str, limit: int) -> str:
+    """At most `limit` characters; a clipped text says so and clipping it again is a no-op."""
+    if len(text) <= limit:
+        return text
+    marker = f"\n[... clipped, {len(text)} characters in total]\n"
+    return text[: max(limit - len(marker), 0)] + marker
+
+
+def changed_paths(changes: str | None) -> frozenset[str]:
+    return frozenset(_DIFF_PATH.findall(changes or ""))
+
+
+def _review_tier(path: str, preferred: frozenset[str]) -> int:
+    lowered = path.lower()
+    if path in preferred:
+        return 0
+    if lowered.startswith(("src/", "prompts/", "config/")) or lowered.startswith("readme"):
+        return 1
+    return 2 if lowered.startswith("tests/") else 3
+
+
+def select_review_files(
+    files: Mapping[str, str],
+    *,
+    preferred: Collection[str] = (),
+    file_chars: int = FILE_CHARS,
+    budget: int = FILES_BUDGET,
+) -> dict[str, str]:
+    """Keep the files that matter within a character budget; name the ones left out.
+
+    Changed files come first, then src/, prompts/, config/ and the README, then tests/.
+    Selecting from an already selected snapshot returns it unchanged.
+    """
+    wanted = frozenset(preferred)
+    kept: dict[str, str] = {}
+    omitted: list[str] = []
+    remaining = budget
+    ordered = sorted(
+        (path for path in files if path != OMITTED_KEY),
+        key=lambda path: (_review_tier(path, wanted), path),
+    )
+    for path in ordered:
+        if remaining < _MIN_USEFUL_CHARS:
+            omitted.append(path)
+            continue
+        content = clip_text(files[path], min(file_chars, remaining))
+        kept[path] = content
+        remaining -= len(content)
+    if omitted:
+        listed = omitted[:_OMITTED_LISTED]
+        extra = len(omitted) - len(listed)
+        kept[OMITTED_KEY] = "\n".join(
+            [f"{len(omitted)} files left out for size:", *listed]
+            + ([f"... and {extra} more"] if extra else [])
+        )
+    elif OMITTED_KEY in files:
+        kept[OMITTED_KEY] = files[OMITTED_KEY]
+    return kept
+
+
+def _decode(raw: bytes) -> str:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return BINARY_PLACEHOLDER
+    return BINARY_PLACEHOLDER if "\0" in text else text
+
+
+async def observe_commit(
+    path: str, commit: str, *, preferred: Collection[str] = ()
+) -> dict[str, str]:
+    """Read a bounded Git object, never dirty/untracked files or symlink targets.
+
+    The result is what the reviewer will be shown: binary files are marked, big files
+    clipped and the least relevant ones named instead of included.
+    """
     from vuzol.execution.git import LocalGit
 
-    archive = await LocalGit().source_archive(Path(path), commit, max_bytes=120_000)
+    archive = await LocalGit().source_archive(Path(path), commit, max_bytes=ARCHIVE_MAX_BYTES)
     with zipfile.ZipFile(io.BytesIO(archive)) as source:
-        return {
-            item.filename: source.read(item).decode("utf-8")
-            for item in source.infolist()
-            if not item.is_dir()
-        }
+        return select_review_files(
+            {
+                item.filename: _decode(source.read(item))
+                for item in source.infolist()
+                if not item.is_dir()
+            },
+            preferred=preferred,
+        )
 
 
 def _digest(files: Mapping[str, str]) -> str:
@@ -161,17 +252,17 @@ async def record_head_evidence(
         return
     from vuzol.execution.git import GitError
 
+    # The result is applied already; a task worktree lacks the goal's earlier history.
+    changes = await _goal_changes(session, goal, repository_path, result_commit)
     try:
-        files = await observe_commit(worktree_path, result_commit)
+        files = await observe_commit(worktree_path, result_commit, preferred=changed_paths(changes))
         capture_error = None
-    except (GitError, UnicodeDecodeError, OSError, zipfile.BadZipFile):
+    except (GitError, OSError, zipfile.BadZipFile):
         files = {}
         capture_error = "goal_snapshot_unavailable"
     validation = await runtime_validation(
         session, package=package, result_commit=result_commit, scope_revision=goal.scope_revision
     )
-    # The result is applied already; a task worktree lacks the goal's earlier history.
-    changes = await _goal_changes(session, goal, repository_path, result_commit)
     digest = observation_digest(files, validation, changes)
     for item in goal.criteria:
         if not isinstance(item, dict) or not item.get("id"):

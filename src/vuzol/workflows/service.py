@@ -9,8 +9,14 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vuzol.config.registries import ProfileRegistry
 from vuzol.project_environment import current_environment, environment_hash
-from vuzol.projects.model_matrix import LEGACY_EXECUTOR_KEY, MATRIX_KEY, assignment_snapshot
+from vuzol.projects.model_matrix import (
+    LEGACY_EXECUTOR_KEY,
+    MATRIX_KEY,
+    assignment_snapshot,
+    live_assignments,
+)
 from vuzol.storage.errors import EntityNotFound, LeaseLost
 from vuzol.storage.models import (
     Event,
@@ -62,6 +68,7 @@ async def materialize_run(
     automatic_start: bool,
     budget_mode: str = "balanced",
     recovery_policy: RecoveryPolicy = DEFAULT_RECOVERY_POLICY,
+    profiles: ProfileRegistry | None = None,
 ) -> Run:
     existing = await session.scalar(
         select(Run).where(Run.source_interpretation_id == workflow.interpretation_id)
@@ -78,6 +85,8 @@ async def materialize_run(
         await session.get(ProjectExecutorPreference, task.project_id) if task.project_id else None
     )
     assignments = assignment_snapshot(preference.model_assignments or {}) if preference else {}
+    if profiles is not None:
+        assignments = live_assignments(assignments, profiles)
     selected_route: dict[str, Any] = {MATRIX_KEY: assignments}
     if preference is not None and preference.mode == "pin" and "executor" not in assignments:
         selected_route[LEGACY_EXECUTOR_KEY] = {

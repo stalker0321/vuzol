@@ -36,6 +36,7 @@ from vuzol.projects.model_matrix import (
     ModelAssignment,
     assignment_profile,
     legacy_executor_preference,
+    pin_is_stale,
     pinned_assignment,
     slot_for_role,
 )
@@ -670,6 +671,9 @@ async def _resolve_route_pins(
     matrix_profile: ProviderProfileConfig | None = None
     try:
         matrix_choice = pinned_assignment(run.selected_route, matrix_slot)
+        if matrix_choice is not None and pin_is_stale(matrix_choice, registries.profiles):
+            # Frozen pin whose profile was removed or disabled since: use the role default.
+            matrix_choice = None
         if matrix_choice is not None and matrix_slot is not None:
             matrix_profile = assignment_profile(matrix_choice, registries, matrix_slot)
         preference = (

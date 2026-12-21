@@ -20,7 +20,13 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
-def _setup(monkeypatch: pytest.MonkeyPatch, *, pending: bool) -> SimpleNamespace:
+def _setup(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pending: bool,
+    capture_error: str | None = None,
+    finished: bool = False,
+) -> SimpleNamespace:
     goal = ManagedGoal(
         id=uuid.uuid4(),
         project_id="demo",
@@ -32,7 +38,13 @@ def _setup(monkeypatch: pytest.MonkeyPatch, *, pending: bool) -> SimpleNamespace
         criteria=[{"id": "tests", "description": "Tests pass."}],
     )
     session = AsyncMock()
-    session.scalar.return_value = uuid.uuid4() if pending else None
+    observations = [{"capture_error": capture_error}] if pending else []
+    monkeypatch.setattr(
+        "vuzol.leadership.service._pending_observations", AsyncMock(return_value=observations)
+    )
+    monkeypatch.setattr(
+        "vuzol.leadership.service._wakeup_finished", AsyncMock(return_value=finished)
+    )
     enqueue, question = AsyncMock(), AsyncMock()
     monkeypatch.setattr("vuzol.leadership.service._current_head", AsyncMock(return_value=HEAD))
     monkeypatch.setattr(
@@ -80,3 +92,26 @@ async def test_verified_but_missing_evidence_asks_the_owner(
     assert h.goal.wakeup_condition["missing"] == ["tests"]
     h.enqueue.assert_not_awaited()
     h.question.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_unreadable_snapshot_is_not_reverified(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = _setup(monkeypatch, pending=True, capture_error="goal_snapshot_unavailable")
+    outcome = await h.service._propose_completion(h.ctx)
+    assert outcome.status is CommandStatus.WAITING
+    assert outcome.reason == "evidence_not_recorded"
+    h.enqueue.assert_not_awaited()
+    h.question.assert_awaited_once()
+    assert "Не удалось прочитать итоговые файлы" in h.goal.wakeup_condition["question"]  # noqa: RUF001
+
+
+@pytest.mark.anyio
+async def test_finished_verification_without_verdict_asks_instead_of_looping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _setup(monkeypatch, pending=True, finished=True)
+    outcome = await h.service._propose_completion(h.ctx)
+    assert outcome.status is CommandStatus.WAITING
+    assert outcome.reason == "evidence_not_recorded"
+    h.enqueue.assert_not_awaited()
+    assert "вердикта не дала" in h.goal.wakeup_condition["question"]

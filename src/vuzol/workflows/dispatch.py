@@ -172,6 +172,7 @@ class WorkflowDispatcher:
                 prompt_revision=interpretation.prompt_version,
                 automatic_start=automatic_start and readiness is None,
                 recovery_policy=recovery_policy_from_settings(self._runtime.settings.workflow),
+                profiles=self._runtime.registries.profiles,
             )
             from vuzol.discussion.work_context import load_work_context
 

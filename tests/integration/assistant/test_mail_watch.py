@@ -8,20 +8,23 @@ from sqlalchemy import select, update
 
 from tests.integration.assistant.test_assistant import (
     ASSISTANT,
+    PROJECTS,
     THREAD,
     FakeModel,
     admit,
     drain,
     press,
     reminders,
+    sessions,
     worker_for,
 )
-from tests.integration.leadership.test_managed_goal_flow import _factory
+from tests.integration.leadership.test_managed_goal_flow import OWNER, _factory
 from vuzol.assistant import service
 from vuzol.assistant.google import GoogleError
 from vuzol.assistant.mail import Briefing, MailOffers, Offer, quiet
 from vuzol.assistant.schemas import NewEvent, Reminder
-from vuzol.storage.models import AssistantEntry, TransactionalOutbox
+from vuzol.leadership.persistence import GoalDelegation, ManagedGoal
+from vuzol.storage.models import AssistantEntry, ProjectDiscussionSession, TransactionalOutbox
 from vuzol.storage.types import DeliveryStatus
 
 pytestmark = [pytest.mark.postgresql, pytest.mark.anyio]
@@ -228,9 +231,42 @@ def test_quiet_hours_may_wrap_midnight():
     assert [h for h in range(24) if quiet(h, (1, 3))] == [1, 2]
 
 
+async def live_goals(factory):
+    """The briefing lists only projects with live, unpaused work; give each project some."""
+    await sessions(factory)
+    async with factory.begin() as session:
+        discussion = {
+            row.project_id: row.id
+            for row in await session.scalars(select(ProjectDiscussionSession))
+        }
+        for ref in PROJECTS:
+            delegation = GoalDelegation(
+                project_id=ref.project_id,
+                owner_user_id=OWNER,
+                agent_principal_id=f"agent:lead-{ref.project_id}",
+                policy_revision="p1",
+                integration_branch="vuzol/goal",
+            )
+            session.add(delegation)
+            await session.flush()
+            session.add(
+                ManagedGoal(
+                    project_id=ref.project_id,
+                    owner_user_id=OWNER,
+                    discussion_session_id=discussion[ref.project_id],
+                    delegation_id=delegation.id,
+                    original_request="Работа",
+                    scope_text="Работа",
+                    integration_branch="vuzol/goal",
+                    lifecycle="active",
+                )
+            )
+
+
 async def test_the_first_check_of_the_morning_is_a_briefing_once_a_day(postgres_dsn, monkeypatch):
     monkeypatch.setattr(service, "_BRIEFING_LATEST_HOUR", 24)
     async with _factory(postgres_dsn) as factory:
+        await live_goals(factory)
         mailbox = Mailbox()
         model = FakeModel(
             Briefing(text="**Сегодня**\n• Стоматолог в 10:00", offers=[CONCERT_OFFER]),

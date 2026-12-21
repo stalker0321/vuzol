@@ -1,5 +1,6 @@
 """Authorized project role assignments, pinned by complete profile revision."""
 
+import logging
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -16,6 +17,8 @@ from vuzol.projects.executor_preference import (
     ensure_preference_row,
 )
 from vuzol.providers.catalog import conversation_compatible, supported_profile
+
+logger = logging.getLogger(__name__)
 
 MATRIX_KEY = "project_model_assignments"
 LEGACY_EXECUTOR_KEY = "project_executor_preference"
@@ -104,6 +107,32 @@ def assignment_snapshot(value: object) -> dict[str, Any]:
         slot: ModelAssignment.model_validate(raw).model_dump(mode="json")
         for slot, raw in value.items()
     }
+
+
+def pin_is_stale(assignment: ModelAssignment, profiles: ProfileRegistry) -> bool:
+    """A saved pin whose profile was removed or disabled can no longer be used."""
+    try:
+        return not profiles.get(assignment.profile_id).enabled
+    except RegistryError:
+        return True
+
+
+def live_assignments(assignments: dict[str, Any], profiles: ProfileRegistry) -> dict[str, Any]:
+    """Drop saved pins naming a removed or disabled profile, so the role default applies.
+
+    Only runtime resolution is lenient; choosing a profile in /model still validates it.
+    """
+    live: dict[str, Any] = {}
+    for slot, raw in assignments.items():
+        if pin_is_stale(ModelAssignment.model_validate(raw), profiles):
+            logger.warning(
+                "ignoring stale model pin: slot=%s profile=%s is missing or disabled",
+                slot,
+                raw.get("profile_id"),
+            )
+            continue
+        live[slot] = raw
+    return live
 
 
 def pinned_assignment(snapshot: dict[str, Any], slot: str | None) -> ModelAssignment | None:

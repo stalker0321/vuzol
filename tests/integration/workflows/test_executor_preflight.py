@@ -246,7 +246,12 @@ def test_matrix_executor_reaches_dispatch_without_legacy_worker_key(
             async with factory() as session:
                 run = (await session.scalars(select(Run))).one()
                 steps = (await session.scalars(select(Step).order_by(Step.ordinal))).all()
-                assert run.selected_route[MATRIX_KEY]["executor"] == pin
+                # A saved pin whose profile is disabled or gone is ignored, not frozen.
+                stale = change in {"disabled", "removed"}
+                if stale:
+                    assert "executor" not in run.selected_route[MATRIX_KEY]
+                else:
+                    assert run.selected_route[MATRIX_KEY]["executor"] == pin
                 assert all(step.attempt_count == 0 for step in steps)
                 assert await session.scalar(select(func.count()).select_from(Worktree)) == 0
                 assert (
@@ -255,7 +260,7 @@ def test_matrix_executor_reaches_dispatch_without_legacy_worker_key(
                     )
                     == 0
                 )
-                if change is None:
+                if change is None or stale:
                     assert run.status is RunStatus.RUNNING
                     assert any(step.status is StepStatus.QUEUED for step in steps)
                     assert not any(step.status is StepStatus.BLOCKED for step in steps)

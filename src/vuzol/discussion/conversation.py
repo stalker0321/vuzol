@@ -9,7 +9,12 @@ from vuzol.config import RegistryError, RuntimeConfiguration
 from vuzol.config.models import ProviderProfileConfig, ProviderRole, SandboxNetworkMode
 from vuzol.config.revision import assignment_revision
 from vuzol.projects.executor_preference import ExecutorPreferenceError
-from vuzol.projects.model_matrix import ModelAssignment, assignment_profile, assignment_snapshot
+from vuzol.projects.model_matrix import (
+    ModelAssignment,
+    assignment_profile,
+    assignment_snapshot,
+    live_assignments,
+)
 from vuzol.providers.catalog import conversation_compatible
 from vuzol.storage.models import ProjectExecutorPreference
 
@@ -89,6 +94,7 @@ async def select_conversation_route(
 ) -> ConversationRoute:
     row = await session.get(ProjectExecutorPreference, project_id)
     assignments = assignment_snapshot(row.model_assignments or {}) if row is not None else {}
+    assignments = live_assignments(assignments, runtime.registries.profiles)
     if mode in assignments:
         assignment = ModelAssignment.model_validate(assignments[mode])
     else:

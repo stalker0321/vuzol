@@ -695,17 +695,28 @@ class LeadershipCommandService:
         if assessment.satisfied:
             return await _complete_goal(ctx, list(assessment.covered))
         head = await _current_head(session, goal, check_live_head=True)
-        if head is not None and await _has_pending_evidence(session, goal, head):
-            # GoalVerifier has not judged this head yet; run it instead of asking the owner.
-            await enqueue_goal_wakeup(
-                session,
-                goal_id=goal.id,
-                package_id=goal.current_package_id,
-                idempotency_key=f"lead:verify:{goal.id}:{goal.scope_revision}:{head}",
-                kind="goal_verify",
-            )
-            return _Outcome(CommandStatus.APPLIED, "verification_enqueued", {}, goal)
-        question = evidence_question(goal.criteria, assessment.missing)
+        note: str | None = None
+        if head is not None:
+            pending = await _pending_observations(session, goal, head)
+            if any(item.get("capture_error") for item in pending):
+                # The verifier skips unreadable snapshots; enqueueing it again only loops.
+                note = _SNAPSHOT_UNREADABLE
+            elif pending:
+                key = f"lead:verify:{goal.id}:{goal.scope_revision}:{head}"
+                if await _wakeup_finished(session, key):
+                    # It already ran and left the head unjudged: ask, do not re-run it.
+                    note = _VERIFICATION_NO_VERDICT
+                else:
+                    # GoalVerifier has not judged this head yet; run it, not the owner.
+                    await enqueue_goal_wakeup(
+                        session,
+                        goal_id=goal.id,
+                        package_id=goal.current_package_id,
+                        idempotency_key=key,
+                        kind="goal_verify",
+                    )
+                    return _Outcome(CommandStatus.APPLIED, "verification_enqueued", {}, goal)
+        question = evidence_question(goal.criteria, assessment.missing, note=note)
         goal.wakeup_condition = {
             "kind": "owner",
             "missing": list(assessment.missing),
@@ -1177,18 +1188,37 @@ async def _finish_close(
     return outcome
 
 
-async def _has_pending_evidence(session: AsyncSession, goal: ManagedGoal, head: str) -> bool:
-    found = await session.scalar(
-        select(ManagedGoalEvidence.id)
-        .where(
+_SNAPSHOT_UNREADABLE = (
+    "Не удалось прочитать итоговые файлы коммита, поэтому проверить цель автоматически не вышло."  # noqa: RUF001
+)
+_VERIFICATION_NO_VERDICT = "Автоматическая проверка цели уже запускалась, но вердикта не дала."
+
+
+async def _pending_observations(
+    session: AsyncSession, goal: ManagedGoal, head: str
+) -> list[dict[str, Any]]:
+    rows = await session.scalars(
+        select(ManagedGoalEvidence.observation).where(
             ManagedGoalEvidence.goal_id == goal.id,
             ManagedGoalEvidence.scope_revision == goal.scope_revision,
             ManagedGoalEvidence.result_commit == head,
             ManagedGoalEvidence.checker == PENDING_CHECKER,
         )
-        .limit(1)
     )
-    return found is not None
+    return [item for item in rows if isinstance(item, dict)]
+
+
+async def _wakeup_finished(session: AsyncSession, key: str) -> bool:
+    from vuzol.storage.models import TransactionalOutbox
+    from vuzol.storage.types import DeliveryStatus
+
+    status = await session.scalar(
+        select(TransactionalOutbox.status).where(
+            TransactionalOutbox.destination == "project_lead",
+            TransactionalOutbox.idempotency_key == key,
+        )
+    )
+    return status is not None and status not in {DeliveryStatus.PENDING, DeliveryStatus.LEASED}
 
 
 async def finish_pending_close(session: AsyncSession, goal: ManagedGoal) -> bool:
@@ -1492,6 +1522,32 @@ async def _stopped_item_question(session: AsyncSession, goal: ManagedGoal) -> st
     return f"{name} остановился: {why}. {action}"
 
 
+async def _last_lead_context(session: AsyncSession, goal: ManagedGoal) -> str:
+    """Why the lead stalled, in the owner's words: the snapshot problem, else its last reply."""
+    from vuzol.leadership.persistence import LeadershipTurn
+    from vuzol.leadership.text import short_owner_text
+
+    head = await _current_head(session, goal)
+    if head is not None and any(
+        item.get("capture_error") for item in await _pending_observations(session, goal, head)
+    ):
+        return f"{_SNAPSHOT_UNREADABLE} "
+    decision = await session.scalar(
+        select(LeadershipTurn.decision)
+        .where(
+            LeadershipTurn.goal_id == goal.id,
+            LeadershipTurn.status == "applied",
+            LeadershipTurn.decision.is_not(None),
+        )
+        .order_by(LeadershipTurn.created_at.desc())
+        .limit(1)
+    )
+    reply = decision.get("reply") if isinstance(decision, dict) else None
+    if isinstance(reply, str) and reply.strip():
+        return f"Последнее, что он написал: «{short_owner_text(reply, width=300)}». "
+    return ""
+
+
 async def request_owner_recovery(
     session: AsyncSession,
     goal: ManagedGoal,
@@ -1535,7 +1591,9 @@ async def request_owner_recovery(
     elif reason == "continuation_without_progress":
         question = (
             "Руководитель несколько ходов подряд ничего не запустил и остановился, "
-            "чтобы не ходить по кругу. Напиши, что делать: например, «запусти следующий шаг», "
+            "чтобы не ходить по кругу. "
+            f"{await _last_lead_context(session, goal)}"
+            "Напиши, что делать: например, «запусти следующий шаг», "
             "«покажи, что осталось» или «закрой цель»."
         )
     else:
@@ -2151,7 +2209,7 @@ def _version_of(result: Mapping[str, Any]) -> int | None:
     return version if isinstance(version, int) else None
 
 
-def evidence_question(criteria: object, missing: Sequence[str]) -> str:
+def evidence_question(criteria: object, missing: Sequence[str], *, note: str | None = None) -> str:
     """Name unconfirmed criteria by what the owner asked for, never by their identifiers.
 
     Live 2026-11-03: the owner was asked about "requested-outcome", an internal id.
@@ -2168,7 +2226,8 @@ def evidence_question(criteria: object, missing: Sequence[str]) -> str:
         else {}
     )
     named = [short_owner_text(described.get(key) or key, width=160) for key in missing]
+    lead = f"{note} " if note else ""
     if len(named) == 1:
-        return f"Не нашёл подтверждения, что выполнено: «{named[0]}». Что делаем дальше?"  # noqa: RUF001
+        return f"{lead}Не нашёл подтверждения, что выполнено: «{named[0]}». Что делаем дальше?"  # noqa: RUF001
     lines = "\n".join(f"• {text}" for text in named)
-    return f"Не нашёл подтверждения, что выполнено:\n{lines}\nЧто делаем дальше?"  # noqa: RUF001
+    return f"{lead}Не нашёл подтверждения, что выполнено:\n{lines}\nЧто делаем дальше?"  # noqa: RUF001

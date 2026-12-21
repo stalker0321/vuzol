@@ -14,10 +14,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from vuzol.config.models import ProviderProfileConfig, ProviderRole
 from vuzol.config.settings import HardLimits
 from vuzol.leadership.evidence import (
+    CHANGES_PROMPT_CHARS,
     GOAL_HEAD_CHECKER,
     PENDING_CHECKER,
     _current_head,
+    clip_text,
     observation_digest,
+    select_review_files,
 )
 from vuzol.leadership.fencing import TurnClaim, claim_current
 from vuzol.leadership.inference import invoke
@@ -57,6 +60,10 @@ def review_body(
     changes: str | None = None,
 ) -> dict[str, object]:
     superseded = superseded_request(goal)
+    # Older snapshots may be larger than the prompt allows; selecting is a no-op on new ones.
+    shown = select_review_files({path: str(text) for path, text in files.items()})
+    if changes is not None:
+        changes = clip_text(changes, CHANGES_PROMPT_CHARS)
     return {
         # Judging the original wording made every amended goal fail review.
         "request": current_request(goal),
@@ -65,7 +72,7 @@ def review_body(
         "scope_revision": goal.scope_revision,
         "criteria": goal.criteria,
         "result_commit": head,
-        "files": files,
+        "files": shown,
         **({"changes_since_goal_start": changes} if changes is not None else {}),
         "runtime_validation": validation or [],
     }
@@ -187,7 +194,9 @@ class GoalVerifier:
             by_id = {item.criterion_id: item for item in verdict.criteria}
             if set(by_id) != set(wanted):
                 raise ValueError("review criteria mismatch")
-            allowed_paths = set(files) | {entry["evidence_path"] for entry in (validation or [])}
+            allowed_paths = set(select_review_files(files)) | {
+                entry["evidence_path"] for entry in (validation or [])
+            }
             for item in verdict.criteria:
                 if item.verdict == "pass" and (
                     not item.evidence_paths

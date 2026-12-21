@@ -16,7 +16,12 @@ from vuzol.projects.executor_preference import (
     resolve_route_pin,
     same_family_fallback_ids,
 )
-from vuzol.projects.model_matrix import MATRIX_KEY, assignment_profile, pinned_assignment
+from vuzol.projects.model_matrix import (
+    MATRIX_KEY,
+    assignment_profile,
+    live_assignments,
+    pinned_assignment,
+)
 from vuzol.providers.policy import RoutingRequest, select_profile
 from vuzol.storage.models import ProjectExecutorPreference
 from vuzol.workflows.domain import MaterializedWorkflow
@@ -49,8 +54,9 @@ async def configured_executor_preflight(
         # worker-family choice. Keep this row stable until materialize_run freezes it.
         row = await session.get(ProjectExecutorPreference, project_id, with_for_update=True)
         try:
+            saved = row.model_assignments if row is not None else None
             choice = pinned_assignment(
-                {MATRIX_KEY: row.model_assignments or {}} if row is not None else {}, "executor"
+                {MATRIX_KEY: live_assignments(saved or {}, registries.profiles)}, "executor"
             )
             if choice is not None:
                 selected = assignment_profile(choice, registries, "executor")
@@ -63,7 +69,12 @@ async def configured_executor_preflight(
                 "Работа не запускалась; проверь выбор через /model.",
                 (),
             )
-        preference = await load_preference(session, project_id) if choice is None else None
+        had_matrix_executor = isinstance(saved, dict) and "executor" in saved
+        preference = (
+            await load_preference(session, project_id)
+            if choice is None and not had_matrix_executor
+            else None
+        )
         if preference is not None and not preference.is_auto:
             pin = resolve_route_pin(preference, registries)
             if pin is None:

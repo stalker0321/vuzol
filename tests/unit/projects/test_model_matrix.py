@@ -15,6 +15,8 @@ from vuzol.projects.model_matrix import (
     assignment_profile,
     assignment_snapshot,
     eligible_profiles,
+    live_assignments,
+    pin_is_stale,
     pinned_assignment,
     set_assignment,
 )
@@ -214,6 +216,48 @@ async def test_unavailable_selection_cannot_mutate_preferences(monkeypatch):
             expected_revision=1,
             user_id=7,
             registries=bundle(configured()),
+        )
+    ensure.assert_not_awaited()
+
+
+@pytest.mark.parametrize("change", ["disabled", "removed"])
+def test_a_saved_pin_to_a_disabled_or_removed_profile_falls_back_to_the_role_default(change):
+    pinned = configured(profile_id="pinned")
+    other = configured(profile_id="other")
+    saved = {
+        "lead": assignment(pinned).model_dump(mode="json"),
+        "planner_light": assignment(other).model_dump(mode="json"),
+    }
+    now_pinned = pinned.model_copy(update={"enabled": False}) if change == "disabled" else None
+    registries = bundle(*(item for item in (now_pinned, other) if item is not None))
+
+    assert pin_is_stale(assignment(pinned), registries.profiles)
+    assert not pin_is_stale(assignment(other), registries.profiles)
+    # The stale slot is dropped, so the configured default applies; the healthy one stays.
+    assert live_assignments(saved, registries.profiles) == {"planner_light": saved["planner_light"]}
+
+
+def test_a_saved_pin_to_an_enabled_profile_is_kept_untouched():
+    profile = configured()
+    saved = {"executor": assignment(profile).model_dump(mode="json")}
+    assert live_assignments(saved, bundle(profile).profiles) == saved
+
+
+@pytest.mark.anyio
+async def test_choosing_a_disabled_profile_in_model_is_still_rejected(monkeypatch):
+    # Only runtime resolution is lenient; the /model choice itself stays validated.
+    ensure = AsyncMock()
+    monkeypatch.setattr("vuzol.projects.model_matrix.ensure_preference_row", ensure)
+    disabled = configured().model_copy(update={"enabled": False})
+    with pytest.raises(ExecutorPreferenceError, match="unavailable"):
+        await set_assignment(
+            AsyncMock(),
+            project_id="project",
+            slot="lead",
+            profile_id=disabled.id,
+            expected_revision=1,
+            user_id=7,
+            registries=bundle(disabled),
         )
     ensure.assert_not_awaited()
 

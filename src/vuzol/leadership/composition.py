@@ -33,7 +33,12 @@ from vuzol.projects.executor_preference import (
     PAYLOAD_MODEL_OVERRIDE,
     apply_profile_overrides,
 )
-from vuzol.projects.model_matrix import SLOT_ROLES, ModelAssignment, assignment_snapshot
+from vuzol.projects.model_matrix import (
+    SLOT_ROLES,
+    ModelAssignment,
+    assignment_snapshot,
+    live_assignments,
+)
 from vuzol.providers.account_pool import unusable_accounts, usable_sibling
 from vuzol.providers.catalog import supported_profile
 from vuzol.providers.ports import ProviderAdapter
@@ -175,6 +180,25 @@ class _TurnModels:
             "lead_account_states", default=None
         )
 
+    def _slot_defaults(self) -> tuple[tuple[str, str | None], ...]:
+        return (
+            ("lead", self._settings.project_lead.profile_id),
+            ("goal_reviewer", self._settings.project_lead.reviewer_profile_id),
+            ("planner_strong", None),
+        )
+
+    def _default_pin(self, profile_id: str) -> dict[str, Any]:
+        try:
+            profile = self._profiles.get(profile_id)
+        except ValueError as error:
+            raise LeadModelUnavailable("lead_profile_unselected") from error
+        return ModelAssignment(
+            profile_id=profile.id,
+            model=profile.model,
+            reasoning_effort=profile.model_reasoning_effort,
+            content_revision=assignment_revision(profile),
+        ).model_dump(mode="json")
+
     async def _pins(self) -> dict[str, ModelAssignment]:
         context = current_turn.get()
         if context is None:
@@ -186,29 +210,28 @@ class _TurnModels:
             assert turn is not None
             if turn.model_assignments is None:
                 preference = await session.get(ProjectExecutorPreference, context.project_id)
-                choices = assignment_snapshot(
-                    {} if preference is None else preference.model_assignments or {}
+                choices = live_assignments(
+                    assignment_snapshot(
+                        {} if preference is None else preference.model_assignments or {}
+                    ),
+                    self._profiles,
                 )
                 pins = {}
-                for slot, default in (
-                    ("lead", self._settings.project_lead.profile_id),
-                    ("goal_reviewer", self._settings.project_lead.reviewer_profile_id),
-                    ("planner_strong", None),
-                ):
+                for slot, default in self._slot_defaults():
                     if slot in choices:
                         pins[slot] = choices[slot]
                     elif default is not None:
-                        try:
-                            profile = self._profiles.get(default)
-                        except ValueError as error:
-                            raise LeadModelUnavailable("lead_profile_unselected") from error
-                        pins[slot] = ModelAssignment(
-                            profile_id=profile.id,
-                            model=profile.model,
-                            reasoning_effort=profile.model_reasoning_effort,
-                            content_revision=assignment_revision(profile),
-                        ).model_dump(mode="json")
+                        pins[slot] = self._default_pin(default)
                 turn.model_assignments = pins
+            else:
+                # A pin saved on this turn may name a profile disabled or removed since.
+                live = live_assignments(turn.model_assignments, self._profiles)
+                if len(live) != len(turn.model_assignments):
+                    defaults = dict(self._slot_defaults())
+                    for slot in turn.model_assignments.keys() - live.keys():
+                        if defaults.get(slot) is not None:
+                            live[slot] = self._default_pin(str(defaults[slot]))
+                    turn.model_assignments = live
             await self._load_account_states(session)
             return {
                 slot: ModelAssignment.model_validate(raw)

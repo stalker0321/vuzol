@@ -10,6 +10,7 @@ import base64
 import json
 import re
 import time
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 from html import unescape
@@ -30,6 +31,7 @@ _GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
 _MAIL_RESULTS = 6
 _BODY_CHARS = 2_500
 _EVENTS = 50
+_MAX_REMINDER_MINUTES = 40_320
 
 
 class GoogleError(Exception):
@@ -105,23 +107,64 @@ class GoogleAccount:
         event_id: str,
         *,
         title: str,
-        start: datetime,
-        end: datetime,
+        start: datetime | date,
+        end: datetime | date | None = None,
         location: str | None = None,
         description: str | None = None,
+        all_day: bool = False,
+        event_type: str = "default",
+        recurrence: Sequence[str] = (),
+        reminders_minutes: Sequence[int] = (),
     ) -> bool:
         """False when an event with this id exists already (a retried turn)."""
 
-        body: dict[str, Any] = {
-            "id": event_id,
-            "summary": title,
-            "start": {"dateTime": start.isoformat()},
-            "end": {"dateTime": end.isoformat()},
-        }
-        if location:
-            body["location"] = location
-        if description:
-            body["description"] = description
+        rules = list(
+            dict.fromkeys(r.strip() for r in recurrence if r.strip().upper().startswith("RRULE:"))
+        )
+        valid_mins = [
+            m
+            for m in dict.fromkeys(int(m) for m in reminders_minutes)
+            if 0 <= m <= _MAX_REMINDER_MINUTES
+        ][:5]
+        body: dict[str, Any] = {"id": event_id, "summary": title}
+        if event_type == "birthday":
+            start_day = start.date() if isinstance(start, datetime) else start
+            body["eventType"] = "birthday"
+            body["start"] = {"date": start_day.isoformat()}
+            body["end"] = {"date": (start_day + timedelta(days=1)).isoformat()}
+            body["recurrence"] = rules or ["RRULE:FREQ=YEARLY"]
+            body["transparency"] = "transparent"
+            body["visibility"] = "private"
+            body["birthdayProperties"] = {"type": "birthday"}
+            # The API rejects a location on birthday events.
+            if description:
+                body["description"] = description
+        else:
+            if all_day or not isinstance(start, datetime):
+                start_day = start.date() if isinstance(start, datetime) else start
+                raw_end_day = (
+                    (end.date() if isinstance(end, datetime) else end)
+                    if end is not None
+                    else start_day + timedelta(days=1)
+                )
+                end_day = raw_end_day if raw_end_day > start_day else start_day + timedelta(days=1)
+                body["start"] = {"date": start_day.isoformat()}
+                body["end"] = {"date": end_day.isoformat()}
+            else:
+                end_dt = end if isinstance(end, datetime) else start + timedelta(hours=1)
+                body["start"] = {"dateTime": start.isoformat(), "timeZone": self._tz}
+                body["end"] = {"dateTime": end_dt.isoformat(), "timeZone": self._tz}
+            if location:
+                body["location"] = location
+            if description:
+                body["description"] = description
+            if rules:
+                body["recurrence"] = rules
+        if valid_mins:
+            body["reminders"] = {
+                "useDefault": False,
+                "overrides": [{"method": "popup", "minutes": m} for m in valid_mins],
+            }
         response = await self._call("POST", _CALENDAR, json=body)
         if response.status_code == 409:
             return False

@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from vuzol.assistant.google import GoogleAccount, GoogleError
+from vuzol.assistant.schemas import NewEvent
 
 pytestmark = pytest.mark.anyio
 
@@ -129,3 +130,98 @@ async def test_a_revoked_login_is_a_google_error(tmp_path):
     )
     with pytest.raises(GoogleError, match="google_refresh_400"):
         await google.events(date(2026, 1, 1), date(2026, 1, 1))
+
+
+def capture(tmp_path: Path) -> tuple[GoogleAccount, list[dict]]:
+    bodies: list[dict] = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    google, _ = account(tmp_path, handler)
+    return google, bodies
+
+
+async def test_birthday_is_yearly_all_day_private_and_has_no_location(tmp_path):
+    google, bodies = capture(tmp_path)
+    await google.add_event(
+        "b0",
+        title="ДР Маши",
+        start=date(2026, 5, 3),
+        event_type="birthday",
+        location="Amsterdam",
+        description="Подарок",
+        reminders_minutes=[10080],
+    )
+    (body,) = bodies
+    assert body["eventType"] == "birthday"
+    assert body["birthdayProperties"] == {"type": "birthday"}
+    assert body["start"] == {"date": "2026-05-03"}
+    assert body["end"] == {"date": "2026-05-04"}
+    assert body["recurrence"] == ["RRULE:FREQ=YEARLY"]
+    assert body["transparency"] == "transparent"
+    assert body["visibility"] == "private"
+    assert body["description"] == "Подарок"
+    assert "location" not in body
+    assert body["reminders"]["overrides"] == [{"method": "popup", "minutes": 10080}]
+
+
+async def test_all_day_event_uses_dates_and_fixes_a_bad_end(tmp_path):
+    google, bodies = capture(tmp_path)
+    await google.add_event("d0", title="Отпуск", start=date(2026, 7, 1), end=date(2026, 7, 1))
+    await google.add_event(
+        "d1",
+        title="Конференция",
+        start=datetime(2026, 7, 1, 9, tzinfo=UTC),
+        end=date(2026, 7, 4),
+        all_day=True,
+        location="Berlin",
+    )
+    assert bodies[0]["start"] == {"date": "2026-07-01"}
+    assert bodies[0]["end"] == {"date": "2026-07-02"}
+    assert bodies[1]["end"] == {"date": "2026-07-04"}
+    assert bodies[1]["location"] == "Berlin"
+    assert "reminders" not in bodies[0]
+    assert "recurrence" not in bodies[0]
+
+
+async def test_timed_event_has_timezone_recurrence_and_reminder_overrides(tmp_path):
+    google, bodies = capture(tmp_path)
+    start = datetime(2026, 11, 24, 9, tzinfo=UTC)
+    await google.add_event(
+        "t0",
+        title="Созвон",
+        start=start,
+        recurrence=[" RRULE:FREQ=WEEKLY ", "RRULE:FREQ=WEEKLY", "junk", ""],
+        reminders_minutes=[10, 10, -5, 50000, 1440],
+    )
+    (body,) = bodies
+    assert body["start"] == {"dateTime": start.isoformat(), "timeZone": "Europe/Amsterdam"}
+    assert body["end"]["dateTime"] == "2026-11-24T10:00:00+00:00"
+    assert body["recurrence"] == ["RRULE:FREQ=WEEKLY"]
+    assert body["reminders"] == {
+        "useDefault": False,
+        "overrides": [
+            {"method": "popup", "minutes": 10},
+            {"method": "popup", "minutes": 1440},
+        ],
+    }
+
+
+def test_new_event_accepts_date_or_datetime_and_filters_reminders():
+    day = NewEvent.model_validate({"title": "ДР", "start": "2026-05-03", "event_type": "birthday"})
+    assert day.start == date(2026, 5, 3)
+    assert not isinstance(day.start, datetime)
+    timed = NewEvent.model_validate(
+        {
+            "title": "Созвон",
+            "start": "2026-11-24T10:00:00+01:00",
+            "reminders_minutes": [60, 60, -1, 99999, 0, 5, 10, 20],
+        }
+    )
+    assert isinstance(timed.start, datetime)
+    assert timed.reminders_minutes == [60, 0, 5, 10, 20]
+    assert timed.all_day is False
+    assert timed.event_type == "default"
+    assert timed.recurrence == []

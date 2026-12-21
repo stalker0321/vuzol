@@ -316,6 +316,7 @@ class AssistantWorker:
                 select(AssistantEntry.id).where(
                     AssistantEntry.chat_id == entry.chat_id,
                     AssistantEntry.message_thread_id == entry.message_thread_id,
+                    AssistantEntry.role == "owner",
                     AssistantEntry.created_at > entry.created_at,
                 )
             )
@@ -446,6 +447,10 @@ class AssistantWorker:
             (i for i, item in enumerate(history) if item.role == "assistant"), default=-1
         )
         earlier, latest = history[: last_reply + 1], history[last_reply + 1 :]
+        if not any(item.id == entry.id for item in latest):
+            # Saved before the reply to an earlier message: this one is still unanswered.
+            earlier = [item for item in history if item.id != entry.id]
+            latest = [entry]
         earlier = earlier[-self._settings.history_turns :] if self._settings.history_turns else []
         context: dict[str, Any] = {
             "projects": projects,
@@ -992,18 +997,37 @@ class AssistantWorker:
 
     async def _add_event(self, event_id: str, event: NewEvent) -> str:
         assert self._google is not None
+        end_value = event.end
+        if (
+            end_value is None
+            and isinstance(event.start, datetime)
+            and not event.all_day
+            and event.event_type != "birthday"
+        ):
+            end_value = event.start + timedelta(hours=1)
         try:
             await self._google.add_event(
                 event_id,
                 title=event.title,
                 start=event.start,
-                end=event.end or event.start + timedelta(hours=1),
+                end=end_value,
                 location=event.location,
                 description=event.description,
+                all_day=event.all_day,
+                event_type=event.event_type,
+                recurrence=event.recurrence,
+                reminders_minutes=event.reminders_minutes,
             )
         except GoogleError:
             return f"⚠️ Не получилось добавить в календарь: {event.title}"
-        when = event.start.astimezone(self._tz()).strftime("%d.%m %H:%M")
+        if event.event_type == "birthday":
+            day = event.start.date() if isinstance(event.start, datetime) else event.start
+            return f"🎂 Добавил день рождения {day.strftime('%d.%m')}: {event.title}"
+        if event.all_day or not isinstance(event.start, datetime):
+            day = event.start.date() if isinstance(event.start, datetime) else event.start
+            when = day.strftime("%d.%m")
+        else:
+            when = event.start.astimezone(self._tz()).strftime("%d.%m %H:%M")
         return f"📅 Добавил в календарь {when}: {event.title}"
 
     def _tz(self) -> ZoneInfo:

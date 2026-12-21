@@ -515,6 +515,38 @@ async def test_each_voice_is_heard_and_echoed_before_the_answer(postgres_dsn):
         ]
 
 
+async def test_a_voice_sent_while_the_first_turn_thinks_still_gets_its_own_answer(postgres_dsn):
+    async with _factory(postgres_dsn) as factory:
+        await admit(factory, voice(1))
+
+        class Interrupted(FakeModel):
+            async def ask(self, output, *, system, user, images=()):
+                if not self.calls:
+                    await admit(factory, voice(2))  # arrives while turn 1 is thinking
+                return await super().ask(output, system=system, user=user, images=images)
+
+        model = Interrupted(Turn(reply="Ответ на первое."), Turn(reply="Ответ на второе."))
+        worker, telegram, _ = worker_for(factory, model)
+
+        async def download(file_id):
+            return file_id.encode()
+
+        async def transcribe(content, mime):
+            return {"v1": "первая часть", "v2": "вторая часть"}[content.decode()]
+
+        worker._download, worker._transcribe = download, transcribe
+        await drain(worker)
+        assert len(model.calls) == 2
+        assert model.calls[0]["latest_owner_message"] == "первая часть"
+        assert model.calls[1]["latest_owner_message"] == "вторая часть"
+        assert [e["text"] for e in model.calls[1]["conversation"]][-2:] == [
+            "первая часть",
+            "Ответ на первое.",
+        ]
+        replies = [s["html"] for s in telegram.sent if s["html"].startswith("Ответ")]
+        assert replies == ["Ответ на первое.", "Ответ на второе."]
+
+
 async def test_an_overview_question_sees_each_projects_queue_and_recent_goals(postgres_dsn):
     """Owner 2026-11-23: a project overview needs more than the live goal."""
 

@@ -23,11 +23,50 @@ from urllib.parse import urlsplit
 MAX_HEADER_BYTES = 8192
 MAX_BRIDGE_BODY_BYTES = 4 * 1024 * 1024
 MAX_DNS_RESULTS = 16
+MAX_UPSTREAM_HEADERS = 16
 _LOCAL_BRIDGE_HOSTS = frozenset({"vuzol-proxy", "127.0.0.1", "localhost"})
+_PROHIBITED_UPSTREAM_HEADERS = frozenset(
+    {
+        "host",
+        "authorization",
+        "content-length",
+        "content-type",
+        "connection",
+        "transfer-encoding",
+        "accept-encoding",
+        "accept",
+    }
+)
 
 
 class ConnectProxyError(RuntimeError):
     """A request or runtime condition violated the closed proxy contract."""
+
+
+def _parse_upstream_headers(raw: object) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict) or len(raw) > MAX_UPSTREAM_HEADERS:
+        raise ConnectProxyError("proxy llm_bridge upstream_headers is invalid")
+    parsed: list[tuple[str, str]] = []
+    for key, value in raw.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or len(key) > 64
+            or not all(c.isascii() and (c.isalnum() or c == "-") for c in key)
+            or key.lower() in _PROHIBITED_UPSTREAM_HEADERS
+        ):
+            raise ConnectProxyError("proxy llm_bridge upstream_headers key is invalid")
+        if (
+            not isinstance(value, str)
+            or not value
+            or len(value) > 256
+            or not all(32 <= ord(c) <= 126 for c in value)
+        ):
+            raise ConnectProxyError("proxy llm_bridge upstream_headers value is invalid")
+        parsed.append((key, value))
+    return tuple(parsed)
 
 
 @dataclass(frozen=True)
@@ -41,10 +80,11 @@ class LlmBridgeConfig:
     max_concurrency: int
     max_requests: int
     request_timeout_seconds: float
+    upstream_headers: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_raw(cls, raw: object) -> LlmBridgeConfig:
-        expected = {
+        required = {
             "token",
             "upstream_host",
             "upstream_port",
@@ -55,7 +95,9 @@ class LlmBridgeConfig:
             "max_requests",
             "request_timeout_seconds",
         }
-        if not isinstance(raw, dict) or set(raw) != expected:
+        if not isinstance(raw, dict) or not (
+            required <= set(raw) <= (required | {"upstream_headers"})
+        ):
             raise ConnectProxyError("proxy llm_bridge has an unexpected shape")
         token = raw["token"]
         upstream_host = raw["upstream_host"]
@@ -89,6 +131,7 @@ class LlmBridgeConfig:
             max_concurrency=_bounded_integer(raw, "max_concurrency", 1, 64),
             max_requests=_bounded_integer(raw, "max_requests", 1, 100_000),
             request_timeout_seconds=_bounded_number(raw, "request_timeout_seconds", 1, 600),
+            upstream_headers=_parse_upstream_headers(raw.get("upstream_headers")),
         )
 
 
@@ -454,6 +497,8 @@ async def _handle_bridge_request(
                 "Accept-Encoding: identity",
                 "Connection: close",
             ]
+            for name, value in bridge.upstream_headers:
+                req_lines.append(f"{name}: {value}")
             if method == "POST":
                 req_lines.append("Content-Type: application/json")
                 req_lines.append(f"Content-Length: {len(body_bytes)}")

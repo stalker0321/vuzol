@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -95,7 +96,7 @@ def build_batch_bridge_spec(
     ephemeral_token = secrets.token_hex(32)
     bounded_concurrency = max(1, min(int(max_concurrency), 64))
     bounded_requests = max(1, min(int(max_requests), 100_000))
-    proxy_config = {
+    proxy_config: dict[str, Any] = {
         "token": ephemeral_token,
         "upstream_host": hostname,
         "upstream_port": 443,
@@ -106,6 +107,12 @@ def build_batch_bridge_spec(
         "max_requests": bounded_requests,
         "request_timeout_seconds": float(request_timeout_seconds),
     }
+    if hostname == "opencode.ai":
+        # OpenCode Go refuses requests without a per-conversation routing id.
+        proxy_config["upstream_headers"] = {
+            "x-opencode-session": str(uuid.uuid4()),
+            "x-opencode-client": "vuzol",
+        }
     sandbox_env = {
         "VUZOL_BATCH_BASE_URL": "http://vuzol-proxy:8888/v1",
         "VUZOL_BATCH_API_KEY": ephemeral_token,

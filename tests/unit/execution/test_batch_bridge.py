@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import ssl
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -99,6 +100,35 @@ def test_connect_proxy_policy_loads_with_and_without_bridge(tmp_path: Path) -> N
     assert loaded2.llm_bridge is not None
     assert loaded2.llm_bridge.allowed_models == frozenset({"deepseek-v4.1-flash"})
     assert loaded2.llm_bridge.max_concurrency == 16
+    assert loaded2.llm_bridge.upstream_headers == ()
+
+    p_headers = tmp_path / "bridge_headers.json"
+    with_headers = json.loads(p2.read_text(encoding="utf-8"))
+    with_headers["llm_bridge"]["upstream_headers"] = {
+        "x-opencode-session": "ses-123",
+        "x-opencode-client": "vuzol",
+    }
+    p_headers.write_text(json.dumps(with_headers), encoding="utf-8")
+    loaded_headers = ConnectProxyPolicy.load(p_headers)
+    assert loaded_headers.llm_bridge is not None
+    assert loaded_headers.llm_bridge.upstream_headers == (
+        ("x-opencode-session", "ses-123"),
+        ("x-opencode-client", "vuzol"),
+    )
+
+    for bad_headers in (
+        {"Authorization": "Bearer evil"},
+        {"Host": "evil.example"},
+        {"x-good": "val\r\nEvil: 1"},
+        {"x-good": "не-ascii"},
+        {"x good": "space-in-name"},
+    ):
+        p_bad_hdr = tmp_path / "bad_hdr.json"
+        bad_hdr = json.loads(p2.read_text(encoding="utf-8"))
+        bad_hdr["llm_bridge"]["upstream_headers"] = bad_headers
+        p_bad_hdr.write_text(json.dumps(bad_hdr), encoding="utf-8")
+        with pytest.raises(ConnectProxyError):
+            ConnectProxyPolicy.load(p_bad_hdr)
 
     p_bad = tmp_path / "bad.json"
     bad = json.loads(p2.read_text(encoding="utf-8"))
@@ -178,6 +208,8 @@ def test_build_batch_bridge_spec_pi_and_openai_compatible(
     assert pi_spec.proxy_config["upstream_host"] == "opencode.ai"
     assert pi_spec.proxy_config["upstream_path_prefix"] == "/inference/go/openai/v1"
     assert pi_spec.proxy_config["upstream_api_key"] == "sk-go-test"
+    assert pi_spec.proxy_config["upstream_headers"]["x-opencode-client"] == "vuzol"
+    assert str(uuid.UUID(pi_spec.proxy_config["upstream_headers"]["x-opencode-session"]))
     assert pi_spec.sandbox_env["VUZOL_BATCH_BASE_URL"] == "http://vuzol-proxy:8888/v1"
     assert pi_spec.sandbox_env["VUZOL_BATCH_API_KEY"] == pi_spec.proxy_config["token"]
     assert pi_spec.sandbox_env["VUZOL_BATCH_MODEL"] == "deepseek-v4.1-flash"
@@ -187,6 +219,7 @@ def test_build_batch_bridge_spec_pi_and_openai_compatible(
     assert api_spec.allowed_hosts == ("api.deepseek.com",)
     assert api_spec.proxy_config["upstream_path_prefix"] == "/v1"
     assert api_spec.proxy_config["upstream_api_key"] == "sk-ds-test"
+    assert "upstream_headers" not in api_spec.proxy_config
 
     denied_resolver = ScopedSecretResolver(access_policy={}, secret_file_root=tmp_path)
     with pytest.raises(SecretResolutionError):
@@ -220,6 +253,10 @@ async def test_connect_proxy_bridge_auth_model_limit_and_relay(tmp_path: Path) -
                     "max_concurrency": 4,
                     "max_requests": 2,
                     "request_timeout_seconds": 10,
+                    "upstream_headers": {
+                        "x-opencode-session": "ses-test-123",
+                        "x-opencode-client": "vuzol",
+                    },
                 },
             }
         ),
@@ -232,6 +269,8 @@ async def test_connect_proxy_bridge_auth_model_limit_and_relay(tmp_path: Path) -
         head = await reader.readuntil(b"\r\n\r\n")
         assert b"POST /inference/go/openai/v1/chat/completions HTTP/1.1" in head
         assert b"Authorization: Bearer real-upstream-key" in head
+        assert b"x-opencode-session: ses-test-123" in head
+        assert b"x-opencode-client: vuzol" in head
         resp = b'{"id":"1","choices":[]}'
         writer.write(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"

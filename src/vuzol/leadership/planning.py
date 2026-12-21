@@ -59,7 +59,7 @@ from vuzol.storage.models import (
 from vuzol.storage.types import USER_TERMINAL_TASK_STATUSES, DeliveryStatus, WorkPackageStatus
 from vuzol.storage.unit_of_work import UnitOfWork
 
-PROMPT_REVISION = "project-planner.v7"
+PROMPT_REVISION = "project-planner.v8"
 PLAN_EVENTS = {"plan_requested", "plan_ready", "plan_failed", "planning_requested"}
 
 
@@ -352,9 +352,15 @@ async def generate_plan(
             {
                 "reason": reason,
                 "profile_id": profile.id,
+                "profile_label": planner_label(profile),
                 **({"retry_at": retry_at.isoformat()} if retry_at else {}),
             },
         )
+
+
+def planner_label(profile: ProviderProfileConfig) -> str:
+    """A short owner-facing model name for the switch button and quota notices."""
+    return "DeepSeek" if profile.model.lower().startswith("deepseek") else profile.model
 
 
 def parse_plan_response(
@@ -572,7 +578,15 @@ def planner_request(
         "Remote nodes support only pi worker profiles; leave these override fields null otherwise. "
         "data_inputs lists real project input files already mounted read-only at "
         "/data/inputs/<name> in the sandbox (with inspected structure/previews); plan to use "
-        "them directly instead of assuming synthetic-only data."
+        "them directly instead of assuming synthetic-only data. "
+        "Persistent deliverables and data outside git (SQLite databases, JSONL checkpoints, "
+        "datasets, large generated exports and reports) must be written by workers to "
+        "/data/outputs, which persists across tasks and nodes, including remote nodes like gcp; "
+        "never plan to keep them in the gitignored data/ directory of the temporary worktree. "
+        "Worker sandboxes have no open internet access: never plan a pip install during "
+        "execution. Workers use the standard library or installed packages, or the item "
+        "declares external packages in requirements.txt or pyproject.toml so dependency "
+        "provisioning installs them before execution."
     )
     input_tokens = (
         len(json.dumps(data).encode())

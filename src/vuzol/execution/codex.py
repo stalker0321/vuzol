@@ -28,6 +28,7 @@ from vuzol.execution.diagnostics import (
     summarize_cli_process,
 )
 from vuzol.execution.domain import (
+    OUTPUTS_MOUNT_PURPOSE,
     MountMode,
     ProcessEnvelope,
     SandboxMount,
@@ -309,16 +310,33 @@ class ExecutionEnvelopeFactory:
                     purpose="provider-state",
                 )
             )
-            data_inputs = self._settings.execution.data_root / worktree.project_id / "inputs"
-            if data_inputs.is_dir() and any(data_inputs.iterdir()):
-                mounts.append(
-                    SandboxMount(
-                        source=data_inputs.resolve(strict=True),
-                        target=Path("/data/inputs"),
-                        mode=MountMode.READ_ONLY,
-                        purpose="project-data-inputs",
+            data_root = self._settings.execution.data_root
+            if isinstance(data_root, Path):
+                data_inputs = data_root / worktree.project_id / "inputs"
+                if data_inputs.is_dir() and any(data_inputs.iterdir()):
+                    mounts.append(
+                        SandboxMount(
+                            source=data_inputs.resolve(strict=True),
+                            target=Path("/data/inputs"),
+                            mode=MountMode.READ_ONLY,
+                            purpose="project-data-inputs",
+                        )
                     )
-                )
+                if step.step_type not in {"execute_agent", "review"}:
+                    # Persists across tasks and nodes; read-only sandboxes never get it.
+                    data_outputs = data_root / worktree.project_id / "outputs"
+                    data_outputs.mkdir(parents=True, exist_ok=True)
+                    # The sandbox identity is unmapped on the host and the executor must not
+                    # grant per-file ACLs here, so the leaf is open; its parent stays 0750.
+                    data_outputs.chmod(0o777)
+                    mounts.append(
+                        SandboxMount(
+                            source=data_outputs.resolve(strict=True),
+                            target=Path("/data/outputs"),
+                            mode=MountMode.READ_WRITE,
+                            purpose=OUTPUTS_MOUNT_PURPOSE,
+                        )
+                    )
             spec = SandboxSpec(
                 image=sandbox.image,
                 uid=sandbox.uid,

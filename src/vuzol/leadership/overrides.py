@@ -19,8 +19,11 @@ _WORKER_SHORTHANDS: dict[str, tuple[str | None, tuple[str, ...]]] = {
     "соннет": ("claude", ("sonnet",)),
     "neon": ("agy", ("neon",)),
     "неон": ("agy", ("neon",)),
-    "hydrogen": ("agy", ("hydrogen",)),
-    "гидроген": ("agy", ("hydrogen",)),
+    "helium": ("agy", ("helium",)),
+    "гелий": ("agy", ("helium",)),
+    # Legacy aliases keep resolving, now to Helium.
+    "hydrogen": ("agy", ("helium",)),
+    "гидроген": ("agy", ("helium",)),
     "deepseek": ("pi", ("deepseek",)),
     "дипсик": ("pi", ("deepseek",)),
     "pi": ("pi", ("deepseek",)),

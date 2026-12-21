@@ -5,7 +5,8 @@ this host; a node is only Docker. Mount sources do not exist there, so each one 
 copied into a node volume before the run and the volume replaces the bind mount.
 The files belong to sandbox identities, so local Docker reads them and root in the
 node's user namespace unpacks them, which keeps numeric owners. Writable mounts
-come back only after normal exit, through a fresh local sibling directory.
+come back only after normal exit, through a fresh local sibling directory; the
+project outputs also come back after a failed run, so partial checkpoints survive.
 """
 
 from __future__ import annotations
@@ -20,7 +21,12 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from vuzol.execution.domain import MountMode, ProcessEnvelope, TurnProcessBinding
+from vuzol.execution.domain import (
+    OUTPUTS_MOUNT_PURPOSE,
+    MountMode,
+    ProcessEnvelope,
+    TurnProcessBinding,
+)
 from vuzol.execution.journal import ExecutionJournal
 from vuzol.execution.proxy_service import (
     POLICY_CONTAINER_PATH,
@@ -35,9 +41,11 @@ from vuzol.execution.sandbox import (
     docker_run_argv,
     drain_runtime_cleanup,
 )
+from vuzol.observability import get_logger
 from vuzol.providers.ports import CodexProcessResult
 from vuzol.workflows.ports import CancellationContext
 
+_LOG = get_logger(__name__)
 STAGE_LABEL = "vuzol.node-stage"
 STAGE_TIMEOUT_SECONDS = 120
 COPY_BACK_TIMEOUT_SECONDS = 600
@@ -394,10 +402,18 @@ class NodeDockerRuntime(RootlessDockerRuntime):
         name = envelope.container_name
         if self._writable_worktree_only and any(
             mount.mode is MountMode.READ_WRITE
-            and (mount.target != Path("/workspace") or mount.purpose != "task-worktree")
+            and not (
+                (mount.target == Path("/workspace") and mount.purpose == "task-worktree")
+                or (
+                    mount.target == Path("/data/outputs")
+                    and mount.purpose == OUTPUTS_MOUNT_PURPOSE
+                )
+            )
             for mount in envelope.sandbox.mounts
         ):
-            raise SandboxError("node coding permits only the task worktree to be writable")
+            raise SandboxError(
+                "node coding permits only the task worktree and project outputs to be writable"
+            )
         try:
             staged: dict[int, tuple[str, str | None]] = {}
             for index, mount in enumerate(envelope.sandbox.mounts):
@@ -408,28 +424,58 @@ class NodeDockerRuntime(RootlessDockerRuntime):
                     await self._volumes.copy(mount.source, volume, envelope.sandbox.image),
                 )
             self._staged[name] = staged
-            result = await super().run(envelope, cancellation)
+            try:
+                result = await super().run(envelope, cancellation)
+            except SandboxError:
+                # Partial checkpoints in the outputs must survive a failed or timed-out
+                # run; the worktree of such a run is deliberately discarded.
+                if not cancellation.requested:
+                    await self._save_outputs(envelope, staged, cancellation)
+                raise
             if cancellation.requested:
                 raise SandboxError("node copy-back cancelled")
-            for index, mount in enumerate(envelope.sandbox.mounts):
-                if mount.mode is MountMode.READ_WRITE:
-                    protected = tuple(
-                        other.target.relative_to(mount.target)
-                        for other in envelope.sandbox.mounts
-                        if mount.target in other.target.parents
-                    )
-                    await self._volumes.copy_back(
-                        mount.source,
-                        staged[index][0],
-                        envelope.sandbox.image,
-                        protected=protected,
-                        max_bytes=self._max_copy_back_bytes,
-                        cancellation=cancellation,
-                    )
+            await self._copy_back(envelope, staged, cancellation)
             return result
         finally:
             self._staged.pop(name, None)
             await self._remove_volumes(envelope)
+
+    async def _copy_back(
+        self,
+        envelope: ProcessEnvelope,
+        staged: dict[int, tuple[str, str | None]],
+        cancellation: CancellationContext,
+        *,
+        purpose: str | None = None,
+    ) -> None:
+        for index, mount in enumerate(envelope.sandbox.mounts):
+            if mount.mode is not MountMode.READ_WRITE or purpose not in (None, mount.purpose):
+                continue
+            protected = tuple(
+                other.target.relative_to(mount.target)
+                for other in envelope.sandbox.mounts
+                if mount.target in other.target.parents
+            )
+            await self._volumes.copy_back(
+                mount.source,
+                staged[index][0],
+                envelope.sandbox.image,
+                protected=protected,
+                max_bytes=self._max_copy_back_bytes,
+                cancellation=cancellation,
+            )
+
+    async def _save_outputs(
+        self,
+        envelope: ProcessEnvelope,
+        staged: dict[int, tuple[str, str | None]],
+        cancellation: CancellationContext,
+    ) -> None:
+        """Best-effort outputs copy-back after a failed run; never masks that failure."""
+        try:
+            await self._copy_back(envelope, staged, cancellation, purpose=OUTPUTS_MOUNT_PURPOSE)
+        except SandboxError:
+            _LOG.warning("project outputs copy-back failed after a failed run", exc_info=True)
 
     async def cleanup(self, envelope: ProcessEnvelope) -> None:
         await super().cleanup(envelope)

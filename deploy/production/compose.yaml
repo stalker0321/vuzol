@@ -25,11 +25,13 @@ x-roles: &roles
   VUZOL_CHAT__RICH_MESSAGES: "true"
   VUZOL_CHAT__MEMORY_ENABLED: "true"
   VUZOL_EXECUTION__REVIEWER_PROFILE_ID: claude-a-sonnet
+  VUZOL_EXECUTION__REVIEWER_FALLBACK_PROFILE_IDS: ${VUZOL_EXECUTION__REVIEWER_FALLBACK_PROFILE_IDS:-["agy-a-helium","pi-opencode-go-a"]}
   VUZOL_INTERPRETATION__AUTOMATIC_EXECUTION_ENABLED: "false"
   # Every process must agree on the lead switch; the interpreter checks it too.
   VUZOL_PROJECT_LEAD__ENABLED: "true"
   VUZOL_PROJECT_LEAD__PROFILE_ID: pi-opencode-go-a
   VUZOL_PROJECT_LEAD__REVIEWER_PROFILE_ID: claude-a-sonnet
+  VUZOL_PROJECT_LEAD__PLANNER_FALLBACK_PROFILE_IDS: ${VUZOL_PROJECT_LEAD__PLANNER_FALLBACK_PROFILE_IDS:-["agy-a-neon","pi-opencode-go-a"]}
   VUZOL_PROJECT_LEAD__INFERENCE_TIMEOUT_SECONDS: "180"
   # Owner 2026-12-18: subscription CLIs report notional API cost; cap at $20 per goal.
   VUZOL_PROJECT_LEAD__DEFAULT_GOAL_MAX_COST: "20.0"

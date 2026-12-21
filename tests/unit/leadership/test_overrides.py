@@ -100,7 +100,7 @@ def _profiles(state_root: Path) -> tuple[ProviderProfileConfig, ...]:
         _cli_profile("claude-a-opus-medium", "claude", "claude-opus-5.5", state_root=state_root),
         _cli_profile("claude-a-sonnet", "claude", "claude-sonnet-4.5", state_root=state_root),
         _cli_profile("agy-a-neon", "agy", "neon", state_root=state_root),
-        _cli_profile("agy-a-hydrogen", "agy", "hydrogen", state_root=state_root),
+        _cli_profile("agy-a-helium", "agy", "helium", state_root=state_root),
         _cli_profile("pi-opencode-go-a", "pi", "deepseek-v4.1-flash", state_root=state_root),
         _api_profile("inbox-flash-a", "deepseek-v4.1-flash"),
     )
@@ -123,7 +123,11 @@ def test_worker_and_batch_shorthand_resolution(tmp_path: Path) -> None:
     assert resolve_worker_profile("опус", profiles) == "claude-a-opus-medium"
     assert resolve_worker_profile("opus", profiles) == "claude-a-opus-medium"
     assert resolve_worker_profile("неон", profiles) == "agy-a-neon"
-    assert resolve_worker_profile("hydrogen", profiles) == "agy-a-hydrogen"
+    assert resolve_worker_profile("helium", profiles) == "agy-a-helium"
+    assert resolve_worker_profile("гелий", profiles) == "agy-a-helium"
+    # Legacy aliases keep working and now resolve to Helium.
+    assert resolve_worker_profile("hydrogen", profiles) == "agy-a-helium"
+    assert resolve_worker_profile("гидроген", profiles) == "agy-a-helium"
     assert resolve_worker_profile("дипсик", profiles) == "pi-opencode-go-a"
 
     assert resolve_batch_profile("дипсик", profiles) == "pi-opencode-go-a"

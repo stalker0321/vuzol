@@ -37,7 +37,8 @@ _TRUSTED_PUBLIC_HOSTS = frozenset(
 )
 
 _WORKER_KEYWORD_RE = re.compile(
-    r"(opus|опус|sonnet|соннет|neon|неон|hydrogen|гидроген|deepseek|дипсик|"
+    r"(opus|опус|sonnet|соннет|neon|неон|helium|гели(?:й|я|ю|ем|е)|"  # noqa: RUF001
+    r"hydrogen|гидроген|deepseek|дипсик|"
     r"muse|мьюз|mimo|мимо|codex|кодекс|\bsol\b|\bсол\b|дешев|модел|воркер|"  # noqa: RUF001
     r"claude-a|agy-a|pi-opencode)",
     re.IGNORECASE,
@@ -187,7 +188,8 @@ async def classify_override_authorization(
             "type": "choice",
             "instructions": (
                 base_rules
-                + " Did the owner ask for a specific worker model (e.g. opus, sonnet, neon)?"
+                + " Did the owner ask for a specific worker model "
+                "(e.g. opus, sonnet, neon, helium)?"
             ),
             "criteria": yes_no_criteria,
         },

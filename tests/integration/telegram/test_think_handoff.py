@@ -259,7 +259,7 @@ async def test_handoff_delivered_and_pressed_once(env, thinking, long):
         assert (await session.scalar(select(TopicMapping))).conversation_mode == "lead"
     await drain(env)
     assert client.edited_keyboards[-1] == ((("✅ Передано лиду", f"v2:th:{assistant_id.hex}"),),)
-    assert any("Задача из обсуждения:" in m[2] for m in client.sent)
+    assert any("Задача из обсуждения" in m[2] for m in client.sent)
     # A subsequent owner message enters the same lead conversation.
     assert (
         await TelegramIngressService(runtime, factory).accept_message(

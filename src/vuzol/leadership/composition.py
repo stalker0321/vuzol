@@ -52,6 +52,7 @@ _FALLBACK_PLANNER_REASONS = frozenset(
         "planner_rate_limited",
         "planner_timeout",
         "planner_authentication",
+        "planner_quota_exhausted",
     }
 )
 
@@ -453,7 +454,7 @@ class _TurnModels:
 
     async def decide(self, snapshot: LeadSnapshot) -> LeadDecision:
         if (snapshot.result_context.get("event") or {}).get("wakeup_kind") == "plan_requested":
-            from vuzol.leadership.planning import generate_plan, outcome_decision
+            from vuzol.leadership.planning import generate_plan, outcome_decision, planner_label
             from vuzol.providers.jev_classifier import resolve_jev_credential
 
             jev_credential, jev_endpoint = resolve_jev_credential(self._profiles, self._settings)
@@ -580,8 +581,3 @@ class _TurnModels:
             limits=self._settings.limits,
             timeout_seconds=self._settings.project_lead.inference_timeout_seconds,
         ).verify(goal_id, claim=claim)
-
-
-def planner_label(profile: ProviderProfileConfig) -> str:
-    """A short owner-facing model name for the switch button."""
-    return "DeepSeek" if profile.model.lower().startswith("deepseek") else profile.model

@@ -7,6 +7,7 @@ import json
 import uuid
 from decimal import Decimal
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -856,3 +857,158 @@ def test_report_review_uses_report_instructions_and_hash_checked_context() -> No
     assert "independent report reviewer" in bundle["instruction"]
     assert "Do not require a code diff" in bundle["instruction"]
     assert request.context[0] == context[0]
+
+
+def _fallback_setup(
+    primary_effect: object, *, fallback_ids: tuple[str, ...] = ("reviewer-b",)
+) -> tuple[IndependentModelReviewer, dict[str, MagicMock]]:
+    profiles = {
+        profile_id: _api_profile(profile_id=profile_id, roles={ProviderRole.REVIEWER})
+        for profile_id in ("reviewer-a", "reviewer-b")
+    }
+    registries = MagicMock()
+    registries.profiles.items.return_value = tuple(profiles.values())
+    registries.profiles.get.side_effect = lambda profile_id: profiles[profile_id]
+    passed = ProviderResult(
+        status=ProviderResultStatus.SUCCEEDED,
+        structured_output={"verdict": "pass", "summary": "Fine.", "findings": []},
+        usage=NormalizedUsage(duration_ms=1),
+        adapter_version="openai-compatible.v1",
+    )
+    adapters_by_id = {
+        "reviewer-a": MagicMock(execute=AsyncMock(side_effect=primary_effect)),
+        "reviewer-b": MagicMock(execute=AsyncMock(return_value=passed)),
+    }
+    adapters = MagicMock()
+    adapters.get.side_effect = lambda profile_id: adapters_by_id[profile_id]
+    accounting = MagicMock()
+    accounting.reserve = AsyncMock(
+        return_value=ReviewBudgetReservation(
+            id=uuid.uuid4(), cost_units=Decimal("0.001"), quota_units=Decimal("0")
+        )
+    )
+    accounting.reconcile = AsyncMock()
+    accounting.release = AsyncMock()
+    reviewer = IndependentModelReviewer(
+        registries,
+        adapters,
+        accounting,
+        profile_id="reviewer-a",
+        fallback_profile_ids=fallback_ids,
+    )
+    return reviewer, adapters_by_id
+
+
+async def _run_review(reviewer: IndependentModelReviewer) -> Any:
+    return await reviewer.review(
+        task=SimpleNamespace(task_draft={}, original_text="x"),  # type: ignore[arg-type]
+        risk=RiskLevel.PRIVILEGED,
+        inspection=GitInspection(
+            head="b" * 40, branch="task", changed_files=("x.py",), diff=b"+x\n"
+        ),
+        base_commit="a" * 40,
+        result_commit="b" * 40,
+        diff_hash=None,
+        gates=[{"exit_code": 0}],
+        mechanical_findings=(),
+        request_ids=(uuid.uuid4(), uuid.uuid4(), uuid.uuid4()),
+        timeout_seconds=30,
+        cancellation=CancellationContext(),
+        lease=_lease(),
+    )
+
+
+def _failure(category: ProviderErrorCategory) -> ProviderFailure:
+    return ProviderFailure(
+        category, retryable=True, request_sent=False, safe_summary=f"{category.value} failure"
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "category",
+    [
+        ProviderErrorCategory.QUOTA_EXHAUSTED,
+        ProviderErrorCategory.RATE_LIMITED,
+        ProviderErrorCategory.TIMEOUT,
+        ProviderErrorCategory.PROVIDER_UNAVAILABLE,
+        ProviderErrorCategory.AUTHENTICATION,
+    ],
+)
+async def test_reviewer_falls_back_when_the_provider_is_unavailable(
+    category: ProviderErrorCategory,
+) -> None:
+    reviewer, adapters = _fallback_setup(_failure(category))
+    verdict = await _run_review(reviewer)
+    assert verdict.verdict is ReviewVerdictKind.PASSED
+    assert "reviewer-b" in verdict.summary
+    primary = adapters["reviewer-a"].execute.await_args.args[0]
+    fallback = adapters["reviewer-b"].execute.await_args.args[0]
+    # A fallback never reuses the failed attempt's budget row or supervised process.
+    assert fallback.provider_attempt != primary.provider_attempt
+    assert fallback.provider_attempt >= independent_module._CANDIDATE_ATTEMPT_STRIDE
+
+
+@pytest.mark.anyio
+async def test_reviewer_falls_back_when_the_budget_is_exhausted() -> None:
+    reviewer, adapters = _fallback_setup(_failure(ProviderErrorCategory.TIMEOUT))
+    reserve = reviewer._accounting.reserve
+    assert isinstance(reserve, AsyncMock)
+    reserve.side_effect = [
+        independent_module._budget_error(BudgetExceeded("account cap")),
+        ReviewBudgetReservation(id=uuid.uuid4(), cost_units=Decimal(0), quota_units=Decimal(0)),
+    ]
+    verdict = await _run_review(reviewer)
+    assert "reviewer-b" in verdict.summary
+    adapters["reviewer-a"].execute.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_reviewer_does_not_fall_back_on_a_model_verdict() -> None:
+    changes = ProviderResult(
+        status=ProviderResultStatus.SUCCEEDED,
+        structured_output={"verdict": "changes_required", "summary": "Needs work.", "findings": []},
+        usage=NormalizedUsage(duration_ms=1),
+        adapter_version="openai-compatible.v1",
+    )
+    reviewer, adapters = _fallback_setup(None)
+    adapters["reviewer-a"].execute = AsyncMock(return_value=changes)
+    verdict = await _run_review(reviewer)
+    assert verdict.verdict is ReviewVerdictKind.CHANGES_REQUIRED
+    adapters["reviewer-b"].execute.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_reviewer_does_not_fall_back_on_a_permanent_request_failure() -> None:
+    reviewer, adapters = _fallback_setup(_failure(ProviderErrorCategory.PERMANENT_REQUEST))
+    with pytest.raises(IndependentReviewError, match="permanent_request failure"):
+        await _run_review(reviewer)
+    adapters["reviewer-b"].execute.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_reviewer_raises_the_first_error_when_every_candidate_fails() -> None:
+    reviewer, adapters = _fallback_setup(_failure(ProviderErrorCategory.QUOTA_EXHAUSTED))
+    adapters["reviewer-b"].execute = AsyncMock(side_effect=_failure(ProviderErrorCategory.TIMEOUT))
+    with pytest.raises(IndependentReviewError, match="quota_exhausted failure"):
+        await _run_review(reviewer)
+
+
+@pytest.mark.anyio
+async def test_reviewer_without_configured_fallbacks_keeps_failing_closed() -> None:
+    reviewer, adapters = _fallback_setup(
+        _failure(ProviderErrorCategory.QUOTA_EXHAUSTED), fallback_ids=()
+    )
+    with pytest.raises(IndependentReviewError, match="quota_exhausted failure"):
+        await _run_review(reviewer)
+    adapters["reviewer-b"].execute.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_reviewer_fallback_skips_the_primary_and_unknown_profiles() -> None:
+    reviewer, adapters = _fallback_setup(
+        _failure(ProviderErrorCategory.QUOTA_EXHAUSTED), fallback_ids=("reviewer-a", "missing")
+    )
+    with pytest.raises(IndependentReviewError, match="quota_exhausted failure"):
+        await _run_review(reviewer)
+    adapters["reviewer-b"].execute.assert_not_awaited()

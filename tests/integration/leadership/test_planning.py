@@ -146,7 +146,10 @@ async def test_planner_assignment_commit_reads_and_owner_approval(
         assert len(transport.requests) == 1
         request = transport.requests[0]
         assert request.role is ProviderRole.PLANNER
-        assert request.prompt_revision == "project-planner.v7"
+        assert request.prompt_revision == "project-planner.v8"
+        assert "/data/outputs" in request.original_input
+        assert "no open internet access" in request.original_input
+        assert "requirements.txt" in request.original_input
         # A verify-only item has no diff and used to block the package (prod 2026-10-28).
         assert "including its final check" not in request.original_input
         assert "Every item must change project files" in request.original_input
@@ -465,7 +468,7 @@ async def test_strong_planner_receives_both_complete_notebooks(postgres_dsn, tmp
         assert result.status == "applied"
         assert await worker.process_one()
         request = transport.requests[0]
-        assert request.prompt_revision == "project-planner.v7"
+        assert request.prompt_revision == "project-planner.v8"
         notes = [*request.task_draft["project_notebook"], *request.task_draft["global_notebook"]]
         assert [(note["id"], note["text"]) for note in notes] == [
             (str(note_id), text) for note_id, text in expected
@@ -479,17 +482,17 @@ async def test_strong_planner_receives_both_complete_notebooks(postgres_dsn, tmp
 
 
 class _Limited(_Transport):
-    """The strong planner hits its subscription limit once, then works again."""
+    """Each listed planner hits its subscription limit once, then works again."""
 
-    def __init__(self, *args, retry_at=None, **kwargs):
+    def __init__(self, *args, retry_at=None, limited=("strong-test",), **kwargs):
         super().__init__(*args, **kwargs)
         self.retry_at = retry_at
-        self.limited = True
+        self.limited = set(limited)
 
     async def execute(self, request, profile, cancellation):
         self.requests.append(request)
-        if profile.id == "strong-test" and self.limited:
-            self.limited = False
+        if profile.id in self.limited:
+            self.limited.discard(profile.id)
             raise ProviderFailure(
                 ProviderErrorCategory.QUOTA_EXHAUSTED,
                 retryable=True,
@@ -518,7 +521,7 @@ async def test_planner_quota_waits_for_reset_and_offers_the_fallback(
     from vuzol.leadership.quota_wait import resume_planning
 
     reset = datetime.now(UTC) + timedelta(hours=2)
-    transport = _Limited(plan(), retry_at=reset)
+    transport = _Limited(plan(), retry_at=reset, limited=("strong-test", "fallback-test"))
     async with _factory(postgres_dsn) as factory:
         goal_id, _, _, worker = await setup(
             factory, tmp_path, monkeypatch, transport, fallback=True
@@ -530,9 +533,9 @@ async def test_planner_quota_waits_for_reset_and_offers_the_fallback(
         assert datetime.fromisoformat(condition["retry_at"]) == reset
         assert condition["fallback_profile_id"] == "fallback-test"
         async with factory() as session:
-            # No automatic switch, and the lead is not woken to explain a failure.
+            # Every planner was tried, and the lead is not woken to explain a failure.
             assert await session.scalar(select(PlanRevision)) is None
-            assert {"strong-test"} == set(
+            assert {"strong-test", "fallback-test"} == set(
                 await session.scalars(
                     select(LeadershipInference.profile_id).where(
                         LeadershipInference.phase == "planner"
@@ -551,6 +554,8 @@ async def test_planner_quota_waits_for_reset_and_offers_the_fallback(
                 )
             )
             assert "лимит" in notice.payload["html"]
+            assert "Codex" not in notice.payload["html"]
+            assert "У планировщика" in notice.payload["html"]  # noqa: RUF001
             assert "Переключиться на DeepSeek" in json.dumps(notice.payload, ensure_ascii=False)
         # The owner presses the button: the held request runs on the fallback now.
         async with factory.begin() as session:
@@ -565,12 +570,32 @@ async def test_planner_quota_waits_for_reset_and_offers_the_fallback(
             assert revision is not None and revision.planner_profile == "fallback-test"
 
 
+async def test_planner_quota_falls_back_to_the_next_planner_automatically(
+    postgres_dsn, tmp_path, monkeypatch
+):
+    transport = _Limited(plan())
+    async with _factory(postgres_dsn) as factory:
+        goal_id, _, _, worker = await setup(
+            factory, tmp_path, monkeypatch, transport, fallback=True
+        )
+        assert await worker.process_one()
+        goal, _ = await _quota_wait(factory, goal_id)
+        assert goal.waiting_reason != "planner_quota"
+        async with factory() as session:
+            revision = await session.scalar(select(PlanRevision))
+            assert revision is not None and revision.planner_profile == "fallback-test"
+
+
 async def test_planner_quota_resumes_by_itself_after_the_reset(postgres_dsn, tmp_path, monkeypatch):
     from datetime import UTC, datetime, timedelta
 
     from sqlalchemy import update
 
-    transport = _Limited(plan(), retry_at=datetime.now(UTC) + timedelta(hours=2))
+    transport = _Limited(
+        plan(),
+        retry_at=datetime.now(UTC) + timedelta(hours=2),
+        limited=("strong-test", "fallback-test"),
+    )
     async with _factory(postgres_dsn) as factory:
         goal_id, _, _, worker = await setup(
             factory, tmp_path, monkeypatch, transport, fallback=True

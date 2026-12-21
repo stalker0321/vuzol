@@ -30,7 +30,7 @@ from vuzol.leadership.vocabulary import AddVocabularyPayload, RemoveVocabularyPa
 from vuzol.providers.domain import ProviderRequest, ProviderResultStatus
 from vuzol.providers.ports import ProviderAdapter
 
-PROMPT_REVISION = "project-lead-prompt.v22"
+PROMPT_REVISION = "project-lead-prompt.v23"
 LEDGER_PURPOSE = "project_lead"
 
 
@@ -660,7 +660,11 @@ def _prompt(snapshot: LeadSnapshot) -> str:
         "approved risk is delegated; any other revision waits for the owner again. "
         "Never turn a required approval into a low-risk classification. "
         "Revisions require dispatch stopped and the current task finished; preserve all "
-        "materialized items and their local_id, changing only future work.",
+        "materialized items and their local_id, changing only future work. "
+        "An approved plan is fixed. Never revise_plan because of a transient error, a "
+        "timeout, or a reviewer quota or provider failure: continue or retry the remaining "
+        "items instead. Call revise_plan only when the owner changed the requirements or a "
+        "verified contradiction in the code makes the remaining items impossible or invalid.",
         "Copy task_control.tasks[].accept_spec to accept_result only in waiting_approval. "
         "Review during repair is informational: all checks must finish for the exact commit. "
         "Acceptance permits the applier on the delegated integration branch; goal completion "

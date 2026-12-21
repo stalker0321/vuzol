@@ -430,6 +430,8 @@ class ExecutionSettings(BaseModel):
 
     enabled: bool = False
     reviewer_profile_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]*$")
+    # Tried in order when the reviewer's account, quota, budget or provider is unavailable.
+    reviewer_fallback_profile_ids: tuple[str, ...] = ()
     default_executor_profile_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]*$")
     rootless_docker_socket: Path = Path("/run/user/1000/docker.sock")
     require_preflight: bool = True

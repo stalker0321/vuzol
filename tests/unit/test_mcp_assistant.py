@@ -138,7 +138,7 @@ def test_config_accepts_owner_level_grant() -> None:
             "resource_url": "https://mcp.example.com/mcp",
             "issuer_url": "https://idp.example.com/",
             "jwks_url": "https://idp.example.com/.well-known/jwks.json",
-            "scout_profiles": {"hydrogen": "agy-a-hydrogen"},
+            "scout_profiles": {"helium": "agy-a-helium"},
             "subjects": {
                 "sub": {
                     "user_id": 1,

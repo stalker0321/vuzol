@@ -12,7 +12,7 @@ from vuzol.telegram.formatting import telegram_markdown_html
 
 def test_prompt_distinguishes_refinement_from_separate_work():
     prompt = _prompt(snapshot())
-    assert PROMPT_REVISION == "project-lead-prompt.v22"
+    assert PROMPT_REVISION == "project-lead-prompt.v23"
     assert "If the current request differs from the new message, first amend_goal" not in prompt
     assert "refining the SAME goal" in prompt
     assert "approved/proposed plan, task, result or waiting question" in prompt
@@ -25,6 +25,14 @@ def test_prompt_distinguishes_refinement_from_separate_work():
     assert "never copy a control" in prompt
     assert "queue_task" in prompt
     assert "restart_from_event_id" in prompt
+
+
+def test_prompt_keeps_an_approved_plan_fixed_on_transient_failures():
+    prompt = _prompt(snapshot())
+    assert "An approved plan is fixed" in prompt
+    assert "Never revise_plan because of a transient error" in prompt
+    assert "reviewer quota or provider failure" in prompt
+    assert "owner changed the requirements" in prompt
 
 
 @pytest.mark.parametrize("source", [None, str(uuid.uuid4())])

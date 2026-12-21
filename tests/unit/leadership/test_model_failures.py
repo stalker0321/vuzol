@@ -227,12 +227,51 @@ async def test_exhaustion_asks_owner_once_after_three_deferred_retries(turns):
 @pytest.mark.anyio
 @pytest.mark.parametrize("category", ["provider_unavailable", "rate_limited", "timeout"])
 @pytest.mark.parametrize("definitive,retryable", [(True, True), (False, True), (True, False)])
-async def test_only_safe_transient_failures_are_retried(turns, category, definitive, retryable):
+async def test_only_retryable_failures_are_retried(turns, category, definitive, retryable):
     turns.model.decide.side_effect = outage(category, definitive=definitive, retryable=retryable)
     await turns.run(turns.first)
-    assert bool(turns.pending()) == (definitive and retryable)
-    if not definitive:
+    assert bool(turns.pending()) == retryable
+    if not definitive and not retryable:
         assert turns.goal.waiting_reason == "lead_inference_reconciliation"
+
+
+@pytest.mark.anyio
+async def test_unknown_outcome_is_retried_twice_on_new_wakeups_then_reconciled(turns):
+    turns.model.decide.side_effect = outage("timeout", definitive=False)
+    item = turns.first
+    for attempt, delay in enumerate((30, 120), start=1):
+        before = datetime.now(UTC)
+        await turns.run(item)
+        (retry,) = turns.pending()
+        assert retry.id != item.id
+        assert retry.idempotency_key == f"lead:retry-model:{item.id}"
+        assert retry.payload["model_retry_count"] == attempt
+        assert before + timedelta(seconds=delay) <= retry.available_at
+        assert turns.goal.lifecycle == "active"
+        turns.recovery.assert_not_awaited()
+        item = retry
+    await turns.run(item)
+    assert not turns.pending()
+    assert turns.goal.waiting_reason == "lead_inference_reconciliation"
+    turns.recovery.assert_awaited_once()
+    assert turns.model.decide.await_count == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("lifecycle", ["cancelled", "completed", "paused"])
+async def test_unknown_outcome_is_not_retried_for_a_finished_or_paused_goal(turns, lifecycle):
+    turns.goal.lifecycle = lifecycle
+    turns.model.decide.side_effect = outage("timeout", definitive=False)
+    await turns.run(turns.first)
+    assert not turns.pending()
+
+
+@pytest.mark.anyio
+async def test_reconciliation_without_a_failed_call_is_never_retried(turns):
+    turns.model.decide.side_effect = LeadModelUnavailable("lead_inference_reconciliation")
+    await turns.run(turns.first)
+    assert not turns.pending()
+    assert turns.goal.waiting_reason == "lead_inference_reconciliation"
 
 
 def test_retry_settings_have_bounded_configurable_schedule():

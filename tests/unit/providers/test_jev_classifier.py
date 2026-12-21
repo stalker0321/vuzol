@@ -72,6 +72,10 @@ async def test_override_authorization_uses_defaults_jev_and_fallback() -> None:
     assert auth_kw.allow_batch is True
     assert auth_kw.source == "keyword_fallback"
 
+    for phrase in ("сделай это гелием", "run it on helium", "legacy hydrogen worker"):
+        auth_helium = await classify_override_authorization(phrase, jev_credential=None)
+        assert auth_helium.allow_worker is True, phrase
+
     auth_plain = await classify_override_authorization(
         "почини пагинацию на главной",
         jev_credential=None,

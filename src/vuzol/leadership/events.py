@@ -52,6 +52,24 @@ class EventReceipt:
     reason: str | None = None
 
 
+def _origin_label(origin: RequestOrigin) -> str:
+    return f"{origin.display_name} (MCP)" if origin.channel == "mcp" else origin.display_name
+
+
+def _incoming_heading(origin: RequestOrigin) -> str:
+    if origin.channel == "think":
+        return "💭 **Задача из обсуждения**"
+    if origin.channel == "mcp":
+        return f"✨ **Входящая задача · {_origin_label(origin)}**"
+    return f"📡 **Входящая задача · {_origin_label(origin)}**"
+
+
+def _incoming_notice(heading: str, text: str) -> str:
+    """A bold heading over the quoted text, so outside text cannot pose as the lead."""
+    quoted = "\n".join(f"> {line}".rstrip() for line in text.splitlines())
+    return f"{heading}\n\n{quoted}"
+
+
 async def live_or_draft(
     session: AsyncSession,
     *,
@@ -292,7 +310,13 @@ class ProjectEventService:
                     chat_id=discussion.chat_id,
                     thread_id=discussion.message_thread_id,
                     key=f"lead:queued-incoming:{event_id}",
-                    text=owner_text(f"В очередь (#{place}) от {origin.display_name}:\n{text}"),  # noqa: RUF001
+                    text=owner_text(
+                        _incoming_notice(
+                            f"📥 **В очередь (#{place}) · {_origin_label(origin)}**",  # noqa: RUF001
+                            text,
+                        )
+                    ),
+                    markdown=True,
                 )
             await session.flush()
             return EventReceipt("queued", event_id, live, receipt.id, f"queued_place_{place}")
@@ -379,17 +403,13 @@ class ProjectEventService:
             from vuzol.telegram.projections import enqueue_chat_notice
 
             context = f"\n\n{scope}" if scope and scope != text else ""
-            heading = (
-                "Задача из обсуждения:"
-                if origin.channel == "think"
-                else f"Сообщение от {origin.display_name}:"
-            )
             await enqueue_chat_notice(
                 session,
                 chat_id=discussion.chat_id,
                 thread_id=discussion.message_thread_id,
                 key=f"lead:incoming:{event_id}",
-                text=owner_text(f"{heading}\n{text}{context}"),
+                text=owner_text(_incoming_notice(_incoming_heading(origin), f"{text}{context}")),
+                markdown=True,
             )
         await session.flush()
         return EventReceipt("accepted", event_id, goal.id, receipt.id)

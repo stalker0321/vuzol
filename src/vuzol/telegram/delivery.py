@@ -1325,6 +1325,10 @@ async def _prepare_discussion_reply(
         # Never let model-generated text decide who the actual speaker was.
         label = speaker.label.replace("`", "'")
         reply_text = f"`{label}`\n\n{reply_text}"
+    lead_reply = item.idempotency_key.startswith("lead:reply:")
+    if lead_reply and item.payload.get("conversation_route") is None and stored_parts is None:
+        # Marks the lead's own voice, apart from forwarded tasks; the stored turn is untouched.
+        reply_text = f"🧭 **Лид**\n\n{reply_text}"
     if stored_parts is None:
         parts = telegram_markdown_parts(reply_text)
     else:
@@ -1334,7 +1338,6 @@ async def _prepare_discussion_reply(
     html_body, fallback_body = parts[part_index]
     # Rich posts cannot carry an inline keyboard. Deliver briefs as ordinary
     # messages, placing the authorization button on the last chunk only.
-    lead_reply = item.idempotency_key.startswith("lead:reply:")
     rich_body = (
         (telegram_answer_rich_html(reply_text) if lead_reply else telegram_rich_html(reply_text))
         if rich_messages and part_index == 0 and handoff is None

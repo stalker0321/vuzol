@@ -175,6 +175,7 @@ async def run() -> None:
                 policy_revision=runtime.registries.revision,
                 input_token_limit=settings.limits.provider_call_input_tokens,
                 profile_id=settings.execution.reviewer_profile_id,
+                fallback_profile_ids=settings.execution.reviewer_fallback_profile_ids,
                 session_factory=factory,
             )
         handlers: dict[str, StepHandler] = {

@@ -95,6 +95,25 @@ from vuzol.storage.types import BudgetReservationStatus, StepStatus, WorktreeDel
 from vuzol.workflows.domain import OutcomeKind, StepOutcome
 from vuzol.workflows.ports import CancellationContext, StepExecutionRequest
 
+_SANDBOX_ENVIRONMENT_NOTE = (
+    "Sandbox environment.\n"
+    "- Persistent deliverables and data outside git (SQLite databases, JSONL checkpoints, "
+    "datasets, large generated exports and reports) MUST be written to /data/outputs. It "
+    "persists across tasks and nodes, including remote nodes such as gcp. The gitignored "
+    "data/ directory in /workspace is temporary and is lost with the container; never rely "
+    "on it for persistent data.\n"
+    "- The sandbox has no open internet access: never run pip install (or any other "
+    "package install) during execution. Use the Python standard library or already "
+    "installed packages, or declare external packages in requirements.txt or "
+    "pyproject.toml so dependency provisioning installs them before execution."
+)
+_SANDBOX_ENVIRONMENT_CONTEXT = ContextItem(
+    source="vuzol_sandbox_environment",
+    reference="sandbox:environment",
+    content=_SANDBOX_ENVIRONMENT_NOTE,
+    content_hash=hashlib.sha256(_SANDBOX_ENVIRONMENT_NOTE.encode("utf-8")).hexdigest(),
+)
+
 
 class ProviderStepHandler:
     def __init__(
@@ -1084,6 +1103,8 @@ class ProviderStepHandler:
                 repair = repair_context_item(step)
                 if repair is not None:
                     context = (*context, repair)
+                if step.step_type == "execute_code":
+                    context = (*context, _SANDBOX_ENVIRONMENT_CONTEXT)
                 step_override = (run.selected_route or {}).get("step_override")
                 if (
                     step.step_type == "execute_code"

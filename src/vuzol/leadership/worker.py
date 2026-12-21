@@ -89,6 +89,8 @@ _MODEL_BLOCKERS = frozenset(
         "lead_inference_reconciliation",
     }
 )
+# Automatic repeats of a lead call whose outcome is unknown (timeout, lost connection).
+_UNKNOWN_OUTCOME_RETRIES = 2
 
 
 async def _foreign_busy_task(session: AsyncSession, goal: ManagedGoal, reason: str) -> Task | None:
@@ -1118,6 +1120,15 @@ class ProjectLeadWorker:
                 and failure_category in _INFRASTRUCTURE_FAILURES
                 and retry_count < len(delays)
             )
+            # A timeout or other call whose outcome is unknown is repeated a bounded
+            # number of times on a fresh invocation identity instead of stalling the
+            # goal until the owner reconciles it.
+            unknown_retry = (
+                reason == "lead_inference_reconciliation"
+                and failure_category is not None
+                and not definitive
+                and retry_count < min(_UNKNOWN_OUTCOME_RETRIES, len(delays))
+            )
             invalid_retry = (
                 reason in _RETRIED_INVALID
                 and item is not None
@@ -1126,7 +1137,7 @@ class ProjectLeadWorker:
             )
             if (
                 item is not None
-                and (infrastructure_retry or invalid_retry)
+                and (infrastructure_retry or unknown_retry or invalid_retry)
                 and retryable
                 and goal.lifecycle not in {"cancelled", "completed", "paused"}
             ):
@@ -1135,7 +1146,7 @@ class ProjectLeadWorker:
                 # An unreadable answer is redone at once, then with the same backoff.
                 delay = (
                     delays[retry_count]
-                    if infrastructure_retry
+                    if infrastructure_retry or unknown_retry
                     else 0
                     if retry_count == 0
                     else delays[retry_count - 1]

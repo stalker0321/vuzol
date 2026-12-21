@@ -320,7 +320,7 @@ def create_server(application: ProjectApplication, config: MCPConfig) -> FastMCP
     @server.tool(meta=write_auth, annotations=write)
     async def run_scout(
         task: str,
-        worker: str = "hydrogen",
+        worker: str = "helium",
         project_id: str | None = None,
         paths: list[str] | None = None,
         search: list[str] | None = None,
@@ -330,7 +330,7 @@ def create_server(application: ProjectApplication, config: MCPConfig) -> FastMCP
 
         Vuzol packs the repo file list, the given files (paths) and code-search hits
         (search) into its context. Returns scout_id; poll get_scout_result. worker is one of
-        the configured aliases (e.g. hydrogen, sonnet). Uses that model's quota.
+        the configured aliases (e.g. helium, sonnet). Uses that model's quota.
         """
         if (denied := missing_submit_scope()) is not None:
             return denied

@@ -1,6 +1,6 @@
 """Planner quota waits: park the goal until the limit resets, or switch on request.
 
-Owner 2026-10-30: when Codex hits its subscription limit, say when it resets and
+Owner 2026-10-30: when the planner hits its subscription limit, say when it resets and
 continue by itself then; one button switches to the fallback planner now.
 """
 
@@ -64,6 +64,7 @@ async def park_planner_for_quota(
         "kind": "quota",
         "retry_at": retry_at.isoformat(),
         "profile_id": outcome.get("profile_id"),
+        "profile_label": outcome.get("profile_label"),
         "fallback_profile_id": outcome.get("fallback_profile_id"),
         "request": {key: request.payload[key] for key in _REQUEST_KEYS if key in request.payload},
         "resume": resume,
@@ -71,6 +72,8 @@ async def park_planner_for_quota(
     from vuzol.telegram.projections import enqueue_chat_notice
 
     fallback_label = outcome.get("fallback_label") if outcome.get("fallback_profile_id") else None
+    label = outcome.get("profile_label")
+    planner = f"У планировщика ({label})" if label else "У планировщика"  # noqa: RUF001
 
     await enqueue_chat_notice(
         session,
@@ -78,7 +81,7 @@ async def park_planner_for_quota(
         thread_id=goal.source_thread_id,
         key=f"lead:planner-quota:{request.id}",
         text=(
-            f"⏳ У Codex закончился лимит, план пока не собран. "  # noqa: RUF001
+            f"⏳ {planner} закончился лимит, план пока не собран. "
             f"Лимит обновится {_owner_time(retry_at, now)}, тогда продолжу сам."
         ),
         projection_role=f"lw:{goal.id.hex}",

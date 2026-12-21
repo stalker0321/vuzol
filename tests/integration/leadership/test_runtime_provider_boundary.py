@@ -19,7 +19,7 @@ from vuzol.config.registries import ProfileRegistry
 from vuzol.leadership.composition import build_project_lead_worker
 from vuzol.leadership.persistence import ManagedGoal
 from vuzol.providers.account_persistence import ProviderAccountLease
-from vuzol.storage.models import ProviderBudgetReservation, UsageRecord
+from vuzol.storage.models import ProviderBudgetReservation, TransactionalOutbox, UsageRecord
 from vuzol.storage.types import BudgetReservationStatus
 
 pytestmark = [pytest.mark.postgresql, pytest.mark.anyio]
@@ -143,7 +143,9 @@ async def test_budget_refusal_never_reaches_transport(postgres_dsn, monkeypatch)
             assert await session.scalar(select(UsageRecord)) is None
 
 
-async def test_transport_exception_preserves_unknown_usage_and_parks(postgres_dsn, monkeypatch):
+async def test_transport_exception_preserves_unknown_usage_and_retries_later(
+    postgres_dsn, monkeypatch
+):
     class Failing(_Transport):
         async def execute(self, request, profile, cancellation):
             raise TimeoutError("fake provider timeout after send")
@@ -165,7 +167,13 @@ async def test_transport_exception_preserves_unknown_usage_and_parks(postgres_ds
             assert usage is not None and usage.cost_known is False
             assert usage.cost_units > 0
             assert reservation.status is not BudgetReservationStatus.RESERVED
-            # A missing receipt is ambiguous, even if the local timeout has elapsed.
-            assert goal.waiting_reason == "lead_inference_reconciliation"
-            assert goal.wakeup_condition["kind"] == "owner"
-        assert not await worker.process_one()
+            # A missing receipt is ambiguous: the spend stays unknown, and the turn is
+            # repeated later on a fresh wakeup instead of waiting for the owner.
+            assert goal.waiting_reason is None
+            retry = await session.scalar(
+                select(TransactionalOutbox).where(
+                    TransactionalOutbox.idempotency_key.like("lead:retry-model:%")
+                )
+            )
+            assert retry is not None and retry.payload["model_retry_count"] == 1
+        assert not await worker.process_one()  # The retry is not due yet.

@@ -27,6 +27,7 @@ from vuzol.execution.domain import GitInspection
 from vuzol.providers.account_pool import unusable_accounts, usable_sibling
 from vuzol.providers.budgets import (
     BudgetExceeded,
+    GoalBudgetExceeded,
     account_usage,
     accounting_for_profile,
     estimate_reservation,
@@ -40,6 +41,7 @@ from vuzol.providers.catalog import supported_profile
 from vuzol.providers.control import ceiling_is_admission_only
 from vuzol.providers.domain import (
     ContextItem,
+    ProviderErrorCategory,
     ProviderRequest,
     ProviderResult,
     ProviderResultStatus,
@@ -72,6 +74,19 @@ _MAX_CONTEXT_ITEM_CHARS = 20_000
 # assessment call per review step. Excess → BLOCKED, never silent.
 _MAX_PARTITIONS = 8
 _REVIEW_POLICY_REVISION = REVIEW_POLICY_REVISION
+# Provider attempts of one fallback candidate start this far apart, so a candidate's
+# budget reservation and supervised-process identity never collide with another's.
+_CANDIDATE_ATTEMPT_STRIDE = 100_000
+# Failures of the reviewer itself, not of the change: another profile may take over.
+_FALLBACK_CATEGORIES = frozenset(
+    {
+        ProviderErrorCategory.QUOTA_EXHAUSTED,
+        ProviderErrorCategory.RATE_LIMITED,
+        ProviderErrorCategory.TIMEOUT,
+        ProviderErrorCategory.PROVIDER_UNAVAILABLE,
+        ProviderErrorCategory.AUTHENTICATION,
+    }
+)
 
 _OUTPUT_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -128,6 +143,27 @@ __all__ = [
     "review_cost_export",
     "select_reviewer_profile",
 ]
+
+
+class _ReviewerUnavailable(IndependentReviewError):
+    """The reviewer profile cannot review (account, quota, budget or transport)."""
+
+
+def _provider_failure_error(failure: ProviderFailure, prefix: str = "") -> IndependentReviewError:
+    error_type = (
+        _ReviewerUnavailable
+        if failure.category in _FALLBACK_CATEGORIES
+        else IndependentReviewError
+    )
+    return error_type(f"{prefix}{failure.safe_summary}")
+
+
+def _budget_error(error: Exception) -> IndependentReviewError:
+    message = f"independent review budget is exhausted: {error}"
+    # A goal-wide cap is the same for every reviewer profile.
+    if isinstance(error, BudgetExceeded) and not isinstance(error, GoalBudgetExceeded):
+        return _ReviewerUnavailable(message)
+    return IndependentReviewError(message)
 
 
 def _require_review_step_binding(
@@ -231,9 +267,7 @@ class DatabaseReviewAccounting:
                     admission_only=ceiling_is_admission_only(profile),
                 )
             except BudgetExceeded as error:
-                raise IndependentReviewError(
-                    f"independent review budget is exhausted: {error}"
-                ) from error
+                raise _budget_error(error) from error
             decision = await session.scalar(
                 select(RoutingDecision).where(
                     RoutingDecision.step_id == request.step_id,
@@ -374,6 +408,7 @@ class IndependentModelReviewer:
         *,
         policy_revision: str = "independent-review-policy.v1",
         profile_id: str | None = None,
+        fallback_profile_ids: Sequence[str] = (),
         input_token_limit: int = 32_000,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
     ) -> None:
@@ -384,6 +419,7 @@ class IndependentModelReviewer:
         self._accounting = accounting
         self._policy_revision = policy_revision
         self._profile_id = profile_id
+        self._fallback_profile_ids = tuple(fallback_profile_ids)
         self._input_token_limit = input_token_limit
         self._factory = session_factory
 
@@ -414,6 +450,8 @@ class IndependentModelReviewer:
         profile: ProviderProfileConfig | None = None
         executor_profile_ids: set[str] = set()
         account_failures: frozenset[str] = frozenset()
+        # Why the selected reviewer cannot be used; fallbacks, if any, take over.
+        primary_error: IndependentReviewError | None = None
         if self._factory is not None:
             from vuzol.projects.executor_preference import ExecutorPreferenceError
             from vuzol.projects.model_matrix import (
@@ -467,9 +505,11 @@ class IndependentModelReviewer:
                     elif assignment is not None:
                         profile = assignment_profile(assignment, self._registries, slot)
                 except (ValueError, LookupError, ExecutorPreferenceError) as error:
-                    raise IndependentReviewError(
+                    profile = None
+                    primary_error = _ReviewerUnavailable(
                         "pinned reviewer is unavailable or changed"
-                    ) from error
+                    )
+                    primary_error.__cause__ = error
                 account_failures = await unusable_accounts(
                     session, self._registries.profiles.items(), datetime.now(UTC)
                 )
@@ -488,82 +528,203 @@ class IndependentModelReviewer:
                         )
                     )
                 )
-        if profile is None and self._profile_id is not None:
+        if profile is None and primary_error is None:
             try:
-                profile = self._registries.profiles.get(self._profile_id)
-            except (LookupError, ValueError) as error:
-                raise IndependentReviewError("configured reviewer is missing") from error
-            if (
-                not profile.enabled
-                or ProviderRole.REVIEWER not in profile.roles
-                or not supported_profile(profile)
-                or not (
-                    (profile.launch_mode is LaunchMode.API and profile.api_base_url is not None)
-                    or (profile.launch_mode is LaunchMode.CLI)
-                )
-            ):
-                raise IndependentReviewError("configured reviewer is unavailable")
-        elif profile is None:
-            profile = select_reviewer_profile(
-                self._registries.profiles.items(), required_level=_level, budget_eligible=True
+                profile = self._configured_profile(_level)
+            except IndependentReviewError as error:
+                primary_error = error
+        candidates: list[ProviderProfileConfig] = [] if profile is None else [profile]
+        candidates.extend(
+            self._fallback_candidates(
+                taken={candidate.id for candidate in candidates},
+                account_failures=account_failures,
+                executor_profile_ids=executor_profile_ids,
             )
-        if profile is None:
-            raise IndependentReviewError(
+        )
+        if not candidates:
+            raise primary_error or IndependentReviewError(
                 "no openai-compatible reviewer or planner profile is configured"
             )
-        if self._factory is not None:
-            pin = ModelAssignment(
-                profile_id=profile.id,
-                model=profile.model,
-                reasoning_effort=profile.model_reasoning_effort,
-                content_revision=assignment_revision(profile),
-            ).model_dump(mode="json")
-            async with self._factory.begin() as session:
-                run = await session.get(Run, request_ids[1], with_for_update=True)
-                step = await session.get(Step, request_ids[2], with_for_update=True)
-                if (
-                    run is None
-                    or run.task_id != request_ids[0]
-                    or run.status is not RunStatus.RUNNING
-                ):
-                    raise IndependentReviewError("review run binding is unavailable")
-                _require_review_step_binding(step, request_ids, lease)
-                assert step is not None
-                previous = step.payload.get("independent_reviewer_pin")
-                if previous is not None and previous != pin:
-                    raise IndependentReviewError("reviewer assignment changed before claim")
-                step.payload = {**step.payload, "independent_reviewer_pin": pin}
-                pinned_profile = profile
-                profile = usable_sibling(
-                    profile,
-                    self._registries.profiles.items(),
-                    unusable_accounts=account_failures,
-                    role=ProviderRole.REVIEWER,
-                    extra_check=lambda sibling: sibling.id not in executor_profile_ids,
+        # Only a reviewer that cannot review is replaced; a verdict never is.
+        first_error = primary_error
+        for index, candidate in enumerate(candidates):
+            try:
+                claimed = await self._claim(
+                    candidate,
+                    # The first claim of a healthy primary keeps its pin; any other
+                    # candidate is an explicit switch that rewrites the pins.
+                    repin=index > 0 or primary_error is not None,
+                    final=index == len(candidates) - 1,
+                    request_ids=request_ids,
+                    lease=lease,
+                    account_failures=account_failures,
+                    executor_profile_ids=executor_profile_ids,
                 )
-                if profile.id in executor_profile_ids:
-                    raise IndependentReviewError(
-                        "reviewer must differ from the actual executor profile"
-                    )
-                if profile.id != pinned_profile.id and step.payload.get("cli_reviewer_pin") == {
-                    "profile_id": pinned_profile.id,
-                    "profile_revision": content_revision(pinned_profile),
-                }:
-                    step.payload = {
-                        **step.payload,
-                        "cli_reviewer_pin": {
-                            "profile_id": profile.id,
-                            "profile_revision": content_revision(profile),
-                        },
-                    }
-                step.executor_profile_id = profile.id
-        try:
-            adapter = self._adapters.get(profile.id)
-        except Exception as error:  # adapter registry raises LookupError/KeyError
-            raise IndependentReviewError(
-                f"reviewer profile adapter is unavailable: {profile.id}"
-            ) from error
+                try:
+                    adapter = self._adapters.get(claimed.id)
+                except Exception as error:  # adapter registry raises LookupError/KeyError
+                    raise _ReviewerUnavailable(
+                        f"reviewer profile adapter is unavailable: {claimed.id}"
+                    ) from error
+                return await self._review_with(
+                    profile=claimed,
+                    adapter=adapter,
+                    attempt_base=index * _CANDIDATE_ATTEMPT_STRIDE,
+                    task=task,
+                    risk=risk,
+                    inspection=inspection,
+                    base_commit=base_commit,
+                    result_commit=result_commit,
+                    diff_hash=diff_hash,
+                    gates=gates,
+                    mechanical_findings=mechanical_findings,
+                    request_ids=request_ids,
+                    timeout_seconds=timeout_seconds,
+                    cancellation=cancellation,
+                    lease=lease,
+                    work_context=work_context,
+                )
+            except _ReviewerUnavailable as error:
+                first_error = first_error or error
+        assert first_error is not None
+        raise first_error
 
+    def _configured_profile(self, level: object) -> ProviderProfileConfig:
+        """The configured reviewer, or the cheapest eligible API profile."""
+        if self._profile_id is None:
+            profile = select_reviewer_profile(
+                self._registries.profiles.items(), required_level=level, budget_eligible=True
+            )
+            if profile is None:
+                raise IndependentReviewError(
+                    "no openai-compatible reviewer or planner profile is configured"
+                )
+            return profile
+        try:
+            profile = self._registries.profiles.get(self._profile_id)
+        except (LookupError, ValueError) as error:
+            raise IndependentReviewError("configured reviewer is missing") from error
+        if not self._reviewer_usable(profile):
+            raise IndependentReviewError("configured reviewer is unavailable")
+        return profile
+
+    @staticmethod
+    def _reviewer_usable(profile: ProviderProfileConfig) -> bool:
+        return (
+            profile.enabled
+            and ProviderRole.REVIEWER in profile.roles
+            and supported_profile(profile)
+            and (
+                (profile.launch_mode is LaunchMode.API and profile.api_base_url is not None)
+                or profile.launch_mode is LaunchMode.CLI
+            )
+        )
+
+    def _fallback_candidates(
+        self,
+        *,
+        taken: set[str],
+        account_failures: frozenset[str],
+        executor_profile_ids: set[str],
+    ) -> list[ProviderProfileConfig]:
+        """Configured fallbacks, in order, that are usable and not the executor."""
+        found: list[ProviderProfileConfig] = []
+        for profile_id in self._fallback_profile_ids:
+            if profile_id in taken or profile_id in executor_profile_ids:
+                continue
+            try:
+                candidate = self._registries.profiles.get(profile_id)
+            except (LookupError, ValueError):
+                continue
+            if not self._reviewer_usable(candidate) or candidate.account_id in account_failures:
+                continue
+            taken.add(profile_id)
+            found.append(candidate)
+        return found
+
+    async def _claim(
+        self,
+        candidate: ProviderProfileConfig,
+        *,
+        repin: bool,
+        final: bool,
+        request_ids: tuple[uuid.UUID, uuid.UUID, uuid.UUID],
+        lease: LeaseToken,
+        account_failures: frozenset[str],
+        executor_profile_ids: set[str],
+    ) -> ProviderProfileConfig:
+        """Pin the candidate to the review step and return the profile to call."""
+        if self._factory is None:
+            return candidate
+        from vuzol.projects.model_matrix import ModelAssignment
+
+        pin = ModelAssignment(
+            profile_id=candidate.id,
+            model=candidate.model,
+            reasoning_effort=candidate.model_reasoning_effort,
+            content_revision=assignment_revision(candidate),
+        ).model_dump(mode="json")
+        async with self._factory.begin() as session:
+            run = await session.get(Run, request_ids[1], with_for_update=True)
+            step = await session.get(Step, request_ids[2], with_for_update=True)
+            if (
+                run is None
+                or run.task_id != request_ids[0]
+                or run.status is not RunStatus.RUNNING
+            ):
+                raise IndependentReviewError("review run binding is unavailable")
+            _require_review_step_binding(step, request_ids, lease)
+            assert step is not None
+            previous = step.payload.get("independent_reviewer_pin")
+            if previous is not None and previous != pin and not repin:
+                raise IndependentReviewError("reviewer assignment changed before claim")
+            step.payload = {**step.payload, "independent_reviewer_pin": pin}
+            profile = usable_sibling(
+                candidate,
+                self._registries.profiles.items(),
+                unusable_accounts=account_failures,
+                role=ProviderRole.REVIEWER,
+                extra_check=lambda sibling: sibling.id not in executor_profile_ids,
+            )
+            if profile.id in executor_profile_ids:
+                raise _ReviewerUnavailable("reviewer must differ from the actual executor profile")
+            if not final and profile.account_id in account_failures:
+                raise _ReviewerUnavailable("reviewer account is unavailable")
+            old_cli_pin = {
+                "profile_id": candidate.id,
+                "profile_revision": content_revision(candidate),
+            }
+            cli_pin = {"profile_id": profile.id, "profile_revision": content_revision(profile)}
+            current_cli_pin = step.payload.get("cli_reviewer_pin")
+            if current_cli_pin not in (None, cli_pin) and (
+                repin or current_cli_pin == old_cli_pin
+            ):
+                step.payload = {**step.payload, "cli_reviewer_pin": cli_pin}
+            if repin and "project_model_assignment" in step.payload:
+                step.payload = {**step.payload, "project_model_assignment": pin}
+            step.executor_profile_id = profile.id
+        return profile
+
+    async def _review_with(
+        self,
+        *,
+        profile: ProviderProfileConfig,
+        adapter: ProviderAdapter,
+        attempt_base: int,
+        task: Task,
+        risk: RiskLevel,
+        inspection: GitInspection,
+        base_commit: str,
+        result_commit: str,
+        diff_hash: str | None,
+        gates: list[object],
+        mechanical_findings: tuple[ReviewFinding, ...],
+        request_ids: tuple[uuid.UUID, uuid.UUID, uuid.UUID],
+        timeout_seconds: float,
+        cancellation: CancellationContext,
+        lease: LeaseToken,
+        work_context: tuple[ContextItem, ...],
+    ) -> ReviewVerdict:
         task_id, run_id, step_id = request_ids
         manifest = build_manifest(
             inspection,
@@ -601,6 +762,7 @@ class IndependentModelReviewer:
                 if manifest.partitions
                 else False,
                 work_context=work_context,
+                attempt_base=attempt_base,
             )
             return verdict
         return await self._review_partitioned(
@@ -622,6 +784,7 @@ class IndependentModelReviewer:
             cancellation=cancellation,
             lease=lease,
             work_context=work_context,
+            attempt_base=attempt_base,
         )
 
     async def _review_single_partition(
@@ -647,6 +810,7 @@ class IndependentModelReviewer:
         diff_truncated: bool,
         work_context: tuple[ContextItem, ...] = (),
         call_ordinal: int = 1,
+        attempt_base: int = 0,
     ) -> ReviewVerdict:
         if len(inspection.changed_files) > _MAX_FILES:
             raise IndependentReviewError(
@@ -675,7 +839,9 @@ class IndependentModelReviewer:
             profile=profile,
             policy_revision=self._policy_revision,
             input_token_limit=self._input_token_limit,
-            provider_attempt=(lease.generation - 1) * (_MAX_PARTITIONS + 1) + call_ordinal,
+            provider_attempt=attempt_base
+            + (lease.generation - 1) * (_MAX_PARTITIONS + 1)
+            + call_ordinal,
             partition_id=partition_id,
             diff_truncated=diff_truncated,
             work_context=work_context,
@@ -685,9 +851,7 @@ class IndependentModelReviewer:
         except IndependentReviewError:
             raise
         except Exception as error:
-            raise IndependentReviewError(
-                f"independent review budget is exhausted: {error}"
-            ) from error
+            raise _budget_error(error) from error
         provider_request = provider_request.model_copy(
             update={
                 "lease_generation": lease.generation,
@@ -709,7 +873,7 @@ class IndependentModelReviewer:
                 )
             else:
                 await self._accounting.release(reservation=reservation, lease=lease)
-            raise IndependentReviewError(failure.safe_summary) from failure
+            raise _provider_failure_error(failure) from failure
         unknown = result.usage is None or account_usage(profile, result.usage).cost_units is None
         await self._accounting.reconcile(
             reservation=reservation,
@@ -755,6 +919,7 @@ class IndependentModelReviewer:
         cancellation: CancellationContext,
         lease: LeaseToken,
         work_context: tuple[ContextItem, ...] = (),
+        attempt_base: int = 0,
     ) -> ReviewVerdict:
         from vuzol.review.partitions import split_diff_by_file
 
@@ -809,6 +974,7 @@ class IndependentModelReviewer:
                 diff_truncated=partition.diff_truncated,
                 work_context=work_context,
                 call_ordinal=ordinal,
+                attempt_base=attempt_base,
             )
             unknown_usage = unknown_usage or verdict.unknown_usage
             verdicts.append(verdict)
@@ -832,6 +998,7 @@ class IndependentModelReviewer:
                 cancellation=cancellation,
                 lease=lease,
                 work_context=work_context,
+                attempt_base=attempt_base,
             )
             return aggregate_partition_verdicts(
                 verdicts=tuple(verdicts),
@@ -865,6 +1032,7 @@ class IndependentModelReviewer:
         cancellation: CancellationContext,
         lease: LeaseToken,
         work_context: tuple[ContextItem, ...] = (),
+        attempt_base: int = 0,
     ) -> tuple[ReviewFinding, ...]:
         """Bounded cross-partition check for cross-file defects.
 
@@ -903,7 +1071,7 @@ class IndependentModelReviewer:
             task_id=task_id,
             run_id=run_id,
             step_id=step_id,
-            provider_attempt=lease.generation * (_MAX_PARTITIONS + 1),
+            provider_attempt=attempt_base + lease.generation * (_MAX_PARTITIONS + 1),
             role=ProviderRole.REVIEWER,
             original_input_reference=f"task:{task_id}:review-cross-partition",
             original_input="cross-partition review assessment",
@@ -966,8 +1134,8 @@ class IndependentModelReviewer:
                 )
             else:
                 await self._accounting.release(reservation=reservation, lease=lease)
-            raise IndependentReviewError(
-                f"cross-partition assessment failed: {failure.safe_summary}"
+            raise _provider_failure_error(
+                failure, "cross-partition assessment failed: "
             ) from failure
         await self._accounting.reconcile(
             reservation=reservation,

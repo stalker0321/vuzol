@@ -19,6 +19,10 @@ class MountMode(StrEnum):
     READ_WRITE = "rw"
 
 
+# Persistent, git-free project data shared by tasks and nodes: /data/outputs.
+OUTPUTS_MOUNT_PURPOSE = "project-outputs"
+
+
 class SandboxMount(FrozenModel):
     source: Path
     target: Path

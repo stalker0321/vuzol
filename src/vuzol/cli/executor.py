@@ -439,6 +439,7 @@ async def run() -> None:
             DatabaseReviewAccounting(factory, settings.limits),
             policy_revision=runtime.registries.revision,
             profile_id=reviewer_id,
+            fallback_profile_ids=settings.execution.reviewer_fallback_profile_ids,
             input_token_limit=settings.limits.provider_call_input_tokens,
             session_factory=factory,
         )

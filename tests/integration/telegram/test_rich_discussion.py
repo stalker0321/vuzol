@@ -8,9 +8,13 @@ from tests.fakes.telegram import FakeTelegramClient
 from tests.integration.storage.helpers import storage
 from tests.integration.telegram.test_delivery import service
 from tests.integration.telegram.test_discussion_chunks import seed_reply
-from vuzol.storage.models import TransactionalOutbox
-from vuzol.storage.types import DeliveryStatus
-from vuzol.telegram.formatting import telegram_markdown_parts, telegram_rich_html
+from vuzol.storage.models import ConversationTurn, TransactionalOutbox
+from vuzol.storage.types import ConversationTurnRole, DeliveryStatus
+from vuzol.telegram.formatting import (
+    telegram_answer_rich_html,
+    telegram_markdown_parts,
+    telegram_rich_html,
+)
 from vuzol.telegram.projections import RichMessageRejected
 
 pytestmark = [pytest.mark.postgresql, pytest.mark.anyio]
@@ -44,8 +48,34 @@ async def test_lead_replies_use_rich_for_length_or_structure(
         assert len(rich) == int(expect_rich)
         assert len(ordinary) == int(not expect_rich)
         if expect_rich:
-            assert rich[0][2] == telegram_rich_html(text)
+            assert rich[0][2] == telegram_answer_rich_html(f"🧭 **Лид**\n\n{text}")
         assert not await service(factory, client, rich_messages=True).deliver_one()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("lead", [True, False])
+async def test_only_lead_replies_carry_the_lead_marker(postgres_dsn, lead):
+    engine, factory = storage(postgres_dsn)
+    client = FakeTelegramClient()
+    try:
+        item_id = await seed_reply(factory, "Короткий ответ.")
+        if lead:
+            async with factory.begin() as session:
+                item = await session.get(TransactionalOutbox, item_id)
+                item.idempotency_key = f"lead:reply:{item_id}"
+        assert await service(factory, client).deliver_one()
+        (sent,) = client.sent
+        assert ("🧭 <b>Лид</b>" in sent[2]) is lead
+        assert "Короткий ответ." in sent[2]
+        async with factory() as session:
+            turn = await session.scalar(
+                select(ConversationTurn).where(
+                    ConversationTurn.role == ConversationTurnRole.ASSISTANT
+                )
+            )
+            # The stored turn is never rewritten with the marker.
+            assert turn is not None and turn.content == "Короткий ответ."
     finally:
         await engine.dispose()
 

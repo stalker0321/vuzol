@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from vuzol.config.settings import ExecutionSettings
+from vuzol.execution.domain import OUTPUTS_MOUNT_PURPOSE, SandboxMount
 from vuzol.execution.node import NodeDockerRuntime, NodeProxyServiceManager
 from vuzol.execution.sandbox import RootlessDockerRuntime, SandboxError, SandboxInterrupted
 from vuzol.providers.ports import CodexProcessResult
@@ -312,6 +313,112 @@ async def test_coding_runtime_refuses_extra_writable_mounts_before_docker(tmp_pa
     with pytest.raises(SandboxError, match="only the task worktree"):
         await runtime.run(envelope(tmp_path), CancellationContext())
     runtime._volumes.create.assert_not_awaited()
+
+
+def _coding_envelope(tmp_path: Path):
+    configured = envelope(tmp_path)
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    mounts = (
+        SandboxMount(
+            source=configured.sandbox.mounts[0].source,
+            target=Path("/workspace"),
+            mode=MountMode.READ_WRITE,
+            purpose="task-worktree",
+        ),
+        SandboxMount(
+            source=outputs,
+            target=Path("/data/outputs"),
+            mode=MountMode.READ_WRITE,
+            purpose=OUTPUTS_MOUNT_PURPOSE,
+        ),
+    )
+    return configured.model_copy(
+        update={"sandbox": configured.sandbox.model_copy(update={"mounts": mounts})}
+    ), outputs
+
+
+@pytest.mark.anyio
+async def test_coding_runtime_permits_writable_project_outputs(tmp_path, monkeypatch):
+    configured, _outputs = _coding_envelope(tmp_path)
+    runtime = NodeDockerRuntime(
+        "gcp", tmp_path / "node.sock", tmp_path / "local.sock", writable_worktree_only=True
+    )
+    runtime._volumes = AsyncMock()
+    runtime._volumes.copy.return_value = None
+    result = CodexProcessResult(0, "", "", 1)
+    monkeypatch.setattr(RootlessDockerRuntime, "run", AsyncMock(return_value=result))
+    assert await runtime.run(configured, CancellationContext()) == result
+    assert runtime._volumes.copy_back.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_coding_runtime_refuses_other_writable_purposes_on_outputs_target(tmp_path):
+    configured, _outputs = _coding_envelope(tmp_path)
+    forged = configured.sandbox.mounts[1].model_copy(update={"purpose": "artifacts"})
+    configured = configured.model_copy(
+        update={
+            "sandbox": configured.sandbox.model_copy(
+                update={"mounts": (configured.sandbox.mounts[0], forged)}
+            )
+        }
+    )
+    runtime = NodeDockerRuntime(
+        "gcp", tmp_path / "node.sock", tmp_path / "local.sock", writable_worktree_only=True
+    )
+    runtime._volumes = AsyncMock()
+    with pytest.raises(SandboxError, match="only the task worktree"):
+        await runtime.run(configured, CancellationContext())
+    runtime._volumes.create.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure", [SandboxError("lost node"), SandboxInterrupted(CodexProcessResult(124, "", "", 1))]
+)
+async def test_failed_run_still_saves_only_the_project_outputs(tmp_path, monkeypatch, failure):
+    configured, outputs = _coding_envelope(tmp_path)
+    runtime = NodeDockerRuntime("gcp", tmp_path / "node.sock", tmp_path / "local.sock")
+    runtime._volumes = AsyncMock()
+    runtime._volumes.copy.return_value = None
+    monkeypatch.setattr(RootlessDockerRuntime, "run", AsyncMock(side_effect=failure))
+    with pytest.raises(SandboxError) as raised:
+        await runtime.run(configured, CancellationContext())
+    assert raised.value is failure
+    (call,) = runtime._volumes.copy_back.await_args_list
+    assert call.args[0] == outputs and call.args[1] == f"{configured.container_name}-m1"
+    assert runtime._volumes.remove.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_outputs_copy_back_failure_never_masks_the_run_failure(tmp_path, monkeypatch):
+    configured, _outputs = _coding_envelope(tmp_path)
+    runtime = NodeDockerRuntime("gcp", tmp_path / "node.sock", tmp_path / "local.sock")
+    runtime._volumes = AsyncMock()
+    runtime._volumes.copy.return_value = None
+    runtime._volumes.copy_back.side_effect = SandboxError("copy-back failed")
+    failure = SandboxError("lost node")
+    monkeypatch.setattr(RootlessDockerRuntime, "run", AsyncMock(side_effect=failure))
+    with pytest.raises(SandboxError) as raised:
+        await runtime.run(configured, CancellationContext())
+    assert raised.value is failure
+    assert runtime._volumes.remove.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_cancelled_failed_run_does_not_save_outputs(tmp_path, monkeypatch):
+    configured, _outputs = _coding_envelope(tmp_path)
+    runtime = NodeDockerRuntime("gcp", tmp_path / "node.sock", tmp_path / "local.sock")
+    runtime._volumes = AsyncMock()
+    runtime._volumes.copy.return_value = None
+    monkeypatch.setattr(
+        RootlessDockerRuntime, "run", AsyncMock(side_effect=SandboxError("cancelled"))
+    )
+    cancellation = CancellationContext()
+    cancellation.request()
+    with pytest.raises(SandboxError):
+        await runtime.run(configured, cancellation)
+    runtime._volumes.copy_back.assert_not_awaited()
 
 
 @pytest.mark.anyio

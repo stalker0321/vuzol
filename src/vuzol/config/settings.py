@@ -776,8 +776,21 @@ class AssistantSettings(BaseModel):
     mail_quiet_hours: tuple[int, int] = (23, 8)
     # Owner 2026-11-25: the first check after the quiet hours is a morning briefing.
     briefing: bool = True
+    # An isolated Playwright browser (deploy/browser), reached over a unix socket the SSH tunnel
+    # forwards, or a plain URL. Neither set: the assistant has no browser tool.
+    browser_socket_path: Path | None = None
+    browser_url: str | None = None
+    browser_token_file: Path | None = None
+    # Rounds of browser actions the assistant may take before it must answer.
+    browser_max_steps: int = Field(default=4, ge=1, le=10)
 
-    @field_validator("google_token_path", mode="before")
+    @field_validator(
+        "google_token_path",
+        "browser_socket_path",
+        "browser_url",
+        "browser_token_file",
+        mode="before",
+    )
     @classmethod
     def blank_path_is_unset(cls, value: object) -> object:
         return None if value == "" else value

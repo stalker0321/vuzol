@@ -1,0 +1,28 @@
+# Managed by deploy/production. Do not add drop-ins; edit this file and redeploy.
+# One instance per browser host: systemctl enable --now vuzol-browser-tunnel@<id>.
+# /etc/vuzol/browser-<id>.env sets VUZOL_BROWSER_SSH (user@host), VUZOL_BROWSER_REMOTE_PORT
+# (the port the browser container publishes on that host's 127.0.0.1) and
+# VUZOL_BROWSER_LOCAL_SOCKET (what VUZOL_ASSISTANT__BROWSER_SOCKET_PATH points at, inside
+# /var/lib/vuzol/browser). The host's authorized key allows forwarding only.
+[Unit]
+Description=Vuzol browser %i: its Playwright service forwarded here over SSH
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vuzol-executor
+Group=vuzol-executor
+EnvironmentFile=/etc/vuzol/browser-%i.env
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StreamLocalBindUnlink=yes -o StreamLocalBindMask=0117 -L ${VUZOL_BROWSER_LOCAL_SOCKET}:127.0.0.1:${VUZOL_BROWSER_REMOTE_PORT} ${VUZOL_BROWSER_SSH}
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target

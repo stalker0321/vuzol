@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import contextlib
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -17,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from telegram.error import BadRequest, NetworkError, TimedOut
 
 from vuzol.assistant import ASSISTANT_DESTINATION
+from vuzol.assistant.browser import BrowserClient, BrowserError
 from vuzol.assistant.google import GoogleAccount, GoogleError
 from vuzol.assistant.ingress import schedule
 from vuzol.assistant.mail import (
@@ -34,11 +38,13 @@ from vuzol.assistant.mail import (
 )
 from vuzol.assistant.research import Researcher, look_up
 from vuzol.assistant.schemas import (
+    BROWSER_TOOLS,
     GOOGLE_TOOLS,
     RESEARCH_LOOKUP,
     SEARCH_LOOKUP,
     TURN_PROMPT,
     WATCH_PROMPT,
+    BrowserAction,
     EmailDraft,
     NewEvent,
     Note,
@@ -92,7 +98,16 @@ _REMINDER_KEY = "assistant:remind:"
 _WATCH_KEY = "assistant:watch:"
 # Mail newer than this is left for the next check: Gmail may not have indexed it yet.
 _MAIL_SETTLE = timedelta(minutes=2)
-_OFFER_ICONS = {"event": "📅", "remind": "⏰", "email": "✉️", "project_action": "⚙️"}
+_OFFER_ICONS = {
+    "event": "📅",
+    "remind": "⏰",
+    "email": "✉️",
+    "project_action": "⚙️",
+    "browser": "🌐",
+}
+# Page snapshots the model keeps seeing; older ones are dropped, and so are screenshots.
+_BROWSER_SNAPSHOTS = 3
+_BROWSER_PHOTOS = 3
 _PROJECT_ACTION_ICONS = {"close": "📦", "delete": "🗑"}
 _BRIEFING_KEY = "assistant:briefing:"
 # A morning briefing that could not go out by noon is skipped for the day.
@@ -137,6 +152,8 @@ class TopicCreator(Protocol):
 
 Downloader = Callable[[str], Awaitable[bytes]]
 Transcriber = Callable[[bytes, str], Awaitable[str]]
+# Called with chat_id, thread_id, photo (JPEG bytes), caption and reply_to keywords.
+PhotoSender = Callable[..., Awaitable[int | None]]
 LinkReader = Callable[[str], Awaitable[str]]
 
 
@@ -204,6 +221,8 @@ class AssistantWorker:
         delete_topic: TopicController | None = None,
         google: GoogleAccount | None = None,
         mail_model: InboxModel | ModelChain | None = None,
+        browser: BrowserClient | None = None,
+        send_photo: PhotoSender | None = None,
         owner: str = "assistant",
     ) -> None:
         self._factory = factory
@@ -225,6 +244,8 @@ class AssistantWorker:
         self._delete_topic = delete_topic
         self._google = google
         self._mail_model = mail_model
+        self._browser = browser
+        self._send_photo = send_photo
         self._owner = f"assistant:{owner}"
 
     async def process_one(self) -> bool:
@@ -325,11 +346,12 @@ class AssistantWorker:
         refs = {ref.project_id: ref for ref in self._projects()}
         context = await self._context(entry, refs)
         owner = int(payload["user_id"])
+        photos: list[bytes] = []
+        if self._browser is not None:
+            context["browser_left"] = self._settings.browser_max_steps
         try:
             turn = await self._think(context)
-            if turn.knowledge or turn.calendar or turn.mail:
-                await self._look_into(context, turn, owner)
-                turn = await self._think(context)
+            turn = await self._investigate(context, turn, owner, photos)
         except Exception:
             if not final:
                 raise
@@ -349,6 +371,7 @@ class AssistantWorker:
                 else "\n\nСоздавать проекты отсюда пока нельзя."
             )
             new_project = None
+        await self._show_photos(entry, photos)
         await self._answer(
             entry,
             reply,
@@ -659,6 +682,17 @@ class AssistantWorker:
                                 project_action=act,
                             )
                         )
+            if not planned and turn is not None and self._browser is not None:
+                for step in turn.browser_confirm:
+                    label = (step.label or _browser_summary(step))[:40]
+                    action_offers.append(
+                        Offer(
+                            kind="browser",
+                            text=_browser_summary(step),
+                            label=label,
+                            browser=step,
+                        )
+                    )
             answer = AssistantEntry(
                 id=uuid.uuid4(),
                 chat_id=entry.chat_id,
@@ -688,6 +722,11 @@ class AssistantWorker:
                     for idx, o in enumerate(action_offers)
                     if o.project_action is not None
                 ]
+                buttons += [
+                    [[f"{_OFFER_ICONS['browser']} {o.label}", f"as:b{idx}:{answer.id.hex}"]]
+                    for idx, o in enumerate(action_offers)
+                    if o.browser is not None
+                ]
                 buttons.append([["🙅 Не надо", f"as:x:{answer.id.hex}"]])
             await schedule(
                 session,
@@ -707,6 +746,71 @@ class AssistantWorker:
                     "entry_id": str(answer.id),
                 },
             )
+
+    async def _investigate(
+        self, context: dict[str, Any], turn: Turn, owner: int, photos: list[bytes]
+    ) -> Turn:
+        """Records, calendar and mail get one round; the browser up to browser_max_steps."""
+        steps = self._settings.browser_max_steps if self._browser is not None else 0
+        used = 0
+        looked = False
+        while True:
+            records = not looked and bool(turn.knowledge or turn.calendar or turn.mail)
+            browse = bool(turn.browser) and used < steps
+            if not (records or browse):
+                return turn
+            if records:
+                await self._look_into(context, turn, owner)
+                looked = True
+            if browse:
+                await self._browse(context, turn.browser, photos)
+                used += 1
+            if self._browser is not None:
+                context["browser_left"] = steps - used
+            turn = await self._think(context)
+
+    async def _browse(
+        self, context: dict[str, Any], actions: Sequence[BrowserAction], photos: list[bytes]
+    ) -> None:
+        """Run browser steps; page snapshots go to the model, screenshots only to the owner."""
+        assert self._browser is not None
+        seen: list[dict[str, Any]] = context.setdefault("browser", [])
+        for step in actions:
+            try:
+                result = await self._browser.act(_browser_payload(step))
+            except BrowserError as error:
+                seen.append({"action": step.action, "error": str(error)})
+                break
+            shot = result.pop("screenshot_b64", None)
+            view: dict[str, Any] = {"action": step.action, **result}
+            if isinstance(shot, str) and shot:
+                try:
+                    photos.append(base64.b64decode(shot, validate=True))
+                    view["screenshot"] = "sent to the owner"
+                except (binascii.Error, ValueError):
+                    view["screenshot"] = "unavailable"
+            seen.append(view)
+        del seen[:-_BROWSER_SNAPSHOTS]
+        del photos[:-_BROWSER_PHOTOS]
+
+    async def _show_photos(self, entry: AssistantEntry, photos: Sequence[bytes]) -> None:
+        """Screenshots go to the topic; a failed send never fails the answer."""
+        if self._send_photo is None:
+            return
+        for photo in photos:
+            try:
+                await self._send_photo(
+                    chat_id=entry.chat_id,
+                    thread_id=entry.message_thread_id,
+                    photo=photo,
+                    caption=None,
+                    reply_to=entry.telegram_message_id,
+                )
+            except Exception as failure:
+                _LOG.warning(
+                    "assistant screenshot send failed",
+                    extra={"event": "assistant.photo_failed", "error": type(failure).__name__},
+                )
 
     async def _look_into(self, context: dict[str, Any], turn: Turn, owner: int) -> None:
         """The owner's own records the turn asked about, for one more round."""
@@ -1308,10 +1412,73 @@ class AssistantWorker:
                     payload={"clear": entry.telegram_message_id, "chat_id": entry.chat_id},
                 )
 
+    async def _take_browser(self, entry_id: uuid.UUID, index: int) -> None:
+        """Run a browser step the owner confirmed. At most once: it is claimed before it runs."""
+        async with self._factory.begin() as session:
+            entry = await session.get(AssistantEntry, entry_id, with_for_update=True)
+            if entry is None or not entry.offers:
+                return
+            offers = [dict(offer) for offer in entry.offers]
+            if index >= len(offers) or offers[index]["state"] != "open":
+                await self._say(session, entry, "Это уже сделано.", key="offer")
+                return
+            taken = Offer.model_validate(offers[index])
+            if taken.browser is None:
+                return
+            browser = self._browser
+            if browser is None:
+                await self._say(session, entry, "⚠️ Браузер не подключён.", key="offer")
+                return
+            offers[index]["state"] = "running"
+            entry.offers = offers
+            step = taken.browser
+            chat_id, thread_id = entry.chat_id, entry.message_thread_id
+        assert browser is not None
+        photos: list[bytes] = []
+        try:
+            result = await browser.act(_browser_payload(step))
+        except BrowserError as error:
+            state, line = "open", f"⚠️ Браузер не справился ({error}). Можно нажать ещё раз."
+        else:
+            state = "done"
+            shot = result.get("screenshot_b64")
+            if isinstance(shot, str) and shot:
+                with contextlib.suppress(binascii.Error, ValueError):
+                    photos.append(base64.b64decode(shot, validate=True))
+            where = " — ".join(str(result[k]) for k in ("title", "url") if result.get(k))
+            line = f"🌐 Сделал: {taken.label}" + (f"\n{where}" if where else "")
+        async with self._factory.begin() as session:
+            entry = await session.get(AssistantEntry, entry_id, with_for_update=True)
+            if entry is None or not entry.offers:
+                return
+            offers = [dict(offer) for offer in entry.offers]
+            offers[index]["state"] = state
+            entry.offers = offers
+            await self._say(session, entry, line, key="offer")
+            actionable = [o for o in offers if o["kind"] in _OFFER_ICONS and o["state"] == "open"]
+            if not actionable and entry.telegram_message_id is not None:
+                await schedule(
+                    session,
+                    operation="reply",
+                    key=f"assistant:clear:{entry.id}",
+                    payload={"clear": entry.telegram_message_id, "chat_id": entry.chat_id},
+                )
+        if photos and self._send_photo is not None:
+            with contextlib.suppress(Exception):
+                await self._send_photo(
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    photo=photos[0],
+                    caption=None,
+                    reply_to=None,
+                )
+
     async def _button(self, payload: dict[str, Any]) -> None:
         entry_id = uuid.UUID(payload["entry_id"])
         action = payload["action"]
-        if action == "x" or action.startswith("m"):
+        if action.startswith("b"):
+            await self._take_browser(entry_id, int(action[1:]))
+        elif action == "x" or action.startswith("m"):
             await self._take_offer(entry_id, action)
         elif action == "e":
             await self._edit(entry_id)
@@ -1631,6 +1798,11 @@ class AssistantWorker:
             now=now.isoformat(timespec="minutes"),
             lookup=lookup,
             google=GOOGLE_TOOLS if self._google is not None else "",
+            browser=(
+                BROWSER_TOOLS.format(rounds=self._settings.browser_max_steps)
+                if self._browser is not None
+                else ""
+            ),
         )
 
 
@@ -1638,6 +1810,16 @@ def topic_link(chat_id: int, thread_id: int) -> str:
     """A t.me link to a forum topic of a supergroup."""
     internal = str(chat_id).removeprefix("-100")
     return f"https://t.me/c/{internal}/{thread_id}"
+
+
+def _browser_payload(step: BrowserAction) -> dict[str, Any]:
+    return step.model_dump(exclude={"label"}, exclude_none=True)
+
+
+def _browser_summary(step: BrowserAction) -> str:
+    target = step.url or (f"#{step.ref}" if step.ref is not None else step.selector) or ""
+    value = f" «{step.value}»" if step.value and step.action in ("fill", "select", "press") else ""
+    return f"{step.action} {target}{value}".strip()[:300]
 
 
 def _goal_view(goal: ManagedGoal | None) -> dict[str, Any] | None:

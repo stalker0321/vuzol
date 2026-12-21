@@ -216,11 +216,16 @@ services:
       VUZOL_INTERPRETATION__TRANSCRIPTION_KEYWORDS_FILE: /run/vuzol-vocabulary/transcription-keywords.txt
       VUZOL_OPENAI_TRANSCRIPTION_API_KEY: ${VUZOL_OPENAI_TRANSCRIPTION_API_KEY:-}
       VUZOL_SECRET_FILE_ROOT: /run/vuzol-secrets
+      # The isolated Playwright browser on gcp, tunneled by vuzol-browser-tunnel@.service.
+      VUZOL_ASSISTANT__BROWSER_SOCKET_PATH: /run/vuzol-browser/browser.sock
+      VUZOL_ASSISTANT__BROWSER_TOKEN_FILE: /run/vuzol-secrets/browser.token
     volumes:
       - *registry
       - *accounts
       - /var/lib/vuzol/secrets/openai-transcription.key:/run/vuzol-secrets/openai-transcription.key:ro
       - /var/lib/vuzol/secrets/inbox:/run/vuzol-secrets/inbox:ro
+      - /var/lib/vuzol/browser:/run/vuzol-browser:rw
+      - /etc/vuzol/browser-token:/run/vuzol-secrets/browser.token:ro
       - /var/lib/vuzol/vocabulary:/run/vuzol-vocabulary:ro
       - /srv/vuzol/repositories:/srv/vuzol/repositories:ro
       # The owner's Google login (vuzol.cli.google_login); empty until they sign in.

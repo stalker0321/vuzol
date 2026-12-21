@@ -20,6 +20,7 @@ from telegram import (
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 
+from vuzol.assistant.browser import BrowserClient
 from vuzol.assistant.google import GoogleAccount
 from vuzol.assistant.research import Researcher
 from vuzol.assistant.service import AssistantWorker, ProjectRef
@@ -297,6 +298,27 @@ def build_assistant_worker(
         with suppress(TelegramError):
             await bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
 
+    async def send_photo(
+        *,
+        chat_id: int,
+        thread_id: int,
+        photo: bytes,
+        caption: str | None = None,
+        reply_to: int | None = None,
+    ) -> int | None:
+        message = await bot.send_photo(
+            chat_id=chat_id,
+            message_thread_id=thread_id,
+            photo=photo,
+            caption=caption,
+            reply_parameters=(
+                ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
+                if reply_to
+                else None
+            ),
+        )
+        return message.message_id
+
     async def clear_buttons(*, chat_id: int, message_id: int) -> None:
         with suppress(TelegramError):  # already cleared or too old to edit
             await bot.edit_message_reply_markup(
@@ -389,6 +411,16 @@ def build_assistant_worker(
             if config.mail_profile_ids
             else None
         ),
+        browser=(
+            BrowserClient(
+                socket_path=config.browser_socket_path,
+                base_url=config.browser_url,
+                token_file=config.browser_token_file,
+            )
+            if config.browser_socket_path is not None or config.browser_url
+            else None
+        ),
+        send_photo=send_photo,
         owner=owner,
     )
 

@@ -21,9 +21,16 @@ from vuzol.storage.types import DeliveryStatus
 
 # A few seconds for a second message to join the first before the assistant answers.
 SETTLE_SECONDS = 2.0
-# s/e: send or edit a plan; m<n>/x: take an offer from mail, or none of them.
-_BUTTON = re.compile(r"^as:([sex]|m\d):([0-9a-f]{32})$")
-_BUTTON_NOTES = {"s": "🚀 Отправляю…", "e": "✏️ Жду правку", "m": "👌", "x": "Ок, пропускаю"}
+# s/e: send or edit a plan; m<n>/x: take an offer from mail, or none of them;
+# b<n>: run a browser action the owner confirms.
+_BUTTON = re.compile(r"^as:([sex]|[mb]\d):([0-9a-f]{32})$")
+_BUTTON_NOTES = {
+    "s": "🚀 Отправляю…",
+    "e": "✏️ Жду правку",
+    "m": "👌",
+    "b": "🌐 Выполняю…",
+    "x": "Ок, пропускаю",
+}
 
 
 def is_assistant_update(update: Update, settings: Settings) -> bool:

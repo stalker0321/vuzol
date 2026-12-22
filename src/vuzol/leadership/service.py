@@ -939,7 +939,8 @@ async def _waiting_plan_permitted(ctx: _CommandContext) -> bool:
         or ctx.actor.kind is ActorKind.HUMAN
         or (
             source is not None
-            and source.payload.get("wakeup_kind") in {"owner_message", "plan_requested"}
+            and source.payload.get("wakeup_kind")
+            in {"owner_message", "plan_requested", "planning_requested"}
         )
     )
 

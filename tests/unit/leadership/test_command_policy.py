@@ -1,13 +1,16 @@
 """Stage 1 policy, identity, and canonical hash. No database."""
 
 import uuid
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
 from vuzol.config.settings import ProjectLeadSettings, Settings
 from vuzol.leadership.actor import Actor, ActorRejected, server_agent_principal
-from vuzol.leadership.commands import LeadCommand, payload_hash
+from vuzol.leadership.commands import LeadCommand, LeadCommandName, payload_hash
 from vuzol.leadership.policy import integration_branch_rejection
+from vuzol.leadership.service import _CommandContext, _waiting_plan_permitted
 from vuzol.workflows.application import Principal
 
 
@@ -105,3 +108,46 @@ def test_payload_hash_is_stable_and_binds_reason() -> None:
     assert left.canonical_hash() == payload_hash(right)
     assert left.canonical_hash() != changed.canonical_hash()
     assert len(left.canonical_hash()) == 64
+
+
+@pytest.mark.anyio
+async def test_waiting_plan_permitted_allows_legacy_replan_request() -> None:
+    wakeup_id = uuid.uuid4()
+
+    class _FakeSession:
+        def __init__(self, wakeup_kind: str) -> None:
+            self.wakeup_kind = wakeup_kind
+
+        async def get(self, _model: object, key: object) -> object:
+            assert key == wakeup_id
+            return SimpleNamespace(payload={"wakeup_kind": self.wakeup_kind})
+
+    goal_id = uuid.uuid4()
+    command = LeadCommand(
+        name="revise_plan",
+        project_id="pharos",
+        idempotency_key="k",
+        payload={"reason": "owner requested replan"},
+        goal_id=goal_id,
+        expected_version=1,
+        reason="owner requested replan",
+    )
+    actor = Actor.agent(server_agent_principal("pharos"), "worker")
+
+    def build_ctx(wakeup_kind: str) -> _CommandContext:
+        return cast(
+            _CommandContext,
+            SimpleNamespace(
+                uow=SimpleNamespace(),
+                session=_FakeSession(wakeup_kind),
+                actor=actor,
+                name=LeadCommandName.REVISE_PLAN,
+                command=command,
+                goal=SimpleNamespace(waiting_reason="goal_waiting"),
+                delegation=SimpleNamespace(),
+                claim=SimpleNamespace(wakeup_id=wakeup_id),
+            ),
+        )
+
+    assert await _waiting_plan_permitted(build_ctx("planning_requested")) is True
+    assert await _waiting_plan_permitted(build_ctx("wait_ready")) is False

@@ -54,7 +54,13 @@ from vuzol.review.domain import (
     ReviewVerdict,
     ReviewVerdictKind,
 )
-from vuzol.review.partitions import PartitionManifest, build_manifest, verify_chunk_receipts
+from vuzol.review.partitions import (
+    PartitionManifest,
+    build_manifest,
+    compact_data_slices,
+    split_diff_by_file,
+    verify_chunk_receipts,
+)
 from vuzol.review.policy import REVIEW_POLICY_REVISION, IndependentReviewError
 from vuzol.storage.errors import LeaseLost
 from vuzol.storage.models import RoutingDecision, Run, Step, Task
@@ -809,7 +815,12 @@ class IndependentModelReviewer:
                 f"independent review partition has {len(inspection.changed_files)} files; "
                 f"maximum is {_MAX_FILES}; split the change"
             )
-        diff_text = inspection.diff.decode("utf-8", "replace")
+        per_file = split_diff_by_file(inspection.diff)
+        compacted = compact_data_slices(per_file)
+        delivered_diff = inspection.diff
+        for path, blob in compacted.items():
+            delivered_diff = delivered_diff.replace(per_file[path], blob, 1)
+        diff_text = delivered_diff.decode("utf-8", "replace")
         if len(diff_text) > _MAX_DIFF_CHARS:
             raise IndependentReviewError(
                 f"independent review partition diff has {len(diff_text)} characters; "
@@ -818,10 +829,10 @@ class IndependentModelReviewer:
         provider_request = _build_request(
             task=task,
             risk=risk,
-            inspection=inspection,
+            inspection=inspection.model_copy(update={"diff": delivered_diff}),
             base_commit=base_commit,
             result_commit=result_commit,
-            diff_hash=diff_hash,
+            diff_hash=diff_hash or inspection.diff_hash,
             gates=gates,
             mechanical_findings=mechanical_findings,
             task_id=task_id,
@@ -835,7 +846,7 @@ class IndependentModelReviewer:
             + (lease.generation - 1) * (_MAX_PARTITIONS + 1)
             + call_ordinal,
             partition_id=partition_id,
-            diff_truncated=diff_truncated,
+            diff_truncated=diff_truncated or bool(compacted),
             work_context=work_context,
         )
         try:
@@ -913,8 +924,6 @@ class IndependentModelReviewer:
         work_context: tuple[ContextItem, ...] = (),
         attempt_base: int = 0,
     ) -> ReviewVerdict:
-        from vuzol.review.partitions import split_diff_by_file
-
         per_file = split_diff_by_file(inspection.diff)
         single_blob = set(per_file.keys()) == {"__full__"}
         if not single_blob:

@@ -1105,3 +1105,89 @@ async def test_no_change_review_calls_model_with_untrusted_executor_claim(accept
     assert bundle["diff"] == ""
     assert bundle["requested_outcomes"] == task.task_draft["requested_outcomes"]
     assert bundle["constraints"] == task.task_draft["constraints"]
+
+
+# --- Data-artifact diff compaction ---
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("with_code_partitions", [False, True])
+async def test_oversized_data_artifact_is_compacted_for_review(
+    with_code_partitions: bool,
+) -> None:
+    path = "evidence/sonnet_audit_sample.json"
+    data = _file_diff(path, b"+[\n" + b'+  {"sample": "value"},\n' * 7_000 + b"+]\n")
+    assert len(data) > 150_000
+    code = ("a.py", "z.py") if with_code_partitions else ()
+    diff = data + b"".join(_file_diff(name, b"+" + _big_body()) for name in code)
+    inspection = GitInspection(head="b" * 40, branch="task", changed_files=(path, *code), diff=diff)
+    manifest = build_manifest(
+        inspection,
+        RiskLevel.HIGH,
+        base_commit="a" * 40,
+        result_commit="b" * 40,
+        max_files_per_partition=80,
+        max_chars_per_partition=120_000,
+    )
+    assert manifest.truncated
+    assert manifest.diff_hash == inspection.diff_hash
+    assert [p.diff_truncated for p in manifest.partitions if path in p.files] == [True]
+
+    registries, adapters = _registries_and_adapter(_pass_result())
+    reviewer = _reviewer(registries, adapters)
+    verdict = await reviewer.review(
+        task=_task(),  # type: ignore[arg-type]
+        risk=RiskLevel.HIGH,
+        inspection=inspection,
+        base_commit="a" * 40,
+        result_commit="b" * 40,
+        diff_hash=None,
+        gates=[{"exit_code": 0}],
+        mechanical_findings=(),
+        request_ids=(uuid.uuid4(), uuid.uuid4(), uuid.uuid4()),
+        timeout_seconds=120,
+        cancellation=CancellationContext(),
+        lease=_lease(),
+    )
+    assert verdict.allows_progress
+    assert verdict.diff_hash == inspection.diff_hash
+    payloads = [
+        json.loads("".join(item.content for item in call.args[0].context))
+        for call in adapters.get.return_value.execute.await_args_list
+    ]
+    (payload,) = [item for item in payloads if path in item.get("diff", "")]
+    assert payload["diff_truncated"] is True
+    assert f"diff --git a/{path} b/{path}" in payload["diff"]
+    assert len(payloads) == (3 if with_code_partitions else 1)  # +1 cross-partition call
+    assert "[... omitted " in payload["diff"]
+    assert f"sha256={hashlib.sha256(data).hexdigest()}" in payload["diff"]
+    assert len(payload["diff"]) <= 120_000
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["large.py", "infra/cluster.json"])
+async def test_oversized_code_and_privileged_files_are_not_compacted(path: str) -> None:
+    inspection = GitInspection(
+        head="b" * 40,
+        branch="task",
+        changed_files=(path,),
+        diff=_file_diff(path, b"+" + b"x" * 120_001 + b"\n"),
+    )
+    registries, adapters = _registries_and_adapter(_pass_result())
+    reviewer = _reviewer(registries, adapters)
+    with pytest.raises(IndependentReviewError, match="maximum is 120000"):
+        await reviewer.review(
+            task=_task(),  # type: ignore[arg-type]
+            risk=RiskLevel.HIGH,
+            inspection=inspection,
+            base_commit="a" * 40,
+            result_commit="b" * 40,
+            diff_hash=None,
+            gates=[{"exit_code": 0}],
+            mechanical_findings=(),
+            request_ids=(uuid.uuid4(), uuid.uuid4(), uuid.uuid4()),
+            timeout_seconds=30,
+            cancellation=CancellationContext(),
+            lease=_lease(),
+        )
+    adapters.get.return_value.execute.assert_not_awaited()

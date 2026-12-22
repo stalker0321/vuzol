@@ -31,6 +31,12 @@ AGGREGATE_SCHEMA = "review-aggregate.v1"
 
 _DIFF_GIT_PREFIX = b"diff --git "
 
+# Data artifacts above this size are shown to the reviewer as head + tail.
+_MAX_DATA_FILE_DIFF_CHARS = 40_000
+_DATA_DIFF_HEAD_CHARS = 15_000
+_DATA_DIFF_TAIL_CHARS = 10_000
+_DATA_FILE_SUFFIXES = (".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".txt", ".log")
+
 
 class Partition(FrozenModel):
     partition_id: str
@@ -151,6 +157,37 @@ def split_diff_by_file(diff: bytes) -> dict[str, bytes]:
     return out
 
 
+def compact_data_slices(per_file: dict[str, bytes]) -> dict[str, bytes]:
+    """Return compacted replacements for oversized data-artifact diff slices.
+
+    Only lockfiles, generated files and data files by suffix are eligible;
+    privileged files never are. The result holds only the compacted paths.
+    Unattributable diffs (``__full__``) are never compacted.
+    """
+
+    if set(per_file) == {"__full__"}:
+        return {}
+    compacted: dict[str, bytes] = {}
+    for path, blob in per_file.items():
+        file_class = classify_file(path)
+        if file_class is FileClass.PRIVILEGED or not (
+            file_class in (FileClass.LOCKFILE, FileClass.GENERATED)
+            or path.lower().endswith(_DATA_FILE_SUFFIXES)
+        ):
+            continue
+        text = blob.decode("utf-8", "replace")
+        if len(text) <= _MAX_DATA_FILE_DIFF_CHARS:
+            continue
+        omitted = len(text) - _DATA_DIFF_HEAD_CHARS - _DATA_DIFF_TAIL_CHARS
+        marker = (
+            f"\n[... omitted {omitted} characters of data file {path} "
+            f"(total {len(text)} chars, sha256={hashlib.sha256(blob).hexdigest()}) ...]\n"
+        )
+        shown = text[:_DATA_DIFF_HEAD_CHARS] + marker + text[-_DATA_DIFF_TAIL_CHARS:]
+        compacted[path] = shown.encode("utf-8", "replace")
+    return compacted
+
+
 def validate_manifest(
     manifest: PartitionManifest,
     changed_files: Sequence[str],
@@ -211,6 +248,8 @@ def build_manifest(
                 "partition manifest has no diff content for required files: "
                 + ", ".join(missing[:5])
             )
+    compacted = compact_data_slices(per_file)
+    delivered = {**per_file, **compacted}
 
     file_classes = {path: classify_file(path) for path in changed}
     generated = tuple(sorted(p for p in changed if file_classes[p] is FileClass.GENERATED))
@@ -220,7 +259,7 @@ def build_manifest(
     buckets: list[list[str]] = []
     bucket_chars: list[int] = []
     for path in changed:
-        size = len(inspection.diff) // max(len(changed), 1) if single_blob else len(per_file[path])
+        size = len(inspection.diff) // max(len(changed), 1) if single_blob else len(delivered[path])
         placed = False
         for index, bucket in enumerate(buckets):
             if len(bucket) < max_files_per_partition and (
@@ -247,9 +286,13 @@ def build_manifest(
             truncated = overall_truncated
         else:
             blob = b"".join(per_file[path] for path in files)
-            char_count = len(blob.decode("utf-8", "replace"))
+            # The digest pins the real change; the size is what gets delivered.
             digest = hashlib.sha256(blob).hexdigest() if blob else None
-            truncated = char_count > max_chars_per_partition
+            shown = b"".join(delivered[path] for path in files)
+            char_count = len(shown.decode("utf-8", "replace"))
+            truncated = char_count > max_chars_per_partition or any(
+                path in compacted for path in files
+            )
             if truncated:
                 overall_truncated = True
         level = max(

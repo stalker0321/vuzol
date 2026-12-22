@@ -1,6 +1,7 @@
 """The owner learns why the lead stalled, not only that it did."""
 
 import uuid
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -29,7 +30,9 @@ def _goal() -> ManagedGoal:
     )
 
 
-def _patch(monkeypatch: pytest.MonkeyPatch, *, head: str | None, observations: list[dict]) -> None:
+def _patch(
+    monkeypatch: pytest.MonkeyPatch, *, head: str | None, observations: list[dict[str, Any]]
+) -> None:
     monkeypatch.setattr("vuzol.leadership.service._current_head", AsyncMock(return_value=head))
     monkeypatch.setattr(
         "vuzol.leadership.service._pending_observations", AsyncMock(return_value=observations)
@@ -47,6 +50,7 @@ async def test_message_quotes_the_last_lead_reply(monkeypatch: pytest.MonkeyPatc
     session.scalar.return_value = {"reply": "Проверяю, что тесты зелёные, и закрываю цель."}
     goal = _goal()
     await request_owner_recovery(session, goal, "continuation_without_progress")
+    assert goal.wakeup_condition is not None
     question = goal.wakeup_condition["question"]
     assert "Проверяю, что тесты зелёные, и закрываю цель." in question
     assert question.index("Последнее, что он написал") < question.index("«закрой цель»")
@@ -59,6 +63,7 @@ async def test_message_names_an_unreadable_snapshot(monkeypatch: pytest.MonkeyPa
     session = AsyncMock()
     goal = _goal()
     await request_owner_recovery(session, goal, "continuation_without_progress")
+    assert goal.wakeup_condition is not None
     question = goal.wakeup_condition["question"]
     assert "Не удалось прочитать итоговые файлы" in question  # noqa: RUF001
     assert "«покажи, что осталось»" in question
@@ -74,6 +79,7 @@ async def test_message_without_any_context_keeps_the_suggestions(
     session.scalar.return_value = None
     goal = _goal()
     await request_owner_recovery(session, goal, "continuation_without_progress")
+    assert goal.wakeup_condition is not None
     question = goal.wakeup_condition["question"]
     assert "остановился" in question
     assert "«закрой цель»" in question

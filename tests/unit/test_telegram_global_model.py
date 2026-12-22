@@ -21,21 +21,21 @@ from .test_telegram_model_command import _Update
 
 
 def test_control_update_parses_global_callbacks() -> None:
-    menu = control_update(_Update("v3:gm:b"), "bot")
+    menu = control_update(_Update("v3:gm:b"), "bot")  # type: ignore[arg-type]
     assert isinstance(menu, ControlUpdate) and menu.action_kind == "global_model_matrix_menu"
-    slot = control_update(_Update("v3:gm:s:reviewer_strong"), "bot")
+    slot = control_update(_Update("v3:gm:s:reviewer_strong"), "bot")  # type: ignore[arg-type]
     assert isinstance(slot, ControlUpdate)
     assert slot.action_kind == "global_model_matrix_slot"
     assert slot.preference_slot == "reviewer_strong"
     sample = "0123456789abcdef"
-    pick = control_update(_Update(f"v3:gm:p:reviewer_strong:{sample}"), "bot")
+    pick = control_update(_Update(f"v3:gm:p:reviewer_strong:{sample}"), "bot")  # type: ignore[arg-type]
     assert isinstance(pick, ControlUpdate)
     assert pick.action_kind == "global_model_matrix_pick"
     assert pick.preference_profile_token == sample and pick.preference_revision is None
-    auto = control_update(_Update("v3:gm:p:lead:auto"), "bot")
+    auto = control_update(_Update("v3:gm:p:lead:auto"), "bot")  # type: ignore[arg-type]
     assert isinstance(auto, ControlUpdate) and auto.preference_profile_token is None
-    assert control_update(_Update("v3:gm:s"), "bot") is None
-    assert control_update(_Update("v3:gm:p:lead"), "bot") is None
+    assert control_update(_Update("v3:gm:s"), "bot") is None  # type: ignore[arg-type]
+    assert control_update(_Update("v3:gm:p:lead"), "bot") is None  # type: ignore[arg-type]
     assert len(f"v3:gm:p:reviewer_strong:{sample}".encode()) <= 64
 
 
@@ -116,6 +116,7 @@ async def test_apply_global_pick_updates_projects_and_refreshes(monkeypatch) -> 
     await apply_global_matrix(
         session, runtime=_runtime(profile, rows), update=update, identity=uuid4()
     )
+    assert set_global.await_args is not None
     assert set_global.await_args.kwargs["profile_id"] == profile.id
     assert set_global.await_args.kwargs["slot"] == "lead"
     assert (

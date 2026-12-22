@@ -40,9 +40,11 @@ from vuzol.storage.models import (
 )
 from vuzol.storage.types import IntakeStatus, TaskStatus
 from vuzol.storage.unit_of_work import UnitOfWork
+from vuzol.telegram.deploy import handle_deploy_command, is_deploy_topic
 from vuzol.telegram.domain import IngressResult, IngressStatus, MessageUpdate
 from vuzol.telegram.layout import (
     HELP_CARD_ROLE,
+    is_deploy_command,
     is_help_command,
     is_import_command,
     is_model_command,
@@ -149,6 +151,14 @@ class TelegramIngressService:
                 if not topic.enabled:
                     raise TelegramPolicyError("status dashboard topic is disabled")
                 return await self._handle_dashboard_update(update, topic)
+            if is_deploy_command(update.text):
+                if not is_deploy_topic(topic):
+                    raise TelegramPolicyError(
+                        "/deploy is only available in the System or vuzol project topic"
+                    )
+                if not topic.enabled:
+                    raise TelegramPolicyError("topic is disabled")
+                return await handle_deploy_command(self._runtime, self._session_factory, update)
             if is_model_command(update.text):
                 if topic.kind is not TopicKind.SYSTEM and (
                     topic.kind is not TopicKind.PROJECT or topic.project_id is None

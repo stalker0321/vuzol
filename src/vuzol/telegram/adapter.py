@@ -20,6 +20,12 @@ from telegram.ext import (
 )
 
 from vuzol.config import ScopedSecretResolver, Settings
+from vuzol.telegram.deploy import (
+    CANCELLED_TEXT,
+    QUEUED_TEXT,
+    UNAVAILABLE_TEXT,
+    UNKNOWN_TARGET_TEXT,
+)
 from vuzol.telegram.domain import (
     AttachmentKind,
     ControlUpdate,
@@ -110,6 +116,10 @@ def _done_answer(update: ControlUpdate | WorkPackageControlUpdate) -> str | None
 
 def _callback_answer(result: IngressResult | None) -> tuple[str | None, bool]:
     chat_messages = {
+        "deploy_queued": QUEUED_TEXT,
+        "deploy_cancelled": CANCELLED_TEXT,
+        "deploy_target_unknown": UNKNOWN_TARGET_TEXT,
+        "deploy_queue_unavailable": UNAVAILABLE_TEXT,
         "memory_undone": "Отменено",
         "memory_forgotten": "🗑 Забыл",
         "memory_already_undone": "Уже отменено",
@@ -660,6 +670,28 @@ def control_update(update: Update, bot_id: str) -> ControlUpdate | WorkPackageCo
             naming_revision=revision,
             naming_option_index=option_index,
         )
+    if parts[:2] == ["v3", "dp"]:
+        deploy_sha: str | None = None
+        if len(parts) == 3 and parts[2] == "cancel":
+            action_kind = "deploy_cancel"
+        elif len(parts) == 4 and parts[2] == "go":
+            action_kind, deploy_sha = "deploy_go", parts[3]
+        else:
+            return None
+        try:
+            return ControlUpdate(
+                bot_id=bot_id,
+                update_id=update.update_id,
+                callback_query_id=query.id,
+                chat_id=query.message.chat.id,
+                user_id=user.id,
+                message_thread_id=message_thread_id,
+                message_id=message_id,
+                action_kind=action_kind,
+                deploy_sha=deploy_sha,
+            )
+        except ValueError:
+            return None
     if parts[:2] == ["v3", "gm"]:
         if len(query.data.encode()) > 64 or len(parts) < 3:
             return None
@@ -890,7 +922,11 @@ async def dispatch_update(
     update: Update, *, bot_id: str, on_message: MessageHandlerFn, on_control: ControlHandlerFn
 ) -> None:
     query = update.callback_query
-    if query is not None and isinstance(query.data, str) and query.data.startswith(("v1:", "v2:")):
+    if (
+        query is not None
+        and isinstance(query.data, str)
+        and query.data.startswith(("v1:", "v2:", "v3:"))
+    ):
         converted = control_update(update, bot_id)
         if converted is not None:
             result = await on_control(converted)
@@ -940,6 +976,6 @@ def build_long_polling_application(
         builder = builder.post_stop(post_stop)
     application = builder.build()
 
-    application.add_handler(CallbackQueryHandler(handle_control, pattern=r"^v[12]:"))
+    application.add_handler(CallbackQueryHandler(handle_control, pattern=r"^v[123]:"))
     application.add_handler(MessageHandler(filters.ALL, handle_message))
     return application

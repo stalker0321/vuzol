@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -126,9 +127,7 @@ def test_access_defaults_are_closed() -> None:
     assert not access.allow_submit
     assert not access.allow_auto_approve
     assert not access.allow_scout
-    work = WorkRequest(
-        project_id="p", request_id="00000000-0000-0000-0000-000000000001", request="x"
-    )
+    work = WorkRequest(project_id="p", request_id=UUID(int=1), request="x")
     assert not work.auto_execute and not work.queue_if_busy
 
 

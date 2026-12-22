@@ -5,6 +5,7 @@ import json
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -132,8 +133,8 @@ async def test_a_revoked_login_is_a_google_error(tmp_path):
         await google.events(date(2026, 1, 1), date(2026, 1, 1))
 
 
-def capture(tmp_path: Path) -> tuple[GoogleAccount, list[dict]]:
-    bodies: list[dict] = []
+def capture(tmp_path: Path) -> tuple[GoogleAccount, list[dict[str, Any]]]:
+    bodies: list[dict[str, Any]] = []
 
     def handler(request):
         bodies.append(json.loads(request.content))

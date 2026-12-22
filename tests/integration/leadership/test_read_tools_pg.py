@@ -221,10 +221,10 @@ async def test_revoked_authority_stops_tools_or_reinvoke_without_commands(
         goal_id = await _enable(factory, await _session(factory))
         original = read_tools.execute_read
 
-        async def revoke(factory, snapshot, call):
+        async def revoke(factory, snapshot, call, **kwargs):
             if boundary == "before_read":
                 assert (await control(factory, goal_id, "revoke_delegation")).status == "applied"
-            result = await original(factory, snapshot, call)
+            result = await original(factory, snapshot, call, **kwargs)
             assert (await control(factory, goal_id, "revoke_delegation")).status == "applied"
             return result
 

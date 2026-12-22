@@ -139,6 +139,7 @@ services:
       - *registry
       - *accounts
       - /srv/vuzol/repositories:/srv/vuzol/repositories:ro
+      - /var/lib/vuzol/deploy:/var/lib/vuzol/deploy
 
   telegram-delivery:
     <<: *app
@@ -278,6 +279,7 @@ services:
       - /srv/vuzol/repositories:/srv/vuzol/repositories:ro
       - /etc/vuzol/sandbox-seccomp.json:/etc/vuzol/sandbox-seccomp.json:ro
       - /var/lib/vuzol/secrets/jev-openrouter.key:/run/vuzol-secrets/jev-openrouter.key:ro
+      - /var/lib/vuzol/deploy:/var/lib/vuzol/deploy
 
   # Public MCP endpoint, reverse-proxied by Caddy at https://<public host>/mcp.
   mcp:

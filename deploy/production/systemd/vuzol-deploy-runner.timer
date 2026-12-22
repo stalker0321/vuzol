@@ -1,0 +1,12 @@
+# Managed by deploy/production. Do not add drop-ins; edit this file and redeploy.
+[Unit]
+Description=Check for a queued Vuzol deploy
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=15s
+# The default accuracy of one minute would swallow the 15 second period.
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

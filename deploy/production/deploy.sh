@@ -8,7 +8,7 @@ REPO=${VUZOL_SOURCE_REPO:-/srv/vuzol/repo}
 UV=${UV:-/usr/local/bin/uv}
 RELEASES=/opt/vuzol/releases
 UNITS="vuzol-executor.service vuzol-applier.service vuzol-static-publisher-worker.service vuzol-project-setup.service"
-TIMERS="vuzol-opencode-usage.timer vuzol-backup.timer vuzol-retention.timer vuzol-health-report.timer vuzol-health-alert.timer"
+TIMERS="vuzol-opencode-usage.timer vuzol-backup.timer vuzol-retention.timer vuzol-health-report.timer vuzol-health-alert.timer vuzol-deploy-runner.timer"
 KEEP=3
 
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
@@ -18,10 +18,13 @@ TAG=$(echo "$SHA" | cut -c1-12)
 REL=$RELEASES/$TAG
 IMAGE=vuzol:$TAG
 
-exec 9>/run/vuzol-deploy.lock
-flock -n 9 || { echo "another deploy is running" >&2; exit 1; }
+# vuzol-deploy-runner.sh already holds this lock around its deploy and rollback.
+if [ "${VUZOL_DEPLOY_LOCK_HELD:-}" != 1 ]; then
+  exec 9>/run/vuzol-deploy.lock
+  flock -n 9 || { echo "another deploy is running" >&2; exit 1; }
+fi
 
-for unit in $UNITS vuzol-opencode-usage.service vuzol-backup.service vuzol-retention.service vuzol-health-report.service vuzol-health-alert.service; do
+for unit in $UNITS vuzol-opencode-usage.service vuzol-backup.service vuzol-retention.service vuzol-health-report.service vuzol-health-alert.service vuzol-deploy-runner.service; do
   if [ -d "/etc/systemd/system/$unit.d" ]; then
     echo "drop-ins found in /etc/systemd/system/$unit.d; fold them into deploy/production/systemd" >&2
     exit 1
@@ -53,6 +56,12 @@ mv /opt/vuzol/current.env.new /opt/vuzol/current.env
 ln -sfn "$REL" /opt/vuzol/current.new
 mv -T /opt/vuzol/current.new /opt/vuzol/current
 install -m 0755 "$REL/deploy/production/vuzol-compose" /usr/local/bin/vuzol-compose
+# Releases older than the runner lack it; rolling back to one keeps the installed copy.
+if [ -f "$REL/deploy/production/vuzol-deploy-runner.sh" ]; then
+  install -m 0755 "$REL/deploy/production/vuzol-deploy-runner.sh" /usr/local/bin/vuzol-deploy-runner.sh
+fi
+# The queued deploy: ingress (container UID 1000) writes it, the executor reads it.
+install -d -o 1000 -g vuzol-executor -m 2775 /var/lib/vuzol/deploy
 
 install -m 0644 "$REL"/deploy/production/systemd/*.service "$REL"/deploy/production/systemd/*.timer \
   /etc/systemd/system/

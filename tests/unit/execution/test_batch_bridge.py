@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from pydantic import HttpUrl
 
 from vuzol.config.models import CostClass, LaunchMode, ProviderProfileConfig, ProviderRole
 from vuzol.config.registries import (
@@ -163,10 +164,10 @@ def test_build_batch_bridge_spec_pi_and_openai_compatible(
         provider="pi",
         model="deepseek-v4.1-flash",
         launch_mode=LaunchMode.CLI,
-        roles=(ProviderRole.EXECUTOR,),
-        capabilities=(),
+        roles=frozenset({ProviderRole.EXECUTOR}),
+        capabilities=frozenset(),
         cost_class=CostClass.CHEAP,
-        supported_task_types=("code",),
+        supported_task_types=frozenset({"code"}),
         runtime_identity="vuzol-sandbox",
         state_directory=pi_state,
         credential_required=False,
@@ -177,11 +178,11 @@ def test_build_batch_bridge_spec_pi_and_openai_compatible(
         provider="openai-compatible",
         model="deepseek-chat",
         launch_mode=LaunchMode.API,
-        roles=(ProviderRole.SUMMARIZER,),
-        capabilities=(),
+        roles=frozenset({ProviderRole.SUMMARIZER}),
+        capabilities=frozenset(),
         cost_class=CostClass.CHEAP,
-        supported_task_types=("code",),
-        api_base_url="https://api.deepseek.com/v1",
+        supported_task_types=frozenset({"code"}),
+        api_base_url=HttpUrl("https://api.deepseek.com/v1"),
         credential_reference="env:BATCH_DEEPSEEK_KEY",
         credential_required=True,
         concurrency_limit=4,
@@ -298,7 +299,7 @@ async def test_connect_proxy_bridge_auth_model_limit_and_relay(tmp_path: Path) -
         server_hostname: str | None = None,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         del family, timeout_seconds, ssl_context, server_hostname
-        return await asyncio.open_connection(str(sockaddr[0]), int(sockaddr[1]))  # type: ignore[arg-type]
+        return await asyncio.open_connection(str(sockaddr[0]), int(sockaddr[1]))  # type: ignore[call-overload]
 
     proxy_srv = await asyncio.start_server(
         lambda r, w: _handle_client(r, w, policy, state), "127.0.0.1", 0

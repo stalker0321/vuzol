@@ -50,7 +50,10 @@ def is_sensitive_path(raw_path: str) -> bool:
 
 
 def _validate_rel_path(raw: str, *, allow_empty: bool = False) -> str:
-    cleaned = raw.strip().lstrip("./")
+    cleaned = raw.strip()
+    # Drop only "./" prefixes: stripping characters would turn ".env" into "env".
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
     if not cleaned or cleaned == ".":
         if allow_empty:
             return ""
@@ -108,9 +111,12 @@ async def _run_git(repo_path: Path, *args: str, allow_exit_codes: tuple[int, ...
 def _worktree_file(repo_path: Path, rel: str) -> str | None:
     resolved = (repo_path / rel).resolve()
     try:
-        resolved.relative_to(repo_path.resolve())
+        target = resolved.relative_to(repo_path.resolve())
     except ValueError:
         raise ValueError("unsafe_path") from None
+    # A symlink with a harmless name must not expose a secret file or .git.
+    if is_sensitive_path(target.as_posix()):
+        raise PermissionError("sensitive_path_blocked")
     if not resolved.is_file():
         return None
     return resolved.read_text(encoding="utf-8", errors="replace")
@@ -184,6 +190,7 @@ async def search_repo_code(
     repo_path: Path,
     *,
     query: str,
+    path: str = "",
     glob: str | None = None,
     ref: str | None = None,
     max_matches: int = 50,
@@ -192,13 +199,18 @@ async def search_repo_code(
     if not cleaned_query or len(cleaned_query) > 300:
         raise ValueError("invalid_query")
     safe_ref = _validate_ref(ref) or "HEAD"
+    rel = _validate_rel_path(path, allow_empty=True)
     limit = max(1, min(max_matches, 200))
     args = ["grep", "-n", "-I", "-F", "-e", cleaned_query, safe_ref]
+    pathspec = rel
     if glob is not None and glob.strip():
         cleaned_glob = glob.strip()
         if cleaned_glob.startswith("-") or not _GLOB_RE.match(cleaned_glob):
             raise ValueError("invalid_glob")
-        args.extend(["--", cleaned_glob])
+        # Git ORs several pathspecs, so a path narrows the glob by prefixing it.
+        pathspec = f"{rel}/{cleaned_glob}" if rel else cleaned_glob
+    if pathspec:
+        args.extend(["--", pathspec])
     raw = await _run_git(repo_path, *args, allow_exit_codes=(0, 1))
     matches: list[dict[str, Any]] = []
     prefix = f"{safe_ref}:"
@@ -232,7 +244,7 @@ async def search_repo_code(
 async def git_inspect(
     repo_path: Path,
     *,
-    mode: Literal["log", "diff", "show", "branches"] = "log",
+    mode: Literal["log", "status", "diff", "show", "branches"] = "log",
     ref: str | None = None,
     base_ref: str | None = None,
     path: str | None = None,
@@ -264,6 +276,22 @@ async def git_inspect(
                     }
                 )
         return {"mode": "branches", "branches": branches}
+    if mode == "status":
+        # Stay read-only: no index refresh, and no repository-configured monitor hook.
+        args = [
+            "-c",
+            "core.fsmonitor=false",
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--branch",
+            "-z",
+        ]
+        if safe_path:
+            args.extend(["--", safe_path])
+        raw = await _run_git(repo_path, *args)
+        text, truncated = _truncate(_redact_sensitive_status(raw))
+        return {"mode": "status", "truncated": truncated, "output": text}
     if mode == "log":
         target = safe_ref or "HEAD"
         args = [
@@ -313,6 +341,25 @@ async def git_inspect(
             "output": text,
         }
     raise ValueError("unsupported_git_mode")
+
+
+def _redact_sensitive_status(porcelain: str) -> str:
+    """Drop entries for sensitive files from NUL-separated porcelain v1 output."""
+    out: list[str] = []
+    fields = iter(porcelain.split("\0"))
+    for entry in fields:
+        if not entry:
+            continue
+        if entry.startswith("## "):
+            out.append(entry)
+            continue
+        state, paths = entry[:2], [entry[3:]]
+        # A rename or copy carries its source path in the following field.
+        if "R" in state or "C" in state:
+            paths.append(next(fields, ""))
+        if not any(is_sensitive_path(p) for p in paths):
+            out.append(f"{state} {' <- '.join(paths)}")
+    return "\n".join(out)
 
 
 def _redact_sensitive_diff(patch: str) -> str:

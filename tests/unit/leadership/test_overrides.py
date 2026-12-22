@@ -5,11 +5,14 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import HttpUrl
 
 from vuzol.config.models import (
+    BudgetMode,
     Capability,
     CostClass,
     LaunchMode,
@@ -23,7 +26,7 @@ from vuzol.config.registries import (
     SandboxRegistry,
     TopicRegistry,
 )
-from vuzol.config.settings import ExecutionNode, Settings
+from vuzol.config.settings import ExecutionNode, ExecutionSettings, Settings
 from vuzol.discussion.domain import PlanDraft, PlanItemDraft, canonical_plan_body
 from vuzol.discussion.service import _plan_from_revision_body
 from vuzol.leadership.overrides import (
@@ -35,8 +38,8 @@ from vuzol.leadership.overrides import (
     validate_node_profile_pair,
 )
 from vuzol.leadership.planning import parse_plan_response
-from vuzol.providers.policy import BudgetMode
-from vuzol.providers.routing import _resolve_route_pins, claim_routed_step
+from vuzol.providers.routing import _resolve_route_pins, _RoutePinResolution, claim_routed_step
+from vuzol.storage.models import Run, Step, Task
 from vuzol.storage.types import QueueClass, StepStatus
 
 
@@ -48,15 +51,17 @@ def _cli_profile(
         provider=provider,
         model=model,
         launch_mode=LaunchMode.CLI,
-        roles=(ProviderRole.EXECUTOR,),
-        capabilities=(
-            Capability.REPOSITORY_READ,
-            Capability.FILESYSTEM_WRITE,
-            Capability.CODE_EDIT,
-            Capability.PROJECT_SHELL,
+        roles=frozenset({ProviderRole.EXECUTOR}),
+        capabilities=frozenset(
+            {
+                Capability.REPOSITORY_READ,
+                Capability.FILESYSTEM_WRITE,
+                Capability.CODE_EDIT,
+                Capability.PROJECT_SHELL,
+            }
         ),
         cost_class=CostClass.BALANCED,
-        supported_task_types=("code",),
+        supported_task_types=frozenset({"code"}),
         sandbox_required=True,
         credential_required=False,
         runtime_identity=f"id-{profile_id}",
@@ -71,11 +76,11 @@ def _api_profile(profile_id: str, model: str) -> ProviderProfileConfig:
         provider="openai-compatible",
         model=model,
         launch_mode=LaunchMode.API,
-        roles=(ProviderRole.SUMMARIZER,),
-        capabilities=(),
+        roles=frozenset({ProviderRole.SUMMARIZER}),
+        capabilities=frozenset(),
         cost_class=CostClass.CHEAP,
-        supported_task_types=("code",),
-        api_base_url="https://api.deepseek.com/v1",
+        supported_task_types=frozenset({"code"}),
+        api_base_url=HttpUrl("https://api.deepseek.com/v1"),
         credential_reference="env:TEST_API_KEY",
         credential_required=True,
         concurrency_limit=4,
@@ -260,21 +265,29 @@ async def test_resolve_route_pins_honors_worker_override_and_remote_pi_fallback(
         revision="rev-1",
     )
     settings = Settings(
-        execution={"default_executor_profile_id": "claude-a-opus-medium"},
+        execution=ExecutionSettings(default_executor_profile_id="claude-a-opus-medium"),
     )
     session = AsyncMock()
-    step = SimpleNamespace(
-        step_type="execute_code", executor_profile_id=None, failure_category=None, payload={}
+    step = cast(
+        Step,
+        SimpleNamespace(
+            step_type="execute_code", executor_profile_id=None, failure_category=None, payload={}
+        ),
     )
-    task = SimpleNamespace(project_id=None, task_type="code")
+    task = cast(Task, SimpleNamespace(project_id=None, task_type="code"))
     req_caps = frozenset(
         {Capability.REPOSITORY_READ, Capability.FILESYSTEM_WRITE, Capability.CODE_EDIT}
     )
 
-    run_override = SimpleNamespace(
-        selected_route={"step_override": {"worker_profile": "agy-a-neon", "target_node": "local"}},
-        budget_mode=BudgetMode.BALANCED.value,
-        workflow_type="standard",
+    run_override = cast(
+        Run,
+        SimpleNamespace(
+            selected_route={
+                "step_override": {"worker_profile": "agy-a-neon", "target_node": "local"}
+            },
+            budget_mode=BudgetMode.BALANCED.value,
+            workflow_type="standard",
+        ),
     )
     pins = await _resolve_route_pins(
         session,
@@ -292,13 +305,17 @@ async def test_resolve_route_pins_honors_worker_override_and_remote_pi_fallback(
         estimated_input=1000,
         requested_output=1000,
     )
+    assert isinstance(pins, _RoutePinResolution)
     assert pins.trusted_profile_id == "agy-a-neon"
     assert pins.pin_family_ids == frozenset({"agy-a-neon"})
 
-    run_remote = SimpleNamespace(
-        selected_route={"step_override": {"target_node": "gcp"}},
-        budget_mode=BudgetMode.BALANCED.value,
-        workflow_type="standard",
+    run_remote = cast(
+        Run,
+        SimpleNamespace(
+            selected_route={"step_override": {"target_node": "gcp"}},
+            budget_mode=BudgetMode.BALANCED.value,
+            workflow_type="standard",
+        ),
     )
     pins_remote = await _resolve_route_pins(
         session,
@@ -316,6 +333,7 @@ async def test_resolve_route_pins_honors_worker_override_and_remote_pi_fallback(
         estimated_input=1000,
         requested_output=1000,
     )
+    assert isinstance(pins_remote, _RoutePinResolution)
     assert pins_remote.trusted_profile_id == "pi-opencode-go-a"
     assert pins_remote.pin_family_ids == frozenset({"pi-opencode-go-a"})
 

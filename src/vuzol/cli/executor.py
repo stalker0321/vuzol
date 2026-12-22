@@ -55,6 +55,7 @@ from vuzol.leadership.composition import (
 from vuzol.leadership.dreaming import enqueue_dreams
 from vuzol.leadership.worker import ProjectLeadWorker
 from vuzol.observability import configure_logging, get_logger
+from vuzol.ops.deploy_queue import is_deploy_draining
 from vuzol.projects.capability_provisioning import (
     CapabilityProvisioningHandler,
     OfflineCapabilityInstaller,
@@ -139,6 +140,10 @@ class ExecutorChain:
             )
             if worker is not None
         )
+
+    def coding_lanes(self) -> tuple[ExecutorLane, ...]:
+        """Lanes that start coding sandboxes; a queued deploy pauses them."""
+        return (self._providers, *self._node_providers)
 
     async def recover_if_due(self) -> None:
         if self._recovery is not None and time.monotonic() >= self._next_recovery:
@@ -884,9 +889,13 @@ async def _run_loop(
     last_line_refresh = -line_refresh_seconds
     last_dream_tick = -60.0
 
+    coding_lanes = processor.coding_lanes()
+
     async def run_lane(lane: ExecutorLane) -> None:
         while not stop.is_set():
-            worked = await lane.process_one()
+            # Running sandboxes finish; nothing new is claimed until the deploy is over.
+            paused = lane in coding_lanes and is_deploy_draining()
+            worked = False if paused else await lane.process_one()
             if not worked:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stop.wait(), timeout=poll_interval)

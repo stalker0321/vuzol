@@ -6,12 +6,14 @@ from __future__ import annotations
 import json
 import uuid
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from vuzol.inbox.schemas import Answer, Lookup
 from vuzol.inbox.service import InboxWorker, _comment_question
+from vuzol.storage.models import InboxItem
 
 
 @pytest.fixture
@@ -107,7 +109,12 @@ async def test_answer_without_conversation(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(worker, "_enqueue", AsyncMock())
 
     await worker._answer(
-        [_record()], "стоит ли?", 1, reply_to=2, key="batch", include_conversation=False
+        [cast(InboxItem, _record())],
+        "стоит ли?",
+        1,
+        reply_to=2,
+        key="batch",
+        include_conversation=False,
     )
 
     conversation.assert_not_awaited()

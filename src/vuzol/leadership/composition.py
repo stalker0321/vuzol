@@ -572,6 +572,7 @@ class _TurnModels:
             adapter,
             limits=self._settings.limits,
             timeout_seconds=self._settings.project_lead.inference_timeout_seconds,
+            repository=self._repositories.get(snapshot.project_id),
         ).decide(snapshot)
 
     async def verify(self, goal_id: uuid.UUID, *, claim: TurnClaim) -> None:

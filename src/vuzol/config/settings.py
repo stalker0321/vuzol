@@ -729,6 +729,7 @@ class ProjectSetupSettings(BaseModel):
     )
     compose_services: tuple[str, ...] = (
         "interpreter",
+        "personal",
         "telegram-ingress",
         "telegram-delivery",
         "worker",

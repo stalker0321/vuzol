@@ -5,6 +5,7 @@ from pytest import MonkeyPatch
 
 from vuzol.config import RegistryDocument, Settings, TopicConfig, TopicKind
 from vuzol.config import runtime as runtime_module
+from vuzol.config.settings import ProjectSetupSettings
 
 
 def test_runtime_configuration_loads_registry_file_once(
@@ -85,3 +86,7 @@ def test_runtime_configuration_merges_dynamic_registry_overlay(
     assert runtime.registries.topics.resolve(-100, 3).kind is TopicKind.INBOX
 
     runtime_module.get_runtime_configuration.cache_clear()
+
+
+def test_project_setup_restarts_personal_assistant() -> None:
+    assert "personal" in ProjectSetupSettings().compose_services

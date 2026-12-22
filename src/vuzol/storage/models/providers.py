@@ -10,6 +10,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -252,3 +253,18 @@ class SubscriptionLimitSnapshotRow(Base):
     observed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
+
+
+class SubscriptionLimitSampleRow(Base):
+    """One change of a profile's weekly usage, kept to attribute spending to days."""
+
+    __tablename__ = "subscription_limit_samples"
+    __table_args__ = (
+        Index("ix_subscription_limit_samples_profile_observed", "profile_id", "observed_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    profile_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    weekly_used_percent: Mapped[float] = mapped_column(Float, nullable=False)
+    weekly_reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

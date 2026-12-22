@@ -1212,4 +1212,4 @@ def decision_schema(*, tools_allowed: bool) -> dict[str, Any]:
         return final
     reads = strict_response_schema(ToolBatch)
     definitions = final.pop("$defs")
-    return {"$defs": definitions, "oneOf": [final, reads]}
+    return {"type": "object", "$defs": definitions, "oneOf": [final, reads]}

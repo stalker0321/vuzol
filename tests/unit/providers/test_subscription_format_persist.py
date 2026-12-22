@@ -367,6 +367,7 @@ async def test_persist_and_load_subscription_limits() -> None:
         persist_subscription_limits,
         refresh_and_store_subscription_limits,
     )
+    from vuzol.storage.models import SubscriptionLimitSnapshotRow
 
     snap = SubscriptionLimitSnapshot(
         profile_id="codex-a",
@@ -399,11 +400,15 @@ async def test_persist_and_load_subscription_limits() -> None:
         return stored.get(key)
 
     def _add(row: Any) -> None:
-        stored[row.profile_id] = row
+        # Usage history rows are appended separately from the latest snapshot.
+        if isinstance(row, SubscriptionLimitSnapshotRow):
+            stored[row.profile_id] = row
 
     session.get = AsyncMock(side_effect=_get)
     session.add = MagicMock(side_effect=_add)
     session.flush = AsyncMock()
+    session.scalar = AsyncMock(return_value=None)
+    session.execute = AsyncMock()
 
     await persist_subscription_limits(session, (snap, failed))
     assert set(stored) == {"codex-a", "grok-subscription-a"}

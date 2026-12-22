@@ -45,6 +45,7 @@ NOW = datetime(2026, 12, 22, tzinfo=UTC)
 
 def test_schema_accepts_exclusive_decision_or_reads_and_preserves_legacy_parser():
     schema = decision_schema(tools_allowed=True)
+    assert decision_schema(tools_allowed=True)["type"] == "object"
     validator = Draft202012Validator(schema)
     final = {"reply": "", "commands": []}
     reads = {"tool_calls": [{"name": "read_status", "args": {}}]}

@@ -23,13 +23,13 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.config.models import LaunchMode, ProviderProfileConfig
@@ -53,7 +53,7 @@ from vuzol.providers.stream_cli import (
     record_claude_rate_limits,
 )
 from vuzol.providers.subscription_plan import SubscriptionPlan, reported_plan
-from vuzol.storage.models import SubscriptionLimitSnapshotRow
+from vuzol.storage.models import SubscriptionLimitSampleRow, SubscriptionLimitSnapshotRow
 
 # Outbox destination claimed by the executor (provider-state ACL for auth/logs).
 SUBSCRIPTION_LIMITS_DESTINATION = "subscription_limits"
@@ -78,6 +78,11 @@ _WEEKLY_SECONDS = 7 * 24 * 3600
 _FETCH_TIMEOUT_SECONDS = 4.0
 _SUBJECT_SCAN_CHUNK_BYTES = 64 * 1024
 _SUBJECT_SCAN_MAX_BYTES = 64 * 1024 * 1024
+
+# The owner's usage day starts at 04:00 local time, not at midnight.
+AMSTERDAM_TZ = ZoneInfo("Europe/Amsterdam")
+USAGE_DAY_START_HOUR = 4
+_SAMPLE_RETENTION = timedelta(days=35)
 
 # API-level Grok source mode (settings wiring is a later slice; default preserves legacy).
 GrokLimitSource = Literal["legacy", "snapshot_required"]
@@ -397,11 +402,77 @@ async def collect_subscription_limits(
     return tuple(await asyncio.gather(*(collect(profile) for profile in selected)))
 
 
+def usage_day_for(ts: datetime) -> date:
+    """Calendar day a moment is accounted to; naive timestamps are UTC."""
+
+    local = _utc(ts).astimezone(AMSTERDAM_TZ)
+    if local.hour < USAGE_DAY_START_HOUR:
+        return (local - timedelta(days=1)).date()
+    return local.date()
+
+
+def extract_weekly_usage(
+    snap: SubscriptionLimitSnapshot,
+) -> tuple[float, datetime | None] | None:
+    """Return ``(used percent, reset time)`` of the weekly window, if it was measured."""
+
+    if not snap.ok:
+        return None
+    if snap.weekly.available and snap.weekly.remaining_percent is not None:
+        used = float(max(0, min(100, 100 - snap.weekly.remaining_percent)))
+        return used, snap.weekly.reset_at
+    for window in snap.windows:
+        if window.id == "weekly" and window.status == "ok" and window.used_percent is not None:
+            return float(max(0.0, min(100.0, window.used_percent))), window.reset_at
+    return None
+
+
+def _measured_at(snap: SubscriptionLimitSnapshot) -> datetime:
+    return snap.observed_at or snap.attempted_at or datetime.now(UTC)
+
+
+async def _record_weekly_sample(session: AsyncSession, snap: SubscriptionLimitSnapshot) -> None:
+    """Append a sample only when usage, the usage day, or the weekly cycle changed."""
+
+    usage = extract_weekly_usage(snap)
+    if usage is None:
+        return
+    used, reset_at = usage
+    observed_at = _utc(_measured_at(snap))
+    latest = await session.scalar(
+        select(SubscriptionLimitSampleRow)
+        .where(SubscriptionLimitSampleRow.profile_id == snap.profile_id)
+        .order_by(
+            SubscriptionLimitSampleRow.observed_at.desc(),
+            SubscriptionLimitSampleRow.id.desc(),
+        )
+        .limit(1)
+    )
+    if (
+        latest is None
+        or abs(latest.weekly_used_percent - used) >= 0.01
+        or usage_day_for(observed_at) != usage_day_for(latest.observed_at)
+        or (
+            reset_at is not None
+            and latest.weekly_reset_at is not None
+            and _utc(reset_at) - _utc(latest.weekly_reset_at) > timedelta(hours=1)
+        )
+    ):
+        session.add(
+            SubscriptionLimitSampleRow(
+                profile_id=snap.profile_id,
+                observed_at=observed_at,
+                weekly_used_percent=used,
+                weekly_reset_at=reset_at,
+            )
+        )
+
+
 async def persist_subscription_limits(
     session: AsyncSession,
     snapshots: Sequence[SubscriptionLimitSnapshot],
 ) -> None:
-    """Upsert the latest host-collected limit observation for each profile."""
+    """Upsert the latest observation per profile and keep the weekly usage history."""
 
     for snap in snapshots:
         row = await session.get(SubscriptionLimitSnapshotRow, snap.profile_id)
@@ -454,8 +525,17 @@ async def persist_subscription_limits(
             row.payload["plan"] = snap.plan.model_dump(mode="json")
         # Existing SQL column is NOT NULL. v2 explicitly distinguishes a failed
         # attempt with no measurement; loader restores None, not a fresh quota.
-        row.observed_at = snap.observed_at or snap.attempted_at or datetime.now(UTC)
+        row.observed_at = _measured_at(snap)
     await session.flush()
+
+    for snap in snapshots:
+        await _record_weekly_sample(session, snap)
+    newest = max((_utc(_measured_at(snap)) for snap in snapshots), default=datetime.now(UTC))
+    await session.execute(
+        delete(SubscriptionLimitSampleRow).where(
+            SubscriptionLimitSampleRow.observed_at < newest - _SAMPLE_RETENTION
+        )
+    )
 
 
 async def load_subscription_limits(

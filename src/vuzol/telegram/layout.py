@@ -118,6 +118,15 @@ def is_deploy_command(text: str | None) -> bool:
     return len(parts) == 1 and parts[0].split("@", 1)[0] == "/deploy"
 
 
+def is_stats_command(text: str | None) -> bool:
+    """True for bare ``/stats`` (optional @bot suffix) with no arguments."""
+
+    if text is None:
+        return False
+    parts = text.strip().split()
+    return len(parts) == 1 and parts[0].split("@", 1)[0] == "/stats"
+
+
 def is_plan_command(text: str | None) -> bool:
     """True for bare ``/plan`` (optional @bot suffix) with no arguments."""
 

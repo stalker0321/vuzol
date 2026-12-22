@@ -50,11 +50,13 @@ from vuzol.telegram.layout import (
     is_model_command,
     is_plan_command,
     is_receipt_command,
+    is_stats_command,
     is_status_dashboard_topic,
     is_update_command,
     parse_lead_command,
     parse_receipt_amount,
 )
+from vuzol.telegram.limit_stats import handle_stats_command
 from vuzol.telegram.model_command import enqueue_worker_picker
 from vuzol.telegram.model_matrix import enqueue_global_matrix
 from vuzol.telegram.policy import TelegramPolicyError, authorize, validate_message
@@ -151,6 +153,14 @@ class TelegramIngressService:
                 if not topic.enabled:
                     raise TelegramPolicyError("status dashboard topic is disabled")
                 return await self._handle_dashboard_update(update, topic)
+            if is_stats_command(update.text):
+                if not is_status_dashboard_topic(topic.kind):
+                    raise TelegramPolicyError(
+                        "/stats is only available in the status dashboard topic"
+                    )
+                if not topic.enabled:
+                    raise TelegramPolicyError("status dashboard topic is disabled")
+                return await handle_stats_command(self._runtime, self._session_factory, update)
             if is_deploy_command(update.text):
                 if not is_deploy_topic(topic):
                     raise TelegramPolicyError(

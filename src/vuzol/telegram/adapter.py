@@ -692,6 +692,17 @@ def control_update(update: Update, bot_id: str) -> ControlUpdate | WorkPackageCo
             )
         except ValueError:
             return None
+    if parts == ["v3", "st", "close"]:
+        return ControlUpdate(
+            bot_id=bot_id,
+            update_id=update.update_id,
+            callback_query_id=query.id,
+            chat_id=query.message.chat.id,
+            user_id=user.id,
+            message_thread_id=message_thread_id,
+            message_id=message_id,
+            action_kind="stats_close",
+        )
     if parts[:2] == ["v3", "gm"]:
         if len(query.data.encode()) > 64 or len(parts) < 3:
             return None

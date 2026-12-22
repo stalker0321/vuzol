@@ -57,7 +57,7 @@ class ControlUpdate(TelegramModel):
             r"project_model_matrix_menu|project_model_matrix_slot|project_model_matrix_pick|"
             r"global_model_matrix_menu|global_model_matrix_slot|global_model_matrix_pick|"
             r"project_model_select_worker|project_model_select_effort|secret_cancel|chat_retry|"
-            r"deploy_go|deploy_cancel)$"
+            r"deploy_go|deploy_cancel|stats_close)$"
         )
     )
     deploy_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{12}$")

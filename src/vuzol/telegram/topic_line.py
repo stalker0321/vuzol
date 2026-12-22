@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,8 +23,8 @@ from vuzol.leadership.persistence import (
     LeadershipTurn,
     ManagedGoal,
 )
-from vuzol.storage.models import Step, SupervisedProcess, Task
-from vuzol.storage.types import ProcessStatus
+from vuzol.storage.models import Step, SupervisedProcess, Task, TransactionalOutbox
+from vuzol.storage.types import DeliveryStatus, ProcessStatus
 
 # Model families, longest prefix first.
 _FAMILIES = (
@@ -35,10 +36,22 @@ _FAMILIES = (
     ("grok", "grok"),
     ("glm", "glm"),
     ("qwen", "qwen"),
+    ("gemini-4-neon", "neon"),
+    ("gemini-helium", "helium"),
+    ("opus", "opus"),
+    ("sonnet", "sonnet"),
+    ("haiku", "haiku"),
     ("claude", "claude"),
 )
 _CODEX = re.compile(r"^gpt-[\d.]+-(sol|terra|luna)$")
-_ACCOUNTS = (("pi-opencode-go-", "oc-"), ("opencode-", "oc-"), ("codex-", "cx-"), ("grok-", "gk-"))
+_ACCOUNTS = (
+    ("pi-opencode-go-", "oc-"),
+    ("opencode-", "oc-"),
+    ("codex-", "cx-"),
+    ("grok-", "gk-"),
+    ("claude-", "cl-"),
+    ("agy-", "ag-"),
+)
 _STEPS = {
     "execute_agent": "🔨 Код",
     "execute_code": "🔨 Код",
@@ -153,6 +166,9 @@ async def _now_line(session: AsyncSession, project_id: str, labels: Mapping[str,
         count = f" ×{same}" if same > 1 else ""  # noqa: RUF001 - a count, as the owner reads it
         label = labels.get(profile, account_alias(profile))
         return f"{action}{count} · {label}"
+    thinking = await _thinking_line(session, project_id, labels)
+    if thinking:
+        return thinking
     goals = list(
         await session.scalars(
             select(ManagedGoal)
@@ -180,6 +196,59 @@ async def _now_line(session: AsyncSession, project_id: str, labels: Mapping[str,
     return "💤 Свободен"
 
 
+async def _thinking_line(
+    session: AsyncSession, project_id: str, labels: Mapping[str, str]
+) -> str | None:
+    """The lead with no sandbox: an API call, a claimed turn, or a wakeup due soon."""
+    inference = (
+        await session.execute(
+            select(LeadershipInference.phase, LeadershipInference.profile_id)
+            .join(LeadershipTurn, LeadershipTurn.id == LeadershipInference.turn_id)
+            .join(ManagedGoal, ManagedGoal.id == LeadershipTurn.goal_id)
+            .where(ManagedGoal.project_id == project_id, LeadershipInference.state == "sending")
+            .order_by(LeadershipInference.created_at.desc())
+            .limit(1)
+        )
+    ).first()
+    if inference is not None:
+        phase, profile = inference
+        label = labels.get(profile, account_alias(profile))
+        return f"{_PHASES.get(phase, '🧭 Лид думает')} · {label}"
+    claimed = await session.scalar(
+        select(LeadershipTurn.profile_id)
+        .join(ManagedGoal, ManagedGoal.id == LeadershipTurn.goal_id)
+        .where(ManagedGoal.project_id == project_id, LeadershipTurn.status == "claimed")
+        .order_by(LeadershipTurn.created_at.desc())
+        .limit(1)
+    )
+    if claimed is not None:
+        if claimed and claimed != "unconfigured":
+            return f"🧭 Лид думает · {labels.get(claimed, account_alias(claimed))}"
+        return "🧭 Лид думает"
+    live_goal_ids = list(
+        await session.scalars(
+            select(ManagedGoal.id).where(
+                ManagedGoal.project_id == project_id,
+                ManagedGoal.lifecycle.in_(LIVE_GOAL_LIFECYCLES),
+            )
+        )
+    )
+    if not live_goal_ids:
+        return None
+    # A wakeup further out is a scheduled retry: the lead is not about to answer.
+    wakeup = await session.scalar(
+        select(TransactionalOutbox.id)
+        .where(
+            TransactionalOutbox.operation_type == "lead_wakeup",
+            TransactionalOutbox.status.in_((DeliveryStatus.PENDING, DeliveryStatus.LEASED)),
+            TransactionalOutbox.linked_entity_id.in_(live_goal_ids),
+            TransactionalOutbox.available_at <= datetime.now(UTC) + timedelta(minutes=10),
+        )
+        .limit(1)
+    )
+    return "🧭 Лид думает" if wakeup is not None else None
+
+
 def line_revision(line: str) -> int:
     """A stable, positive int for the link's projection_revision: equal lines never re-edit."""
     return int(hashlib.sha256(line.encode()).hexdigest()[:8], 16) % (2**31 - 1) or 1
@@ -190,8 +259,7 @@ async def refresh_topic_lines(session: AsyncSession, labels: Mapping[str, str]) 
     import uuid
     from html import escape
 
-    from vuzol.storage.models import TelegramMessageLink, TopicMapping, TransactionalOutbox
-    from vuzol.storage.types import DeliveryStatus
+    from vuzol.storage.models import TelegramMessageLink, TopicMapping
     from vuzol.telegram.work_package_projections import (
         WORK_PACKAGE_PROJECTION_DESTINATION,
         WORK_PACKAGE_STATUS_ROLE,

@@ -79,6 +79,7 @@ from vuzol.storage.models.providers import (
     ProviderBudgetReservation,
     ProviderProfile,
     RoutingDecision,
+    SubscriptionLimitSampleRow,
     SubscriptionLimitSnapshotRow,
     UsageRecord,
 )
@@ -137,6 +138,7 @@ __all__ = [
     "Run",
     "SecretIngressRequest",
     "Step",
+    "SubscriptionLimitSampleRow",
     "SubscriptionLimitSnapshotRow",
     "SupervisedProcess",
     "Task",

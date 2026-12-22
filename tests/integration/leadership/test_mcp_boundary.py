@@ -166,6 +166,7 @@ async def test_http_submit_restart_retry_and_read(postgres_dsn, tmp_path, signer
                     "get_scout_result",
                     "list_notes",
                     "save_note",
+                    "fetch_data",
                 }
                 submit_tool = next(
                     tool

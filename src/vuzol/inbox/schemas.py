@@ -166,7 +166,10 @@ ROUTE_PROMPT = (
 LOOKUP_PROMPT = (
     _COMMON + "\nBefore answering or saving a named thing, decide what to look up on the web. "
     "For a save request with little material, search to identify the thing and its official "
-    "page (Steam for games), developer/author, year and genre. Resolve names from conversation. "
+    "page (Steam for games), developer/author, year and genre. When records is non-empty, the "
+    "question is specifically about those records: always search about them and never substitute "
+    "a different subject from conversation. Resolve names from conversation only when records is "
+    "empty. "
     "Search when the answer depends on facts you may not know or that change: alternatives, "
     "how popular or alive something is, prices, dates, reviews, recent news. Give short "
     "search-engine queries (English is usually best for tech, the local language for local "
@@ -178,7 +181,8 @@ LOOKUP_PROMPT = (
 
 ASK_PROMPT = (
     _COMMON + "\nAnswer the owner's question about a record of their knowledge base, or a general "
-    "question when no record is given. Use the "
+    "question when no record is given. When records is non-empty, always answer specifically "
+    "about those records, never about an unrelated earlier record from conversation. Use the "
     "record, its evidence, earlier answers and web results (search hits, opened pages, GitHub "
     "repositories with real stars and dates); add your own knowledge where it helps and say "
     "which is which. Name sources for facts taken from the web. Judge the thing on its own "

@@ -388,6 +388,7 @@ class InboxWorker:
                 int(payload["chat_id"]),
                 reply_to=int(payload["reply_to"]),
                 key=str(payload["batch_id"]),
+                include_conversation=False,
             )
 
     async def _answer(
@@ -398,6 +399,7 @@ class InboxWorker:
         *,
         reply_to: int,
         key: str,
+        include_conversation: bool = True,
     ) -> None:
         records = [
             {
@@ -407,7 +409,9 @@ class InboxWorker:
             }
             for item in items
         ]
-        conversation = await self._conversation(chat_id, reply_to=reply_to)
+        conversation = (
+            await self._conversation(chat_id, reply_to=reply_to) if include_conversation else []
+        )
         web = await self._look_up(question, [_brief(item) for item in items], conversation)
         answer = await self._model.ask(
             Answer,

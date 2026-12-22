@@ -151,9 +151,7 @@ class _ReviewerUnavailable(IndependentReviewError):
 
 def _provider_failure_error(failure: ProviderFailure, prefix: str = "") -> IndependentReviewError:
     error_type = (
-        _ReviewerUnavailable
-        if failure.category in _FALLBACK_CATEGORIES
-        else IndependentReviewError
+        _ReviewerUnavailable if failure.category in _FALLBACK_CATEGORIES else IndependentReviewError
     )
     return error_type(f"{prefix}{failure.safe_summary}")
 
@@ -667,11 +665,7 @@ class IndependentModelReviewer:
         async with self._factory.begin() as session:
             run = await session.get(Run, request_ids[1], with_for_update=True)
             step = await session.get(Step, request_ids[2], with_for_update=True)
-            if (
-                run is None
-                or run.task_id != request_ids[0]
-                or run.status is not RunStatus.RUNNING
-            ):
+            if run is None or run.task_id != request_ids[0] or run.status is not RunStatus.RUNNING:
                 raise IndependentReviewError("review run binding is unavailable")
             _require_review_step_binding(step, request_ids, lease)
             assert step is not None
@@ -696,9 +690,7 @@ class IndependentModelReviewer:
             }
             cli_pin = {"profile_id": profile.id, "profile_revision": content_revision(profile)}
             current_cli_pin = step.payload.get("cli_reviewer_pin")
-            if current_cli_pin not in (None, cli_pin) and (
-                repin or current_cli_pin == old_cli_pin
-            ):
+            if current_cli_pin not in (None, cli_pin) and (repin or current_cli_pin == old_cli_pin):
                 step.payload = {**step.payload, "cli_reviewer_pin": cli_pin}
             if repin and "project_model_assignment" in step.payload:
                 step.payload = {**step.payload, "project_model_assignment": pin}

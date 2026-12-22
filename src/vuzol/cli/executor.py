@@ -807,7 +807,8 @@ async def _refresh_subscription_limits_tick(
             if token is None and not due_periodic:
                 return False
             profiles = registries.profiles.items()  # type: ignore[attr-defined]
-            sandboxes = registries.sandboxes.items()  # type: ignore[attr-defined]
+            sandboxes_registry = getattr(registries, "sandboxes", None)
+            sandboxes = sandboxes_registry.items() if sandboxes_registry is not None else ()
             sandbox_image = next(
                 (s.image for s in sandboxes if s.enabled and s.network_mode.value == "https_proxy"),
                 None,

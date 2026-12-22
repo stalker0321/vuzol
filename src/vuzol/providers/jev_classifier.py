@@ -187,8 +187,7 @@ async def classify_override_authorization(
         "allow_worker_override": {
             "type": "choice",
             "instructions": (
-                base_rules
-                + " Did the owner ask for a specific worker model "
+                base_rules + " Did the owner ask for a specific worker model "
                 "(e.g. opus, sonnet, neon, helium)?"
             ),
             "criteria": yes_no_criteria,

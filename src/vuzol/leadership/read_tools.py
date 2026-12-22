@@ -9,22 +9,32 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, union_all
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vuzol.config.settings import HardLimits
 from vuzol.leadership.commands import LeadCommandName
 from vuzol.leadership.invocation_context import current_turn, invocation_current
 from vuzol.leadership.model import LeadModelUnavailable, LeadSnapshot
-from vuzol.leadership.persistence import GoalDelegation, LeadershipInference, ManagedGoal
+from vuzol.leadership.persistence import (
+    GoalDelegation,
+    LeadershipInference,
+    LeadershipTurn,
+    ManagedGoal,
+)
 from vuzol.mcp.repo import git_inspect, list_repo_files, read_repo_file, search_repo_code
 from vuzol.providers.domain import ContextItem
 from vuzol.storage.models import (
+    Event,
     InboxItem,
     InboxMessage,
+    Run,
+    Step,
     SubscriptionLimitSnapshotRow,
+    SupervisedProcess,
     Task,
     TransactionalOutbox,
+    WorkPackage,
 )
 from vuzol.storage.repositories.memory_units import MemoryUnitRepository
 from vuzol.storage.types import DeliveryStatus
@@ -32,6 +42,11 @@ from vuzol.storage.types import DeliveryStatus
 # The only project whose lead may see the system's own operational state.
 _SYSTEM_PROJECT_ID = "vuzol"
 _PREVIEW_CHARS = 200
+_SENSITIVE_KEY_PARTS = ("secret", "token", "password", "auth", "credential", "key")
+# Bounds that keep one event payload preview small.
+_PAYLOAD_DEPTH = 3
+_PAYLOAD_KEYS = 10
+_PAYLOAD_ITEMS = 5
 
 
 class _Object(BaseModel):
@@ -112,9 +127,20 @@ class GitInspectCall(_Object):
 
 
 class SystemDiagnosticsArgs(_Object):
-    section: Literal["overview", "goals", "tasks", "inferences", "outbox", "limits", "inbox"] = (
-        "overview"
-    )
+    section: Literal[
+        "overview",
+        "goals",
+        "tasks",
+        "inferences",
+        "outbox",
+        "limits",
+        "inbox",
+        "events",
+        "turns",
+        "steps",
+        "processes",
+    ] = "overview"
+    project_id: str | None = Field(default=None, max_length=100)
     limit: int = Field(default=15, ge=1, le=30)
 
 
@@ -145,7 +171,9 @@ class ToolBatch(_Object):
         "{name: git_inspect, args: {action: log|status|branches|diff|show, ref, path, "
         "limit: 1-50}}; diff compares ref with its parent. "
         "Project vuzol only: {name: read_system_diagnostics, args: {section: "
-        "overview|goals|tasks|inferences|outbox|limits|inbox, limit: 1-30}}.",
+        "overview|goals|tasks|inferences|outbox|limits|inbox|events|turns|steps|processes, "
+        "project_id, limit: 1-30}}; project_id filters goals, tasks, inferences, events, "
+        "turns, steps and processes.",
     )
 
 
@@ -272,7 +300,7 @@ async def _read_repository(repository: Path | None, call: RepositoryCall) -> dic
 
 
 async def _system_diagnostics(session: AsyncSession, args: SystemDiagnosticsArgs) -> dict[str, Any]:
-    """Operational state as selected columns only: no payloads, prompts or credentials."""
+    """Operational state as selected columns and redacted previews: no prompts or credentials."""
     if args.section == "overview":
         value: dict[str, Any] = {
             "goals": await _goal_counts(session),
@@ -281,15 +309,25 @@ async def _system_diagnostics(session: AsyncSession, args: SystemDiagnosticsArgs
             "limits": await _limit_rows(session),
         }
     elif args.section == "goals":
-        value = {"goals": await _goal_rows(session, args.limit)}
+        value = {"goals": await _goal_rows(session, args.limit, args.project_id)}
     elif args.section == "tasks":
-        value = {"tasks": await _task_rows(session, args.limit)}
+        value = {"tasks": await _task_rows(session, args.limit, args.project_id)}
     elif args.section == "inferences":
-        value = {"inferences": await _inferences(session, limit=args.limit)}
+        value = {
+            "inferences": await _inferences(session, limit=args.limit, project_id=args.project_id)
+        }
     elif args.section == "outbox":
         value = {"outbox": await _outbox_rows(session, args.limit)}
     elif args.section == "limits":
         value = {"limits": await _limit_rows(session)}
+    elif args.section == "events":
+        value = {"events": await _event_rows(session, args.limit, args.project_id)}
+    elif args.section == "turns":
+        value = {"turns": await _turn_rows(session, args.limit, args.project_id)}
+    elif args.section == "steps":
+        value = {"steps": await _step_rows(session, args.limit, args.project_id)}
+    elif args.section == "processes":
+        value = {"processes": await _process_rows(session, args.limit, args.project_id)}
     else:
         value = await _inbox_rows(session, args.limit)
     return {"section": args.section, **value}
@@ -307,19 +345,31 @@ async def _goal_counts(session: AsyncSession) -> dict[str, int]:
     return counts
 
 
-async def _goal_rows(session: AsyncSession, limit: int) -> list[dict[str, Any]]:
-    result = await session.execute(
-        select(
-            ManagedGoal.id,
-            ManagedGoal.project_id,
-            ManagedGoal.lifecycle,
-            ManagedGoal.waiting_reason,
-            ManagedGoal.version,
-            ManagedGoal.updated_at,
-        )
-        .order_by(ManagedGoal.updated_at.desc())
-        .limit(limit)
+def _wakeup_summary(condition: object) -> dict[str, Any] | None:
+    if not isinstance(condition, dict) or not condition:
+        return None
+    return {
+        "kind": condition.get("kind"),
+        "question": str(condition.get("question") or "")[:_PREVIEW_CHARS],
+    }
+
+
+async def _goal_rows(
+    session: AsyncSession, limit: int, project_id: str | None
+) -> list[dict[str, Any]]:
+    query = select(
+        ManagedGoal.id,
+        ManagedGoal.project_id,
+        ManagedGoal.lifecycle,
+        ManagedGoal.waiting_reason,
+        ManagedGoal.version,
+        ManagedGoal.updated_at,
+        ManagedGoal.current_package_id,
+        ManagedGoal.wakeup_condition,
     )
+    if project_id is not None:
+        query = query.where(ManagedGoal.project_id == project_id)
+    result = await session.execute(query.order_by(ManagedGoal.updated_at.desc()).limit(limit))
     return [
         {
             "id": str(row.id),
@@ -328,38 +378,50 @@ async def _goal_rows(session: AsyncSession, limit: int) -> list[dict[str, Any]]:
             "waiting_reason": row.waiting_reason,
             "version": row.version,
             "updated_at": row.updated_at.isoformat(),
+            "current_package_id": str(row.current_package_id) if row.current_package_id else None,
+            "wakeup_condition": _wakeup_summary(row.wakeup_condition),
         }
         for row in result.all()
     ]
 
 
-async def _task_rows(session: AsyncSession, limit: int) -> list[dict[str, Any]]:
-    result = await session.execute(
-        select(Task.id, Task.project_id, Task.status, Task.updated_at)
-        .order_by(Task.updated_at.desc())
-        .limit(limit)
-    )
+async def _task_rows(
+    session: AsyncSession, limit: int, project_id: str | None
+) -> list[dict[str, Any]]:
+    query = select(Task.id, Task.project_id, Task.status, Task.updated_at, Task.original_text)
+    if project_id is not None:
+        query = query.where(Task.project_id == project_id)
+    result = await session.execute(query.order_by(Task.updated_at.desc()).limit(limit))
     return [
         {
             "id": str(row.id),
             "project_id": row.project_id,
             "status": row.status.value,
             "updated_at": row.updated_at.isoformat(),
+            "original_text": (row.original_text or "")[:140],
         }
         for row in result.all()
     ]
 
 
 async def _inferences(
-    session: AsyncSession, *, limit: int, failed_only: bool = False
+    session: AsyncSession, *, limit: int, failed_only: bool = False, project_id: str | None = None
 ) -> list[dict[str, Any]]:
-    query = select(
-        LeadershipInference.phase,
-        LeadershipInference.profile_id,
-        LeadershipInference.state,
-        LeadershipInference.result,
-        LeadershipInference.created_at,
+    # Outer joins: the project label must never hide an inference from the unfiltered list.
+    query = (
+        select(
+            LeadershipInference.phase,
+            LeadershipInference.profile_id,
+            LeadershipInference.state,
+            LeadershipInference.result,
+            LeadershipInference.created_at,
+            ManagedGoal.project_id,
+        )
+        .outerjoin(LeadershipTurn, LeadershipTurn.id == LeadershipInference.turn_id)
+        .outerjoin(ManagedGoal, ManagedGoal.id == LeadershipTurn.goal_id)
     )
+    if project_id is not None:
+        query = query.where(ManagedGoal.project_id == project_id)
     if failed_only:
         query = query.where(LeadershipInference.result["status"].as_string() == "failed")
     result = await session.execute(
@@ -371,6 +433,7 @@ async def _inferences(
         usage = receipt.get("usage") or {}
         items.append(
             {
+                "project_id": row.project_id,
                 "phase": row.phase,
                 "profile_id": row.profile_id,
                 "state": row.state,
@@ -400,6 +463,9 @@ async def _outbox_rows(session: AsyncSession, limit: int) -> list[dict[str, Any]
             TransactionalOutbox.status,
             TransactionalOutbox.last_error_category,
             TransactionalOutbox.created_at,
+            TransactionalOutbox.linked_entity_type,
+            TransactionalOutbox.linked_entity_id,
+            TransactionalOutbox.available_at,
         )
         .where(
             TransactionalOutbox.status.in_(
@@ -416,6 +482,9 @@ async def _outbox_rows(session: AsyncSession, limit: int) -> list[dict[str, Any]
             "status": row.status.value,
             "last_error_category": row.last_error_category,
             "created_at": row.created_at.isoformat(),
+            "linked_entity_type": row.linked_entity_type,
+            "linked_entity_id": str(row.linked_entity_id),
+            "available_at": row.available_at.isoformat(),
         }
         for row in result.all()
     ]
@@ -477,6 +546,166 @@ async def _inbox_rows(session: AsyncSession, limit: int) -> dict[str, Any]:
             for row in messages.all()
         ],
     }
+
+
+def _sanitize_payload(payload: object, depth: int = 0) -> object:
+    """Compact preview of stored JSON with values under sensitive keys redacted."""
+    if isinstance(payload, str):
+        return payload[:_PREVIEW_CHARS]
+    if not isinstance(payload, dict | list):
+        return payload
+    if depth >= _PAYLOAD_DEPTH:
+        return "[TRUNCATED]"
+    if isinstance(payload, list):
+        return [_sanitize_payload(item, depth + 1) for item in payload[:_PAYLOAD_ITEMS]]
+    return {
+        str(key)[:_PREVIEW_CHARS]: "[REDACTED]"
+        if any(part in str(key).lower() for part in _SENSITIVE_KEY_PARTS)
+        else _sanitize_payload(value, depth + 1)
+        for key, value in list(payload.items())[:_PAYLOAD_KEYS]
+    }
+
+
+async def _event_rows(
+    session: AsyncSession, limit: int, project_id: str | None
+) -> list[dict[str, Any]]:
+    query = select(
+        Event.event_type, Event.entity_type, Event.entity_id, Event.created_at, Event.payload
+    )
+    if project_id is not None:
+        # Events carry no project column; match the project's goals, packages, tasks and runs.
+        entity_ids = union_all(
+            select(ManagedGoal.id).where(ManagedGoal.project_id == project_id),
+            select(WorkPackage.id).where(WorkPackage.project_id == project_id),
+            select(Task.id).where(Task.project_id == project_id),
+            select(Run.id).join(Task, Task.id == Run.task_id).where(Task.project_id == project_id),
+        )
+        query = query.where(Event.entity_id.in_(entity_ids))
+    result = await session.execute(query.order_by(Event.created_at.desc()).limit(limit))
+    return [
+        {
+            "event_type": row.event_type,
+            "entity_type": row.entity_type,
+            "entity_id": str(row.entity_id),
+            "created_at": row.created_at.isoformat(),
+            "payload": _sanitize_payload(row.payload),
+        }
+        for row in result.all()
+    ]
+
+
+async def _turn_rows(
+    session: AsyncSession, limit: int, project_id: str | None
+) -> list[dict[str, Any]]:
+    query = select(
+        LeadershipTurn.goal_id,
+        LeadershipTurn.status,
+        LeadershipTurn.profile_id,
+        LeadershipTurn.created_at,
+        LeadershipTurn.updated_at,
+        LeadershipTurn.decision,
+        ManagedGoal.project_id,
+    ).join(ManagedGoal, ManagedGoal.id == LeadershipTurn.goal_id)
+    if project_id is not None:
+        query = query.where(ManagedGoal.project_id == project_id)
+    result = await session.execute(query.order_by(LeadershipTurn.created_at.desc()).limit(limit))
+    items = []
+    for row in result.all():
+        decision = row.decision if isinstance(row.decision, dict) else None
+        items.append(
+            {
+                "project_id": row.project_id,
+                "goal_id": str(row.goal_id),
+                "status": row.status,
+                "profile_id": row.profile_id,
+                "created_at": row.created_at.isoformat(),
+                "updated_at": row.updated_at.isoformat(),
+                "reply": None
+                if decision is None
+                else str(decision.get("reply") or "")[:_PREVIEW_CHARS],
+                "commands": [
+                    {"name": command.get("name"), "reason": str(command.get("reason") or "")[:120]}
+                    for command in ((decision or {}).get("commands") or [])
+                    if isinstance(command, dict)
+                ],
+            }
+        )
+    return items
+
+
+async def _step_rows(
+    session: AsyncSession, limit: int, project_id: str | None
+) -> list[dict[str, Any]]:
+    query = (
+        select(
+            Step.ordinal,
+            Step.step_type,
+            Step.status,
+            Step.attempt_count,
+            Step.created_at,
+            Step.updated_at,
+            Task.project_id,
+            Run.task_id,
+        )
+        .join(Run, Run.id == Step.run_id)
+        .join(Task, Task.id == Run.task_id)
+    )
+    if project_id is not None:
+        query = query.where(Task.project_id == project_id)
+    result = await session.execute(query.order_by(Step.updated_at.desc()).limit(limit))
+    return [
+        {
+            "project_id": row.project_id,
+            "task_id": str(row.task_id),
+            "ordinal": row.ordinal,
+            "step_type": row.step_type,
+            "status": row.status.value,
+            "attempt_count": row.attempt_count,
+            "created_at": row.created_at.isoformat(),
+            "updated_at": row.updated_at.isoformat(),
+        }
+        for row in result.all()
+    ]
+
+
+async def _process_rows(
+    session: AsyncSession, limit: int, project_id: str | None
+) -> list[dict[str, Any]]:
+    # A process belongs to a task or to a lead turn; model-call processes have no project.
+    query = (
+        select(
+            SupervisedProcess.profile_id,
+            SupervisedProcess.status,
+            SupervisedProcess.outcome,
+            SupervisedProcess.exit_code,
+            SupervisedProcess.timed_out,
+            SupervisedProcess.created_at,
+            SupervisedProcess.ended_at,
+            Task.project_id.label("task_project_id"),
+            ManagedGoal.project_id.label("goal_project_id"),
+        )
+        .outerjoin(Task, Task.id == SupervisedProcess.task_id)
+        .outerjoin(LeadershipTurn, LeadershipTurn.id == SupervisedProcess.leadership_turn_id)
+        .outerjoin(ManagedGoal, ManagedGoal.id == LeadershipTurn.goal_id)
+    )
+    if project_id is not None:
+        query = query.where(
+            (Task.project_id == project_id) | (ManagedGoal.project_id == project_id)
+        )
+    result = await session.execute(query.order_by(SupervisedProcess.created_at.desc()).limit(limit))
+    return [
+        {
+            "project_id": row.task_project_id or row.goal_project_id,
+            "profile_id": row.profile_id,
+            "status": row.status.value,
+            "outcome": row.outcome.value if row.outcome else None,
+            "exit_code": row.exit_code,
+            "timed_out": row.timed_out,
+            "created_at": row.created_at.isoformat(),
+            "ended_at": row.ended_at.isoformat() if row.ended_at else None,
+        }
+        for row in result.all()
+    ]
 
 
 def _json(value: object) -> str:

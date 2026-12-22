@@ -1,6 +1,8 @@
 """Real claims, receipts and ledger; scripted provider I/O only."""
 
 import json
+import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -8,7 +10,12 @@ from jsonschema import Draft202012Validator
 from sqlalchemy import func, select, text
 from tests.integration.leadership.test_lead_review_regressions import control
 from tests.integration.leadership.test_lead_surface import _profile, _settings, _Transport
-from tests.integration.leadership.test_managed_goal_flow import _enable, _factory, _session
+from tests.integration.leadership.test_managed_goal_flow import (
+    PROJECT,
+    _enable,
+    _factory,
+    _session,
+)
 from tests.integration.leadership.test_model_assignment_receipts import _claim, _worker
 from tests.integration.leadership.test_stage2_contracts import expire_claim
 
@@ -21,9 +28,21 @@ from vuzol.leadership.persistence import (
     LeadershipTurn,
     ManagedGoal,
 )
+from vuzol.leadership.read_tools import SystemDiagnosticsArgs, _system_diagnostics
 from vuzol.leadership.service import read_projection
 from vuzol.providers.domain import NormalizedUsage
-from vuzol.storage.models import ProviderBudgetReservation, UsageRecord
+from vuzol.storage.models import (
+    Event,
+    ProviderBudgetReservation,
+    Run,
+    Step,
+    SupervisedProcess,
+    Task,
+    UsageRecord,
+    WorkPackage,
+    Worktree,
+)
+from vuzol.storage.types import IdempotencyClass, ProcessStatus
 
 pytestmark = [pytest.mark.postgresql, pytest.mark.anyio]
 
@@ -262,3 +281,155 @@ async def test_tool_session_is_postgresql_read_only(postgres_dsn, monkeypatch):
         await _enable(factory, await _session(factory))
         lead = worker(factory, settings, adapter)
         assert (await lead._infer(await _claim(factory, lead, "reads"))).commands == ()
+
+
+async def _seed_other_project(session, goal):
+    """One row of each diagnosed kind for a second project, beside the live goal."""
+    other = ManagedGoal(
+        project_id="other",
+        owner_user_id=goal.owner_user_id,
+        discussion_session_id=goal.discussion_session_id,
+        delegation_id=goal.delegation_id,
+        original_request="other",
+        scope_text="other",
+        integration_branch="vuzol-managed/other",
+        lifecycle="completed",
+    )
+    task = Task(
+        user_id=goal.owner_user_id,
+        project_id="other",
+        original_text="other task",
+        task_type="code",
+    )
+    package = WorkPackage(
+        session_id=goal.discussion_session_id, project_id="other", title="other package"
+    )
+    session.add_all([other, task, package])
+    await session.flush()
+    run = Run(
+        task_id=task.id,
+        workflow_type="code",
+        workflow_version="1",
+        budget_mode="normal",
+        configuration_revision="c",
+        policy_revision="p",
+    )
+    turn = LeadershipTurn(
+        goal_id=other.id,
+        wakeup_id=uuid.uuid4(),
+        lease_epoch=1,
+        goal_version=1,
+        scope_revision=1,
+        fence_epoch=1,
+        status="applied",
+        owner="test",
+        decision={"reply": "done", "commands": []},
+    )
+    session.add_all([run, turn])
+    await session.flush()
+    step = Step(
+        run_id=run.id,
+        ordinal=1,
+        step_type="code",
+        idempotency_class=IdempotencyClass.READ_ONLY,
+        timeout_seconds=60,
+    )
+    worktree = Worktree(
+        task_id=task.id,
+        run_id=run.id,
+        project_id="other",
+        repository_identity_hash="a" * 64,
+        base_commit="b" * 40,
+        default_branch="main",
+        expected_target_head="b" * 40,
+        branch="vuzol/other",
+        path="/work/diagnostics-other",
+        owner="test",
+        retention_until=datetime.now(UTC),
+    )
+    session.add_all([step, worktree])
+    await session.flush()
+    common = {
+        "lease_generation": 1,
+        "provider_attempt": 1,
+        "command_envelope_hash": "c" * 64,
+        "command_envelope": {},
+        "sandbox_spec_hash": "d" * 64,
+        "container_runtime": "docker",
+        "image_digest": "sha256:e",
+        "working_directory": "/work",
+        "status": ProcessStatus.RUNNING,
+    }
+    session.add_all(
+        [
+            SupervisedProcess(
+                profile_id="task-bound",
+                idempotency_key="1" * 64,
+                task_id=task.id,
+                run_id=run.id,
+                step_id=step.id,
+                worktree_id=worktree.id,
+                **common,
+            ),
+            SupervisedProcess(
+                profile_id="turn-bound",
+                idempotency_key="2" * 64,
+                leadership_turn_id=turn.id,
+                invocation_id=uuid.uuid4(),
+                **common,
+            ),
+        ]
+    )
+    entities = {
+        "managed_goal": other.id,
+        "work_package": package.id,
+        "task": task.id,
+        "run": run.id,
+    }
+    session.add_all(
+        Event(
+            entity_type=kind,
+            entity_id=entity_id,
+            event_type=f"other.{kind}",
+            actor_type="system",
+            payload={"api_key": "do-not-show"},
+        )
+        for kind, entity_id in entities.items()
+    )
+
+
+async def test_system_diagnostics_sections_filter_by_project(postgres_dsn, monkeypatch):
+    settings = _settings(monkeypatch, "lead-local")
+    adapter = Scripted({"reply": "", "commands": []})
+    async with _factory(postgres_dsn) as factory:
+        goal_id = await _enable(factory, await _session(factory))
+        assert await worker(factory, settings, adapter).process_one()
+        async with factory.begin() as session:
+            await _seed_other_project(session, await session.get(ManagedGoal, goal_id))
+
+        async def diagnose(section, project_id=None):
+            async with factory.begin() as session:
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+                args = SystemDiagnosticsArgs(section=section, project_id=project_id, limit=30)
+                return (await _system_diagnostics(session, args))[section]
+
+        for section in ("goals", "tasks", "turns", "steps", "processes"):
+            rows = await diagnose(section, "other")
+            assert rows and {row["project_id"] for row in rows} == {"other"}, section
+        assert {row["profile_id"] for row in await diagnose("processes", "other")} == {
+            "task-bound",
+            "turn-bound",
+        }
+        events = await diagnose("events", "other")
+        assert {row["event_type"] for row in events} == {
+            "other.managed_goal",
+            "other.work_package",
+            "other.task",
+            "other.run",
+        }
+        assert "do-not-show" not in json.dumps(events)
+        own = await diagnose("events", PROJECT)
+        assert not [row for row in own if row["event_type"].startswith("other.")]
+        assert [row["project_id"] for row in await diagnose("inferences")] == [PROJECT]
+        assert len(await diagnose("inferences", PROJECT)) == 1
+        assert await diagnose("inferences", "other") == []

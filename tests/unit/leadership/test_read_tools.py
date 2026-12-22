@@ -22,17 +22,26 @@ from vuzol.config.settings import HardLimits
 from vuzol.leadership.fencing import TurnClaim
 from vuzol.leadership.invocation_context import TurnInvocationContext, current_turn
 from vuzol.leadership.model import LeadSnapshot
-from vuzol.leadership.persistence import LeadershipInference, ManagedGoal
+from vuzol.leadership.persistence import LeadershipInference, LeadershipTurn, ManagedGoal
 from vuzol.leadership.provider_model import decision_schema, parse_lead_response
 from vuzol.leadership.read_tools import execute_read, parse_tool_call
 from vuzol.storage.models import (
+    Event,
     InboxItem,
     InboxMessage,
+    Step,
     SubscriptionLimitSnapshotRow,
+    SupervisedProcess,
     Task,
     TransactionalOutbox,
 )
-from vuzol.storage.types import DeliveryStatus, TaskStatus
+from vuzol.storage.types import (
+    DeliveryStatus,
+    ProcessOutcome,
+    ProcessStatus,
+    StepStatus,
+    TaskStatus,
+)
 
 
 @pytest.fixture
@@ -322,6 +331,7 @@ async def test_system_diagnostics_overview_for_vuzol(monkeypatch):
             "text": "not reported",
         },
         created_at=NOW,
+        project_id="vuzol",
     )
     session = DiagnosticsSession(
         {
@@ -365,11 +375,17 @@ async def test_system_diagnostics_sections(monkeypatch, section):
                     waiting_reason="model_idle",
                     version=4,
                     updated_at=NOW,
+                    current_package_id=row_id,
+                    wakeup_condition={"kind": "owner", "question": "q" * 500, "extra": "hidden"},
                 )
             ],
             Task: [
                 SimpleNamespace(
-                    id=row_id, project_id=None, status=TaskStatus.FAILED, updated_at=NOW
+                    id=row_id,
+                    project_id=None,
+                    status=TaskStatus.FAILED,
+                    updated_at=NOW,
+                    original_text="y" * 500,
                 )
             ],
             TransactionalOutbox: [
@@ -379,6 +395,9 @@ async def test_system_diagnostics_sections(monkeypatch, section):
                     status=DeliveryStatus.AMBIGUOUS,
                     last_error_category="timeout",
                     created_at=NOW,
+                    linked_entity_type="task",
+                    linked_entity_id=row_id,
+                    available_at=NOW,
                 )
             ],
             SubscriptionLimitSnapshotRow: [limit_row()],
@@ -400,12 +419,26 @@ async def test_system_diagnostics_sections(monkeypatch, section):
         assert len(result["messages"][0]["body"]) == 200
     else:
         assert len(result[section]) == 1
+    if section == "goals":
+        goal = result["goals"][0]
+        assert goal["current_package_id"] == str(row_id)
+        assert goal["wakeup_condition"] == {"kind": "owner", "question": "q" * 200}
+    if section == "tasks":
+        assert result["tasks"][0]["original_text"] == "y" * 140
+    if section == "outbox":
+        assert result["outbox"][0]["linked_entity_id"] == str(row_id)
+        assert result["outbox"][0]["available_at"] == NOW.isoformat()
 
 
 @pytest.mark.anyio
 async def test_system_diagnostics_latest_inferences(monkeypatch):
     pending = SimpleNamespace(
-        phase="planner", profile_id="p", state="sending", result=None, created_at=NOW
+        phase="planner",
+        profile_id="p",
+        state="sending",
+        result=None,
+        created_at=NOW,
+        project_id=None,
     )
     result = await run_read(
         monkeypatch,
@@ -416,3 +449,126 @@ async def test_system_diagnostics_latest_inferences(monkeypatch):
     )
     assert result["inferences"][0]["state"] == "sending"
     assert result["inferences"][0]["status"] is None
+
+
+async def diagnose(monkeypatch, session: DiagnosticsSession, **args: Any) -> dict[str, Any]:
+    return await run_read(
+        monkeypatch,
+        "read_system_diagnostics",
+        args,
+        source=replace(snapshot(), project_id="vuzol"),
+        session=session,
+    )
+
+
+@pytest.mark.parametrize("section", ["events", "turns", "steps", "processes"])
+def test_system_diagnostics_new_sections_parse(section):
+    call = parse_tool_call(
+        {"name": "read_system_diagnostics", "args": {"section": section, "project_id": "p"}}
+    )
+    assert call.args.model_dump() == {"section": section, "project_id": "p", "limit": 15}
+    assert section in json.dumps(decision_schema(tools_allowed=True))
+
+
+def test_system_diagnostics_project_id_is_bounded():
+    with pytest.raises(ValidationError):
+        parse_tool_call({"name": "read_system_diagnostics", "args": {"project_id": "p" * 101}})
+
+
+@pytest.mark.anyio
+async def test_system_diagnostics_events_redact_and_truncate(monkeypatch):
+    payload = {
+        "secret": "s3cr3t-a",
+        "Token": "s3cr3t-b",
+        "nested": [{"api_key": "s3cr3t-c", "Authorization": "s3cr3t-d", "ok": "z" * 500}],
+        "db_password": {"value": "s3cr3t-e"},
+        "credentials": ["s3cr3t-f"],
+        "count": 3,
+        "deep": {"a": {"b": {"c": "too deep"}}},
+    }
+    row = SimpleNamespace(
+        event_type="task.failed",
+        entity_type="task",
+        entity_id=uuid.uuid4(),
+        created_at=NOW,
+        payload=payload,
+    )
+    result = await diagnose(monkeypatch, DiagnosticsSession({Event: [row]}), section="events")
+    event = result["events"][0]
+    assert event["entity_id"] == str(row.entity_id)
+    assert "s3cr3t" not in json.dumps(result)
+    preview = event["payload"]
+    for key in ("secret", "Token", "credentials"):
+        assert preview[key] == "[REDACTED]"
+    assert preview["nested"][0]["api_key"] == "[REDACTED]"
+    assert preview["nested"][0]["ok"] == "z" * 200
+    assert preview["count"] == 3
+    assert preview["deep"]["a"]["b"] == "[TRUNCATED]"
+
+
+@pytest.mark.anyio
+async def test_system_diagnostics_turns_steps_processes(monkeypatch):
+    row_id = uuid.uuid4()
+    turn = SimpleNamespace(
+        goal_id=row_id,
+        status="applied",
+        profile_id="lead",
+        created_at=NOW,
+        updated_at=NOW,
+        decision={
+            "reply": "r" * 500,
+            "commands": [{"name": "pause_goal", "reason": "w" * 500, "payload": {"x": "hidden"}}],
+        },
+        project_id="vuzol",
+    )
+    undecided = SimpleNamespace(**{**vars(turn), "decision": None})
+    step = SimpleNamespace(
+        ordinal=1,
+        step_type="code",
+        status=StepStatus.FAILED,
+        attempt_count=2,
+        created_at=NOW,
+        updated_at=NOW,
+        project_id="vuzol",
+        task_id=row_id,
+    )
+    process = SimpleNamespace(
+        profile_id="lead",
+        status=ProcessStatus.EXITED,
+        outcome=ProcessOutcome.FAILED,
+        exit_code=1,
+        timed_out=False,
+        created_at=NOW,
+        ended_at=NOW,
+        task_project_id=None,
+        goal_project_id="vuzol",
+    )
+    running = SimpleNamespace(
+        **{**vars(process), "status": ProcessStatus.RUNNING, "outcome": None, "ended_at": None}
+    )
+    session = DiagnosticsSession(
+        {LeadershipTurn: [turn, undecided], Step: [step], SupervisedProcess: [process, running]}
+    )
+    turns = (await diagnose(monkeypatch, session, section="turns"))["turns"]
+    assert turns[0]["reply"] == "r" * 200
+    assert turns[0]["commands"] == [{"name": "pause_goal", "reason": "w" * 120}]
+    assert turns[1]["reply"] is None and turns[1]["commands"] == []
+    steps = (await diagnose(monkeypatch, session, section="steps"))["steps"]
+    assert steps[0]["status"] == "failed" and steps[0]["task_id"] == str(row_id)
+    processes = (await diagnose(monkeypatch, session, section="processes"))["processes"]
+    assert processes[0]["project_id"] == "vuzol" and processes[0]["outcome"] == "failed"
+    assert processes[1]["outcome"] is None and processes[1]["ended_at"] is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "section", ["goals", "tasks", "inferences", "events", "turns", "steps", "processes"]
+)
+async def test_system_diagnostics_project_filter(monkeypatch, section):
+    session = DiagnosticsSession({})
+    result = await diagnose(monkeypatch, session, section=section, project_id="other")
+    assert result[section] == []
+    compiled = session.statements[-1].compile(
+        dialect=postgresql.dialect(), compile_kwargs={"render_postcompile": True}
+    )
+    assert "other" in compiled.params.values()

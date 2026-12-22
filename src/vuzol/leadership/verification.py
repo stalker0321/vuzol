@@ -91,12 +91,14 @@ class GoalVerifier:
         *,
         limits: HardLimits,
         timeout_seconds: int = 60,
+        fallback_round: int = 0,
     ) -> None:
         self._factory = factory
         self._profile = profile
         self._adapter = adapter
         self._limits = limits
         self._timeout_seconds = timeout_seconds
+        self._fallback_round = fallback_round
 
     async def verify(self, goal_id: uuid.UUID, *, claim: TurnClaim) -> None:
         async with self._factory() as session:
@@ -158,7 +160,10 @@ class GoalVerifier:
             self._profile.context_limit or self._limits.provider_call_input_tokens + output_tokens
         ):
             raise LeadModelUnavailable("goal_review_context_limit")
-        invocation_id = uuid.uuid5(claim.wakeup_id, f"goal-review:{scope_revision}:{head}")
+        review_key = f"goal-review:{scope_revision}:{head}"
+        if self._fallback_round > 0:
+            review_key = f"{review_key}:r{self._fallback_round}"
+        invocation_id = uuid.uuid5(claim.wakeup_id, review_key)
         result = await invoke(
             self._factory,
             self._profile,
@@ -183,6 +188,7 @@ class GoalVerifier:
             ),
             purpose="project_goal_review",
             limits=self._limits,
+            round=self._fallback_round,
         )
         try:
             if result.status is not ProviderResultStatus.SUCCEEDED:

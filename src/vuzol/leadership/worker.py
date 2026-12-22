@@ -62,6 +62,7 @@ from vuzol.storage.models import (
     TransactionalOutbox,
     WorkPackage,
 )
+from vuzol.storage.models.providers import SubscriptionLimitSnapshotRow
 from vuzol.storage.records import OutboxLeaseToken
 from vuzol.storage.types import DeliveryStatus, WorkPackageStatus
 from vuzol.storage.unit_of_work import UnitOfWork
@@ -109,6 +110,46 @@ async def _foreign_busy_task(session: AsyncSession, goal: ManagedGoal, reason: s
         )
     )
     return None if linked is not None else task
+
+
+def _account_prefix(profile_id: str) -> str | None:
+    parts = profile_id.split("-")
+    if len(parts) >= 2 and parts[0] and parts[1]:
+        return f"{parts[0]}-{parts[1]}-"
+    return None
+
+
+async def _resolve_quota_retry_at(
+    session: AsyncSession,
+    *,
+    profile_id: str | None,
+    tried_profiles: tuple[str, ...],
+    provider_retry_at: datetime | None,
+) -> datetime:
+    now = datetime.now(UTC)
+    if provider_retry_at is not None and provider_retry_at > now:
+        return provider_retry_at + timedelta(seconds=60)
+    candidates = [pid for pid in (profile_id, *tried_profiles) if pid]
+    if candidates:
+        rows = list(await session.scalars(select(SubscriptionLimitSnapshotRow)))
+        five_hour_resets: list[datetime] = []
+        weekly_resets: list[datetime] = []
+        prefixes = [p for pid in candidates if (p := _account_prefix(pid)) is not None]
+        for row in rows:
+            matched = row.profile_id in candidates or any(
+                row.profile_id.startswith(prefix) for prefix in prefixes
+            )
+            if not matched:
+                continue
+            if row.five_hour_reset_at is not None and row.five_hour_reset_at > now:
+                five_hour_resets.append(row.five_hour_reset_at)
+            if row.weekly_reset_at is not None and row.weekly_reset_at > now:
+                weekly_resets.append(row.weekly_reset_at)
+        if five_hour_resets:
+            return min(five_hour_resets) + timedelta(seconds=60)
+        if weekly_resets:
+            return min(weekly_resets) + timedelta(seconds=60)
+    return now + timedelta(minutes=30)
 
 
 class ProjectLeadWorker:
@@ -209,6 +250,9 @@ class ProjectLeadWorker:
                     retryable=error.retryable,
                     definitive=error.definitive,
                     failure_category=error.failure_category,
+                    retry_at=error.retry_at,
+                    profile_id=error.profile_id,
+                    tried_profiles=error.tried_profiles,
                 )
                 return
             saved = await self._save_decision(goal_id, wakeup_id, decision, claim=claim)
@@ -1084,6 +1128,9 @@ class ProjectLeadWorker:
         retryable: bool = False,
         definitive: bool = False,
         failure_category: str | None = None,
+        retry_at: datetime | None = None,
+        profile_id: str | None = None,
+        tried_profiles: tuple[str, ...] = (),
     ) -> None:
         async with UnitOfWork(self._factory) as uow:
             assert uow.session is not None
@@ -1113,6 +1160,65 @@ class ProjectLeadWorker:
                 await self._complete(uow.session, token)
                 return
             item = await uow.session.get(TransactionalOutbox, wakeup_id)
+            quota_retries = int(item.payload.get("quota_retry_count", 0)) if item else 0
+            if (
+                failure_category == "quota_exhausted"
+                and item is not None
+                and goal.lifecycle not in {"cancelled", "completed", "paused"}
+                and quota_retries < 6
+            ):
+                from vuzol.leadership.quota_wait import _owner_time
+                from vuzol.telegram.projections import enqueue_chat_notice
+
+                now = datetime.now(UTC)
+                resume_at = await _resolve_quota_retry_at(
+                    uow.session,
+                    profile_id=profile_id,
+                    tried_profiles=tried_profiles,
+                    provider_retry_at=retry_at,
+                )
+                uow.session.add(
+                    TransactionalOutbox(
+                        destination="project_lead",
+                        operation_type="lead_wakeup",
+                        linked_entity_type="managed_goal",
+                        linked_entity_id=goal.id,
+                        idempotency_key=f"lead:quota-retry:{wakeup_id}",
+                        payload={
+                            **item.payload,
+                            "retry_of": str(wakeup_id),
+                            "quota_retry_count": quota_retries + 1,
+                        },
+                        status=DeliveryStatus.PENDING,
+                        available_at=resume_at,
+                    )
+                )
+                part_name = (
+                    "Проверка цели" if reason.startswith("goal_review_") else "Модель руководителя"
+                )
+                part_label = f"{part_name} ({profile_id})" if profile_id else part_name
+                notice_parts = [
+                    f"⏳ {part_label}: закончился лимит подписки. "
+                    f"Продолжу сам {_owner_time(resume_at, now)}, когда квота обновится."
+                ]
+                if len(tried_profiles) > 1:
+                    notice_parts.append(
+                        f"Запасные модели тоже недоступны: {', '.join(tried_profiles[1:])}."
+                    )
+                await enqueue_chat_notice(
+                    uow.session,
+                    chat_id=goal.source_chat_id,
+                    thread_id=goal.source_thread_id,
+                    key=f"lead:quota-wait:{wakeup_id}",
+                    text=" ".join(notice_parts),
+                )
+                turn.status = "lost"
+                turn.usage = {"cost_known": False}
+                turn.decision = None
+                goal.lease_owner = None
+                goal.lease_until = None
+                await self._complete(uow.session, token)
+                return
             retry_count = int(item.payload.get("model_retry_count", 0)) if item else 0
             delays = self._model_retry_delays_seconds
             infrastructure_retry = (
@@ -1189,6 +1295,9 @@ class ProjectLeadWorker:
                     reason,
                     failure_category=failure_category,
                     retries=retry_count,
+                    profile_id=profile_id,
+                    tried_profiles=tried_profiles,
+                    retry_at=retry_at,
                 )
             turn.status = "lost"
             turn.usage = {"cost_known": False}

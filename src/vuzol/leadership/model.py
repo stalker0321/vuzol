@@ -29,6 +29,8 @@ class LeadModelUnavailable(RuntimeError):
         failure_category: str | None = None,
         usage: dict[str, Any] | None = None,
         retry_at: datetime | None = None,
+        profile_id: str | None = None,
+        tried_profiles: tuple[str, ...] = (),
     ) -> None:
         super().__init__(reason)
         # When a provider subscription limit resets, if the provider said so.
@@ -39,6 +41,8 @@ class LeadModelUnavailable(RuntimeError):
         self.definitive = definitive
         self.failure_category = failure_category
         self.usage = usage or {}
+        self.profile_id = profile_id
+        self.tried_profiles = tuple(tried_profiles)
 
 
 @dataclass(frozen=True, slots=True)

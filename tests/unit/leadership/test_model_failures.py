@@ -25,6 +25,7 @@ from vuzol.providers.domain import (
 )
 from vuzol.providers.errors import ProviderFailure
 from vuzol.storage.models import TransactionalOutbox
+from vuzol.storage.models.providers import SubscriptionLimitSnapshotRow
 from vuzol.storage.records import OutboxLeaseToken
 from vuzol.storage.types import DeliveryStatus
 
@@ -283,3 +284,43 @@ def test_retry_settings_have_bounded_configurable_schedule():
     for schedule in ((1, 2, 3, 4), (-1,), (float("nan"),)):
         with pytest.raises(ValueError):
             ProjectLeadSettings(model_retry_delays_seconds=schedule)
+
+
+@pytest.mark.anyio
+async def test_quota_exhausted_schedules_auto_resume_from_subscription_snapshot(turns, monkeypatch):
+    notice = AsyncMock()
+    monkeypatch.setattr("vuzol.telegram.projections.enqueue_chat_notice", notice)
+    turns.goal.source_chat_id = -1001
+    turns.goal.source_thread_id = 42
+    reset_at = datetime.now(UTC) + timedelta(hours=2)
+    turns.session.scalars.return_value = [
+        SubscriptionLimitSnapshotRow(
+            profile_id="claude-a-opus-medium",
+            company="Anthropic",
+            plan_label="max",
+            five_hour_reset_at=reset_at,
+            weekly_reset_at=None,
+            ok=True,
+        )
+    ]
+    turns.verifier.verify.side_effect = LeadModelUnavailable(
+        "goal_review_unavailable",
+        definitive=True,
+        retryable=True,
+        failure_category="quota_exhausted",
+        profile_id="claude-a-sonnet",
+        tried_profiles=("claude-a-sonnet", "agy-a-helium"),
+    )
+    await turns.run(turns.first)
+    turns.recovery.assert_not_awaited()
+    assert turns.goal.lifecycle == "active"
+    assert turns.goal.waiting_reason is None
+    (retry,) = turns.pending()
+    assert retry.idempotency_key == f"lead:quota-retry:{turns.first.id}"
+    assert retry.payload["quota_retry_count"] == 1
+    assert retry.available_at == reset_at + timedelta(seconds=60)
+    notice.assert_awaited_once()
+    text = notice.call_args.kwargs["text"]
+    assert "Проверка цели (claude-a-sonnet)" in text
+    assert "Продолжу сам" in text
+    assert "Запасные модели тоже недоступны: agy-a-helium" in text

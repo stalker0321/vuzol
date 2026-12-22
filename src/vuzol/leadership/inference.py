@@ -149,6 +149,8 @@ async def invoke(
                                 failure_category=(
                                     replay.failure.category.value if replay.failure else "unknown"
                                 ),
+                                retry_at=replay.failure.retry_at if replay.failure else None,
+                                profile_id=profile.id,
                             )
                         return replay
                     if prior.state == "not_sent":
@@ -288,6 +290,7 @@ async def invoke(
             definitive=definitive,
             failure_category=error.category.value,
             retry_at=error.retry_at,
+            profile_id=profile.id,
         ) from error
     except Exception as error:
         _logger.warning(
@@ -306,6 +309,7 @@ async def invoke(
         raise LeadModelUnavailable(
             _failure_reason(None, purpose),
             failure_category="timeout" if isinstance(error, TimeoutError) else "unknown",
+            profile_id=profile.id,
         ) from error
     finally:
         async with factory.begin() as session:

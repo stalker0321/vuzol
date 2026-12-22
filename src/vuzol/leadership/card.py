@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from string import punctuation
 from typing import cast
 
@@ -75,7 +76,27 @@ _MODEL_REASONS = {
 }
 
 
-def model_failure_text(reason: str, *, category: str | None = None, retries: int = 0) -> str | None:
+def _parse_retry_at(value: datetime | str | None) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return None
+
+
+def model_failure_text(
+    reason: str,
+    *,
+    category: str | None = None,
+    retries: int = 0,
+    profile_id: str | None = None,
+    tried_profiles: tuple[str, ...] | list[str] = (),
+    retry_at: datetime | str | None = None,
+) -> str | None:
     part = _MODEL_PARTS.get(reason)
     if part is None and reason.startswith("planner_"):
         part = ("Планировщик", reason.removeprefix("planner_"))
@@ -83,12 +104,19 @@ def model_failure_text(reason: str, *, category: str | None = None, retries: int
         return None
     name, default_category = part
     detail = _MODEL_REASONS.get(category or default_category, "не удалось получить ответ")
-    repeated = (
-        f"Повторил {retries} {'раз' if retries == 1 else 'раза'}."
-        if retries
-        else "Повторов ещё не было."
-    )
-    return f"{name}: {detail}. {repeated} Напиши «продолжай», чтобы попробовать снова."
+    subject = f"{name} ({profile_id})" if profile_id else name
+    pieces = [f"{subject}: {detail}."]
+    if len(tried_profiles) > 1:
+        pieces.append(f"Запасные тоже не сработали: {', '.join(tried_profiles[1:])}.")
+    if retries:
+        pieces.append(f"Повторил {retries} {'раз' if retries == 1 else 'раза'}.")
+    reset_moment = _parse_retry_at(retry_at)
+    if reset_moment is not None:
+        from vuzol.leadership.quota_wait import _owner_time
+
+        pieces.append(f"Сброс лимита {_owner_time(reset_moment, datetime.now(UTC))}.")
+    pieces.append("Напиши «продолжай», чтобы попробовать снова.")
+    return " ".join(pieces)
 
 
 def literal_markdown(value: object) -> str:
@@ -198,7 +226,12 @@ def render_goal_card(view: Mapping[str, object]) -> str:
         failure = view.get("model_failure") or {}
         failure = failure if isinstance(failure, dict) else {}
         model_text = model_failure_text(
-            str(reason), category=failure.get("category"), retries=failure.get("retries", 0)
+            str(reason),
+            category=failure.get("category"),
+            retries=failure.get("retries", 0),
+            profile_id=failure.get("profile_id"),
+            tried_profiles=failure.get("tried_profiles") or (),
+            retry_at=failure.get("retry_at"),
         )
         now = model_text or reason_text(reason)
         action = (

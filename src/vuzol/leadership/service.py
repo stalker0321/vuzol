@@ -1563,13 +1563,23 @@ async def request_owner_recovery(
     *,
     failure_category: str | None = None,
     retries: int = 0,
+    profile_id: str | None = None,
+    tried_profiles: tuple[str, ...] = (),
+    retry_at: datetime | None = None,
     blocking_task: Task | None = None,
 ) -> None:
     from vuzol.leadership.card import model_failure_text, reason_text
     from vuzol.storage.models import TransactionalOutbox
     from vuzol.storage.types import DeliveryStatus
 
-    model_text = model_failure_text(reason, category=failure_category, retries=retries)
+    model_text = model_failure_text(
+        reason,
+        category=failure_category,
+        retries=retries,
+        profile_id=profile_id,
+        tried_profiles=tried_profiles,
+        retry_at=retry_at,
+    )
     stopped = None if model_text else await _stopped_item_question(session, goal)
     if stopped is not None:
         assert goal.current_package_id is not None
@@ -1615,7 +1625,15 @@ async def request_owner_recovery(
         "scope_revision": goal.scope_revision,
         "asked_version": goal.version,
         **(
-            {"model_failure": {"category": failure_category, "retries": retries}}
+            {
+                "model_failure": {
+                    "category": failure_category,
+                    "retries": retries,
+                    **({"profile_id": profile_id} if profile_id else {}),
+                    **({"tried_profiles": list(tried_profiles)} if tried_profiles else {}),
+                    **({"retry_at": retry_at.isoformat()} if retry_at is not None else {}),
+                }
+            }
             if model_text
             else {}
         ),

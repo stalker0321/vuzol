@@ -55,6 +55,15 @@ _FALLBACK_PLANNER_REASONS = frozenset(
         "planner_quota_exhausted",
     }
 )
+_FALLBACK_REVIEW_CATEGORIES = frozenset(
+    {
+        "quota_exhausted",
+        "rate_limited",
+        "provider_unavailable",
+        "timeout",
+        "authentication",
+    }
+)
 
 
 def build_project_lead_worker(
@@ -574,10 +583,64 @@ class _TurnModels:
         profile, adapter = self._resolve(reviewer, "goal_reviewer")
         if lead is not None and reviewer.profile_id == lead.profile_id:
             raise LeadModelUnavailable("lead_profile_unselected")
-        await GoalVerifier(
-            self._factory,
-            profile,
-            adapter,
-            limits=self._settings.limits,
-            timeout_seconds=self._settings.project_lead.inference_timeout_seconds,
-        ).verify(goal_id, claim=claim)
+        try:
+            await GoalVerifier(
+                self._factory,
+                profile,
+                adapter,
+                limits=self._settings.limits,
+                timeout_seconds=self._settings.project_lead.inference_timeout_seconds,
+                fallback_round=0,
+            ).verify(goal_id, claim=claim)
+            return
+        except LeadModelUnavailable as error:
+            if (
+                error.failure_category not in _FALLBACK_REVIEW_CATEGORIES
+                and str(error) != "goal_review_unavailable"
+            ):
+                raise
+            fallbacks = self._settings.project_lead.reviewer_fallback_profile_ids or list(
+                self._settings.execution.reviewer_fallback_profile_ids
+            )
+            tried = [profile.id]
+            earliest_retry_at = error.retry_at
+            last_error = error
+            for index, fallback_id in enumerate(fallbacks, start=1):
+                if fallback_id in tried or (lead is not None and fallback_id == lead.profile_id):
+                    continue
+                try:
+                    fb_profile, fb_adapter = self._fallback(fallback_id, "goal_reviewer")
+                except LeadModelUnavailable:
+                    continue
+                if fb_profile.id in tried or (
+                    lead is not None and fb_profile.id == lead.profile_id
+                ):
+                    continue
+                try:
+                    await GoalVerifier(
+                        self._factory,
+                        fb_profile,
+                        fb_adapter,
+                        limits=self._settings.limits,
+                        timeout_seconds=self._settings.project_lead.inference_timeout_seconds,
+                        fallback_round=index,
+                    ).verify(goal_id, claim=claim)
+                    return
+                except LeadModelUnavailable as fb_error:
+                    tried.append(fb_profile.id)
+                    if fb_error.retry_at is not None and (
+                        earliest_retry_at is None or fb_error.retry_at < earliest_retry_at
+                    ):
+                        earliest_retry_at = fb_error.retry_at
+                    if fb_error.failure_category != "quota_exhausted":
+                        last_error = fb_error
+            raise LeadModelUnavailable(
+                str(last_error),
+                retryable=last_error.retryable,
+                definitive=last_error.definitive,
+                failure_category=last_error.failure_category,
+                usage=last_error.usage,
+                retry_at=earliest_retry_at,
+                profile_id=profile.id,
+                tried_profiles=tuple(tried),
+            ) from last_error

@@ -1,6 +1,7 @@
 """Owner-facing model failures and the existing reply-to-resume boundary."""
 
 import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,7 +12,7 @@ from tests.unit.test_telegram_reply_chunks import visible
 
 from vuzol.leadership import service
 from vuzol.leadership.actor import Actor, ActorKind
-from vuzol.leadership.card import render_goal_card
+from vuzol.leadership.card import model_failure_text, render_goal_card
 from vuzol.leadership.commands import LeadCommand
 from vuzol.leadership.model import LeadDecision, LeadModelUnavailable
 from vuzol.leadership.notices import planner_failure_notice
@@ -152,3 +153,21 @@ async def test_planner_notice_names_part_reason_and_action(turns, monkeypatch, r
     text = notice.call_args.kwargs["text"]
     assert "Планировщик" in text and detail in text and "Напиши «продолжай»" in text
     assert "профиль" not in text and "контекст" not in text and "ревизия" not in text
+
+
+def test_model_failure_text_shows_profile_tried_fallbacks_and_omits_zero_retries():
+    reset_at = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+    text = model_failure_text(
+        "goal_review_unavailable",
+        category="quota_exhausted",
+        retries=0,
+        profile_id="claude-a-sonnet",
+        tried_profiles=("claude-a-sonnet", "agy-a-helium"),
+        retry_at=reset_at,
+    )
+    assert text is not None
+    assert "Проверка цели (claude-a-sonnet): исчерпан лимит использования модели." in text
+    assert "Запасные тоже не сработали: agy-a-helium." in text
+    assert "Сброс лимита" in text  # noqa: RUF001
+    assert "Повторов ещё не было" not in text
+    assert "Напиши «продолжай»" in text

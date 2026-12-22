@@ -31,6 +31,30 @@ from vuzol.providers.ports import CodexInvocation, CodexProcessTransport
 from vuzol.workflows.ports import CancellationContext
 
 
+def _cli_json_schema(provider: str, schema: dict[str, Any]) -> dict[str, Any]:
+    """Flatten a top-level union for Claude, which rejects it in --json-schema.
+
+    Only the CLI hint is relaxed; the response is still validated against the full schema.
+    """
+    if provider != "claude" or not any(key in schema for key in ("oneOf", "anyOf", "allOf")):
+        return schema
+    merged_props: dict[str, Any] = {}
+    for key in ("oneOf", "anyOf", "allOf"):
+        branches = schema.get(key)
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict) and isinstance(branch.get("properties"), dict):
+                    merged_props.update(branch["properties"])
+    flat: dict[str, Any] = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": merged_props,
+    }
+    if "$defs" in schema:
+        flat["$defs"] = schema["$defs"]
+    return flat
+
+
 def canonical_stream_argv(
     provider: str,
     model: str,
@@ -78,7 +102,11 @@ def canonical_stream_argv(
         args.extend(
             [
                 "--json-schema",
-                json.dumps(output_json_schema, ensure_ascii=False, sort_keys=True),
+                json.dumps(
+                    _cli_json_schema(provider, output_json_schema),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
             ]
         )
     return tuple(args)
@@ -188,6 +216,30 @@ def _text(content: object) -> str:
     return ""
 
 
+def _event_error_text(event: dict[str, Any], event_body: dict[str, Any]) -> str:
+    """Collect only error text, so metadata keys (e.g. usage) cannot steer classification."""
+    candidates: list[object] = []
+    for source in (event_body, event):
+        candidates.append(source.get("api_error_type"))
+        params = source.get("api_error_params")
+        if isinstance(params, dict):
+            candidates.append(params.get("server_message"))
+        candidates.append(source.get("result"))
+        error = source.get("error")
+        if isinstance(error, dict):
+            candidates.extend(error.get(key) for key in ("type", "category", "code", "message"))
+        else:
+            candidates.append(error)
+        message = source.get("message")
+        candidates.append(_text(message.get("content")) if isinstance(message, dict) else message)
+        candidates.append(_text(source.get("content")))
+        status = source.get("status")
+        if isinstance(status, str) and status.lower() in ("cancelled", "canceled"):
+            candidates.append(status)
+    parts = (item for item in candidates if isinstance(item, str) and item.strip())
+    return " ".join(dict.fromkeys(parts))
+
+
 def _number(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
@@ -215,6 +267,10 @@ def _error_category(message: str) -> ProviderErrorCategory:
                 "prompt is too long",
                 "max_tokens",
             ),
+        ),
+        (
+            ProviderErrorCategory.PERMANENT_REQUEST,
+            ("invalid_request_error", "input_schema does not support"),
         ),
         (ProviderErrorCategory.INVALID_STRUCTURED_OUTPUT, ("invalid output", "invalid_structured")),
     )
@@ -366,7 +422,9 @@ class StreamCliAdapter:
                 )
             ):
                 failed = True
-                errors.append(json.dumps(event))
+                err_text = _event_error_text(event, event_body)
+                if err_text:
+                    errors.append(err_text)
         body = final or assistant or (events[-1] if events else {})
         usage = body.get("usage", {})
         usage = usage if isinstance(usage, dict) else {}
@@ -384,10 +442,11 @@ class StreamCliAdapter:
             duration_ms=result.duration_ms,
         )
         if failed or cancellation.requested:
+            error_text = "\n".join(e for e in errors if e.strip())
             category = (
                 ProviderErrorCategory.CANCELLED
                 if cancellation.requested
-                else _error_category("\n".join(errors) if errors else json.dumps(body))
+                else _error_category(error_text or _event_error_text(body, body))
             )
             raise ProviderFailure(
                 category,
@@ -396,6 +455,7 @@ class StreamCliAdapter:
                     ProviderErrorCategory.CANCELLED,
                     ProviderErrorCategory.AUTHENTICATION,
                     ProviderErrorCategory.CONTEXT_TOO_LARGE,
+                    ProviderErrorCategory.PERMANENT_REQUEST,
                 },
                 request_sent=True,
                 execution_completed=True,

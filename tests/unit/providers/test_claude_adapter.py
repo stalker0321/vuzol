@@ -7,6 +7,7 @@ import pytest
 
 from tests.unit.providers.test_pi_adapter import Transport, profile, request
 from vuzol.config.models import ProviderRole
+from vuzol.leadership.provider_model import decision_schema
 from vuzol.providers.agy import AntigravityCliAdapter
 from vuzol.providers.claude import ClaudeCliAdapter, canonical_claude_argv
 from vuzol.providers.domain import ProviderErrorCategory
@@ -312,3 +313,47 @@ def test_usage_numbers_are_finite_nonnegative():
         assert _number(value) is None
     assert _number(10**400) == 10**400
     assert _number(2.5) == 2
+
+
+def test_claude_flattens_top_level_union_schema() -> None:
+    schema = decision_schema(tools_allowed=True)
+    argv = canonical_stream_argv("claude", "opus", output_json_schema=schema)
+    flat = json.loads(argv[argv.index("--json-schema") + 1])
+    assert flat["type"] == "object"
+    assert not {"oneOf", "anyOf", "allOf"} & flat.keys()
+    assert flat["$defs"] == schema["$defs"]
+    assert {"reply", "commands", "tool_calls"} <= flat["properties"].keys()
+    agy_argv = canonical_stream_argv("agy", "gemini", output_json_schema=schema)
+    assert json.loads(agy_argv[agy_argv.index("--json-schema") + 1]) == schema
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "error,category,retryable",
+    [
+        (
+            {
+                "api_error_type": "invalid_request_error",
+                "result": "API Error: 400 tools.7.custom.input_schema: input_schema does not "
+                "support oneOf, allOf, or anyOf at the top level",
+            },
+            ProviderErrorCategory.PERMANENT_REQUEST,
+            False,
+        ),
+        (
+            {"result": "You have reached your usage limit"},
+            ProviderErrorCategory.QUOTA_EXHAUSTED,
+            True,
+        ),
+    ],
+)
+async def test_claude_classifies_error_text_not_usage_metadata(
+    error: dict[str, str], category: ProviderErrorCategory, retryable: bool
+) -> None:
+    event = {"type": "result", "is_error": True, "usage": {"fallback_credit": None}, **error}
+    with pytest.raises(ProviderFailure) as caught:
+        await ClaudeCliAdapter(Transport(json.dumps(event), exit_code=1)).execute(
+            request(), configured(ClaudeCliAdapter), CancellationContext()
+        )
+    assert caught.value.category is category
+    assert caught.value.retryable is retryable

@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from sqlalchemy import func, select, text, union_all
@@ -47,6 +47,8 @@ _SENSITIVE_KEY_PARTS = ("secret", "token", "password", "auth", "credential", "ke
 _PAYLOAD_DEPTH = 3
 _PAYLOAD_KEYS = 10
 _PAYLOAD_ITEMS = 5
+# With less room than this left, a read is refused instead of truncated to nothing.
+MIN_RESULT_BYTES = 128
 
 
 class _Object(BaseModel):
@@ -174,6 +176,35 @@ class ToolBatch(_Object):
         "overview|goals|tasks|inferences|outbox|limits|inbox|events|turns|steps|processes, "
         "project_id, limit: 1-30}}; project_id filters goals, tasks, inferences, events, "
         "turns, steps and processes.",
+    )
+
+
+_TOOL_DESCRIPTIONS = {
+    "read_status": "Read this goal's current project state.",
+    "read_result": "Read this goal's result.",
+    "recall": "Search active decisions, notebook notes and the owner's private inbox. "
+    "project 'all' searches only the owner's projects.",
+    "read_job": "Read the bounded, untrusted report of one of this goal's jobs.",
+    "list_files": "List tracked repository files. ref defaults to the current checkout.",
+    "read_file": "Read numbered lines of one repository file.",
+    "search_code": "Search the repository for literal text.",
+    "git_inspect": "Read git log, status, branches, diff or show. diff compares ref with "
+    "its parent.",
+    "read_system_diagnostics": "Read Vuzol's own operational state. project_id filters "
+    "goals, tasks, inferences, events, turns, steps and processes.",
+}
+
+
+def tool_specs(project_id: str) -> tuple[tuple[str, str, dict[str, Any]], ...]:
+    """(name, description, argument schema) of every read this project's lead may call.
+
+    Derived from the same models parse_tool_call validates, so the two cannot drift.
+    """
+    return tuple(
+        (name, _TOOL_DESCRIPTIONS[name], call.model_fields["args"].annotation.model_json_schema())
+        for call in get_args(ToolCall)
+        for name in get_args(call.model_fields["name"].annotation)
+        if call is not SystemDiagnosticsCall or project_id == _SYSTEM_PROJECT_ID
     )
 
 
@@ -731,6 +762,72 @@ def bounded_result(value: dict[str, Any], budget: int) -> tuple[dict[str, Any], 
     return truncated, len(_json(truncated).encode("utf-8")), True
 
 
+async def run_tool_call(
+    factory: async_sessionmaker[AsyncSession],
+    snapshot: LeadSnapshot,
+    raw: object,
+    *,
+    round: int,
+    ordinal: int,
+    used_bytes: int,
+    limits: HardLimits,
+    repository: Path | None = None,
+    refusal: str | None = None,
+    receipt_state: str = "received",
+) -> dict[str, Any]:
+    """Validate, execute, bound and audit one untrusted call; a refused call is only audited."""
+    name = raw.get("name") if isinstance(raw, dict) else None
+    args = raw.get("args") if isinstance(raw, dict) else raw
+    # The full attempted call is already in this round's provider receipt.
+    # Echo only a bounded preview of malformed/overlong arguments to the model.
+    if len(_json(args).encode()) > 2048:
+        args = {"truncated": True, "text": _json(args)[:1000]}
+    if not isinstance(name, str | type(None)) or (name is not None and len(name) > 100):
+        name = _json(name)[:100]
+    audit: dict[str, Any] = {
+        "round": round,
+        "call": ordinal,
+        "name": name,
+        "args": args,
+        "result_bytes": 0,
+        "hit_count": 0,
+    }
+    if refusal is not None:
+        audit["error"] = refusal
+    else:
+        try:
+            call = parse_tool_call(raw)
+        except ValidationError:
+            audit["error"] = "invalid_tool_call"
+            value = {"error": "invalid_tool_call"}
+        else:
+            try:
+                value = await execute_read(factory, snapshot, call, repository=repository)
+            except LeadModelUnavailable:
+                audit["error"] = "read_authority_unavailable"
+                await record_tool_audit(factory, round, audit, state=receipt_state)
+                raise
+        audit["hit_count"] = len(value.get("hits", []))
+        remaining = limits.lead_tool_total_bytes - used_bytes
+        bounded, size, truncated = bounded_result(
+            value, min(remaining, limits.lead_tool_result_bytes, 16000)
+        )
+        audit.update(result=bounded, result_bytes=size, truncated=truncated)
+    await record_tool_audit(
+        factory,
+        round,
+        {
+            **audit,
+            # Preserve exact attempted arguments in the receipt, even when the
+            # model context needs a bounded preview of an invalid call.
+            "name": raw.get("name") if isinstance(raw, dict) else None,
+            "args": raw.get("args") if isinstance(raw, dict) else raw,
+        },
+        state=receipt_state,
+    )
+    return audit
+
+
 async def run_tool_batch(
     factory: async_sessionmaker[AsyncSession],
     snapshot: LeadSnapshot,
@@ -745,68 +842,43 @@ async def run_tool_batch(
     exhausted = len(batch.tool_calls) >= limits.lead_tool_calls_per_round
     byte_exhausted = False
     for ordinal, raw in enumerate(batch.tool_calls):
-        name = raw.get("name") if isinstance(raw, dict) else None
-        args = raw.get("args") if isinstance(raw, dict) else raw
-        # The full attempted call is already in this round's provider receipt.
-        # Echo only a bounded preview of malformed/overlong arguments to the model.
-        if len(_json(args).encode()) > 2048:
-            args = {"truncated": True, "text": _json(args)[:1000]}
-        if not isinstance(name, str | type(None)) or (name is not None and len(name) > 100):
-            name = _json(name)[:100]
-        audit: dict[str, Any] = {
-            "round": round,
-            "call": ordinal,
-            "name": name,
-            "args": args,
-            "result_bytes": 0,
-            "hit_count": 0,
-        }
-        remaining = limits.lead_tool_total_bytes - used_bytes
+        refusal = None
         if ordinal >= limits.lead_tool_calls_per_round:
-            audit["error"] = "tool_call_limit"
-        elif byte_exhausted or remaining < 128:
-            audit["error"] = "tool_byte_limit"
+            refusal = "tool_call_limit"
+        elif byte_exhausted or limits.lead_tool_total_bytes - used_bytes < MIN_RESULT_BYTES:
+            refusal = "tool_byte_limit"
             exhausted = True
-        else:
-            try:
-                call = parse_tool_call(raw)
-            except ValidationError:
-                audit["error"] = "invalid_tool_call"
-                value = {"error": "invalid_tool_call"}
-            else:
-                try:
-                    value = await execute_read(factory, snapshot, call, repository=repository)
-                except LeadModelUnavailable:
-                    audit["error"] = "read_authority_unavailable"
-                    await record_tool_audit(factory, round, audit)
-                    raise
-            audit["hit_count"] = len(value.get("hits", []))
-            bounded, size, truncated = bounded_result(
-                value, min(remaining, limits.lead_tool_result_bytes, 16000)
-            )
-            audit.update(result=bounded, result_bytes=size, truncated=truncated)
-            used_bytes += size
-            byte_exhausted = truncated or used_bytes >= limits.lead_tool_total_bytes
-            exhausted |= byte_exhausted
-        await record_tool_audit(
+        audit = await run_tool_call(
             factory,
-            round,
-            {
-                **audit,
-                # Preserve exact attempted arguments in the receipt, even when the
-                # model context needs a bounded preview of an invalid call.
-                "name": raw.get("name") if isinstance(raw, dict) else None,
-                "args": raw.get("args") if isinstance(raw, dict) else raw,
-            },
+            snapshot,
+            raw,
+            round=round,
+            ordinal=ordinal,
+            used_bytes=used_bytes,
+            limits=limits,
+            repository=repository,
+            refusal=refusal,
         )
+        if refusal is None:
+            used_bytes += audit["result_bytes"]
+            byte_exhausted = audit["truncated"] or used_bytes >= limits.lead_tool_total_bytes
+            exhausted |= byte_exhausted
         audits.append(audit)
-    return _pack_audits(audits, round), used_bytes, exhausted
+    return pack_audits(audits, round), used_bytes, exhausted
 
 
 async def record_tool_audit(
-    factory: async_sessionmaker[AsyncSession], round: int, audit: dict[str, Any]
+    factory: async_sessionmaker[AsyncSession],
+    round: int,
+    audit: dict[str, Any],
+    *,
+    state: str = "received",
 ) -> None:
-    """Receipt bookkeeping survives revocation; it grants no command authority."""
+    """Receipt bookkeeping survives revocation; it grants no command authority.
+
+    A JSON tool round is audited after its receipt ("received"); a native call is
+    audited while its own provider session is still running ("sending").
+    """
     context = current_turn.get()
     if context is None:
         return
@@ -821,13 +893,13 @@ async def record_tool_audit(
             )
             .with_for_update()
         )
-        if row is None or row.state != "received":
+        if row is None or row.state != state:
             raise LeadModelUnavailable("lead_inference_reconciliation")
         if receipt not in row.tool_audit:
             row.tool_audit = [*row.tool_audit, receipt]
 
 
-def _pack_audits(audits: list[dict[str, Any]], round: int) -> tuple[ContextItem, ...]:
+def pack_audits(audits: list[dict[str, Any]], round: int) -> tuple[ContextItem, ...]:
     # Group small/error results so an overlong call list cannot exceed the
     # provider's 50 context-item limit and make a saved request unreplayable.
     chunks: list[list[dict[str, Any]]] = [[]]

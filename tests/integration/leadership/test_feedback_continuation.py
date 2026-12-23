@@ -43,8 +43,8 @@ async def test_failed_review_explanation_reaches_lead(postgres_dsn, tmp_path, mo
     prompts = []
     original = provider_model._prompt
 
-    def capture(snapshot):
-        prompt = original(snapshot)
+    def capture(snapshot, **options):
+        prompt = original(snapshot, **options)
         prompts.append(prompt)
         return prompt
 

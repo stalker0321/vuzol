@@ -15,13 +15,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from vuzol.config.models import ProviderProfileConfig, ProviderRole
+from vuzol.config.models import LaunchMode, ProviderProfileConfig, ProviderRole
 from vuzol.config.settings import HardLimits
 from vuzol.discussion.context_budget import CHAT_INPUT_CHARS
 from vuzol.leadership.commands import MAX_MEMORY_COMMANDS, MEMORY_COMMANDS
 from vuzol.leadership.inference import invoke
 from vuzol.leadership.invocation_context import current_turn
 from vuzol.leadership.jobs import NONTERMINAL_STATES, ResearchInput
+from vuzol.leadership.mcp_read_server import LeadReadSession, lead_read_session
 from vuzol.leadership.model import (
     LeadCommandDraft,
     LeadDecision,
@@ -34,8 +35,10 @@ from vuzol.leadership.read_tools import ToolBatch, run_tool_batch
 from vuzol.leadership.vocabulary import AddVocabularyPayload, RemoveVocabularyPayload
 from vuzol.providers.domain import ContextItem, ProviderRequest, ProviderResultStatus
 from vuzol.providers.ports import ProviderAdapter
+from vuzol.providers.stream_cli import LEAD_NATIVE_TOOLS_KEY
 
 PROMPT_REVISION = "project-lead-prompt.v24"
+NATIVE_PROMPT_REVISION = f"{PROMPT_REVISION}-native"
 LEDGER_PURPOSE = "project_lead"
 
 
@@ -325,7 +328,9 @@ class ProviderLeadModel:
         limits: HardLimits | None = None,
         timeout_seconds: int = 60,
         repository: Path | None = None,
+        native_tools_root: Path | None = None,
     ) -> None:
+        self._native_tools_root = native_tools_root
         self._repository = repository
         self._factory = session_factory
         self._profile = profile
@@ -334,11 +339,34 @@ class ProviderLeadModel:
         self._timeout_seconds = timeout_seconds
 
     async def decide(self, snapshot: LeadSnapshot) -> LeadDecision:
+        if (
+            self._native_tools_root is None
+            or self._profile.provider != "claude"
+            or self._profile.launch_mode is not LaunchMode.CLI
+            or self._limits.lead_tool_rounds == 0
+        ):
+            return await self._decide(snapshot, None)
+        async with lead_read_session(
+            self._factory,
+            snapshot,
+            root=self._native_tools_root,
+            limits=self._limits,
+            repository=self._repository,
+        ) as reads:
+            return await self._decide(snapshot, reads)
+
+    async def _decide(self, snapshot: LeadSnapshot, reads: LeadReadSession | None) -> LeadDecision:
         root_id = snapshot.invocation_id or uuid.uuid4()
         request = await self._stored_request(0)
         if request is None:
             try:
-                request = _request(snapshot, root_id, profile=self._profile, limits=self._limits)
+                request = _request(
+                    snapshot,
+                    root_id,
+                    profile=self._profile,
+                    limits=self._limits,
+                    native_tools=reads is not None,
+                )
             except ValueError as error:
                 raise LeadModelUnavailable("lead_context_limit") from error
             if self._limits.lead_tool_rounds == 0:
@@ -365,6 +393,16 @@ class ProviderLeadModel:
             cost_known &= cost is not None and cost > 0
             if cost is not None:
                 total_cost += cost
+            native = request.task_draft.get(LEAD_NATIVE_TOOLS_KEY) is True
+            if native and reads is not None and reads.launched and not reads.connected:
+                # The CLI answered without ever reaching its tools: decide again with
+                # JSON tool rounds rather than trust an answer that could not read.
+                following = await self._stored_request(round + 1)
+                if following is None:
+                    following = self._json_tools_request(snapshot, root_id, round + 1)
+                request = following
+                round += 1
+                continue
             payload = result.structured_output
             if payload is None and result.text:
                 try:
@@ -384,6 +422,10 @@ class ProviderLeadModel:
                     # command and the goal stalled. Ask once; its answer is final.
                     following = await self._stored_request(round + 1)
                     if following is None:
+                        if native and reads is not None:
+                            request = request.model_copy(
+                                update={"context": request.context + reads.results(round)}
+                            )
                         following = self._prepare(self._nudge_request(request, root_id, round))
                     request = following
                     round += 1
@@ -401,7 +443,8 @@ class ProviderLeadModel:
             except ValidationError as error:
                 raise LeadModelUnavailable("lead_response_invalid") from error
             if (
-                request.task_draft.get("lead_tools_exhausted")
+                native
+                or request.task_draft.get("lead_tools_exhausted")
                 or round >= self._limits.lead_tool_rounds
             ):
                 raise LeadModelUnavailable("lead_response_invalid")
@@ -460,6 +503,22 @@ class ProviderLeadModel:
                 }
             )
 
+    def _json_tools_request(
+        self, snapshot: LeadSnapshot, root_id: uuid.UUID, round: int
+    ) -> ProviderRequest:
+        try:
+            request = _request(
+                snapshot,
+                uuid.uuid5(root_id, f"lead:{round}"),
+                profile=self._profile,
+                limits=self._limits,
+            )
+        except ValueError as error:
+            raise LeadModelUnavailable("lead_context_limit") from error
+        if round >= self._limits.lead_tool_rounds:
+            request = self._final_request(request)
+        return self._prepare(request)
+
     def _final_request(self, request: ProviderRequest) -> ProviderRequest:
         return final_request(request)
 
@@ -475,7 +534,7 @@ class ProviderLeadModel:
                 **_appended(request, _NUDGE, "nudge"),
                 "output_json_schema": decision_schema(tools_allowed=False),
                 "task_draft": {
-                    **request.task_draft,
+                    **{k: v for k, v in request.task_draft.items() if k != LEAD_NATIVE_TOOLS_KEY},
                     "lead_tools_exhausted": True,
                     "lead_nudged": True,
                 },
@@ -483,8 +542,18 @@ class ProviderLeadModel:
         )
 
     def _prepare(self, request: ProviderRequest) -> ProviderRequest:
+        timeout_seconds = self._timeout_seconds
+        if request.task_draft.get(LEAD_NATIVE_TOOLS_KEY) is True:
+            # One session does the work of every JSON round, so it gets their total time.
+            timeout_seconds = max(
+                timeout_seconds,
+                min(
+                    timeout_seconds * (self._limits.lead_tool_rounds + 1),
+                    _MAX_NATIVE_TIMEOUT_SECONDS,
+                ),
+            )
         return prepare_request(
-            request, self._profile, self._limits, timeout_seconds=self._timeout_seconds
+            request, self._profile, self._limits, timeout_seconds=timeout_seconds
         )
 
 
@@ -499,6 +568,8 @@ def final_request(request: ProviderRequest) -> ProviderRequest:
     )
 
 
+# The upper bound of project_lead.inference_timeout_seconds.
+_MAX_NATIVE_TIMEOUT_SECONDS = 600
 _FINAL_ROUND = "Read limit reached: decide now. Return a final decision; tools are disallowed."
 
 
@@ -839,15 +910,17 @@ def _prompt_fits(
     return input_tokens <= _lead_input_limit(profile, limits)
 
 
-def _compacted_prompt(snapshot: LeadSnapshot, stage: int) -> str:
+def _compacted_prompt(snapshot: LeadSnapshot, stage: int, *, native_tools: bool = False) -> str:
     context = _compact_result_context(snapshot.result_context, stage)
-    return _prompt(replace(snapshot, result_context=context))
+    return _prompt(replace(snapshot, result_context=context), native_tools=native_tools)
 
 
 def _bounded_prompt(
     snapshot: LeadSnapshot,
     profile: ProviderProfileConfig | None = None,
     limits: HardLimits | None = None,
+    *,
+    native_tools: bool = False,
 ) -> str:
     """The least compacted prompt that fits; maximal compaction as the last resort.
 
@@ -860,13 +933,13 @@ def _bounded_prompt(
     target = lead_soft_token_target(profile, limits)
     prompt = ""
     for stage in range(3):
-        prompt = _compacted_prompt(snapshot, stage)
+        prompt = _compacted_prompt(snapshot, stage, native_tools=native_tools)
         soft = _input_tokens(len(prompt.encode())) <= target
         if soft and _prompt_fits(prompt, profile, limits):
             return prompt
     if _prompt_fits(prompt, profile, limits):
         return prompt
-    return _compacted_prompt(snapshot, 3)
+    return _compacted_prompt(snapshot, 3, native_tools=native_tools)
 
 
 def split_lead_prompt(prompt: str, limits: HardLimits) -> tuple[str, tuple[ContextItem, ...]]:
@@ -899,9 +972,12 @@ def _request(
     *,
     profile: ProviderProfileConfig | None = None,
     limits: HardLimits | None = None,
+    native_tools: bool = False,
 ) -> ProviderRequest:
     limits = limits or HardLimits()
-    original_input, context = split_lead_prompt(_bounded_prompt(snapshot, profile, limits), limits)
+    original_input, context = split_lead_prompt(
+        _bounded_prompt(snapshot, profile, limits, native_tools=native_tools), limits
+    )
     # The adapter does not insert these ids. The ledger row leaves the task
     # foreign keys empty and keeps this value only as invocation_id.
     return ProviderRequest(
@@ -914,9 +990,10 @@ def _request(
         context=context,
         output_schema_name="lead_decision",
         output_schema_version="project-lead-decision.v2",
-        output_json_schema=decision_schema(tools_allowed=True),
+        task_draft={LEAD_NATIVE_TOOLS_KEY: True} if native_tools else {},
+        output_json_schema=decision_schema(tools_allowed=not native_tools),
         system_policy_revision=POLICY_REVISION,
-        prompt_revision=PROMPT_REVISION,
+        prompt_revision=NATIVE_PROMPT_REVISION if native_tools else PROMPT_REVISION,
         timeout_seconds=60,
         max_input_tokens=4000,
         max_output_tokens=2000,
@@ -925,7 +1002,19 @@ def _request(
     )
 
 
-def _prompt(snapshot: LeadSnapshot) -> str:
+_JSON_TOOL_PROTOCOL = (
+    'Return EITHER {"reply": ..., "commands": [...]} OR {"tool_calls": [...]}, never both. '
+    'Read tools use {"name": ..., "args": {...}}: '
+)
+_NATIVE_TOOL_PROTOCOL = (
+    'Return {"reply": ..., "commands": [...]} as the final answer. The read tools are tools '
+    "of this session: call them directly before answering, several at once when independent, "
+    "and never put a read in commands. Reads are limited; on a limit error decide with what "
+    "you have. Read tools: "
+)
+
+
+def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
     criteria = [
         f"{item.get('id')}: {item.get('description')}"
         for item in snapshot.criteria
@@ -956,8 +1045,8 @@ def _prompt(snapshot: LeadSnapshot) -> str:
         "queue_task, drop_queued_task, "
         "start_job, "
         "cancel_job.",
-        'Return EITHER {"reply": ..., "commands": [...]} OR {"tool_calls": [...]}, never both. '
-        'Read tools use {"name": ..., "args": {...}}: read_status {} reads this goal\'s '
+        (_NATIVE_TOOL_PROTOCOL if native_tools else _JSON_TOOL_PROTOCOL)
+        + "read_status {} reads this goal's "
         "project state; read_result {} reads its result; recall {query, project:'this'|'all', "
         "limit:1..8} searches active decisions and notebook notes, plus what the owner saved in "
         "their private inbox (owner_inbox_* hits: tools, repos, articles, ideas they forwarded). "

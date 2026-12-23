@@ -11,6 +11,7 @@ def canonical_claude_argv(
     reasoning_effort: str | None = None,
     read_only: bool = False,
     output_json_schema: dict[str, Any] | None = None,
+    lead_read_tools: bool = False,
 ) -> tuple[str, ...]:
     return canonical_stream_argv(
         "claude",
@@ -18,6 +19,7 @@ def canonical_claude_argv(
         reasoning_effort=reasoning_effort,
         read_only=read_only,
         output_json_schema=output_json_schema,
+        lead_read_tools=lead_read_tools,
     )
 
 

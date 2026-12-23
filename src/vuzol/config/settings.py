@@ -600,6 +600,9 @@ class ProjectLeadSettings(BaseModel):
     lead_fallback_after: int = Field(default=2, ge=1, le=3)
     # Wall-clock bound for each lead/review invocation, independent of model/provider.
     inference_timeout_seconds: int = Field(default=60, ge=1, le=600)
+    # Claude CLI leads call their read tools over MCP inside one session instead of
+    # returning JSON tool rounds. Other providers always keep the JSON rounds.
+    native_read_tools: bool = False
     # Each entry schedules one safe resend; never more than three retries.
     model_retry_delays_seconds: tuple[
         Annotated[float, Field(ge=0, le=3600, allow_inf_nan=False)], ...

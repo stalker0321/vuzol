@@ -32,6 +32,7 @@ from vuzol.providers.accounts import AccountExecution
 from vuzol.providers.agy import AntigravityCliAdapter
 from vuzol.providers.claude import ClaudeCliAdapter
 from vuzol.providers.codex import CodexCliAdapter
+from vuzol.providers.errors import ProviderNotStartedError
 from vuzol.providers.grok import GrokCliAdapter
 from vuzol.providers.kimi import KIMI_MODEL, KimiCliAdapter
 from vuzol.providers.pi import PiCliAdapter
@@ -610,3 +611,69 @@ async def test_planner_reads_commit_from_readonly_mount_and_recovery_cleans(
         await setup.transport.run(capture.invocation, CancellationContext())
     assert not snapshot_path(req.task_id, tmp_path / "worktrees").exists()
     assert (repository / "known.txt").read_text() == "dirty worktree"
+
+
+async def native_claude_invocation(setup, provider="claude"):
+    adapter = ClaudeCliAdapter if provider == "claude" else AntigravityCliAdapter
+    configured = setup.profile.model_copy(update={"provider": provider})
+    setup.registries.profiles.get = lambda key: configured
+    setup.phase.profile_revision = content_revision(configured)
+    req = setup.request.model_copy(update={"task_draft": {"lead_native_tools": True}})
+    setup.phase.request = req.model_dump(mode="json")
+    capture = Capture()
+    with pytest.raises(Captured):
+        await adapter(capture).execute(req, configured, CancellationContext())
+    return capture.invocation
+
+
+@pytest.fixture
+def lead_reads(setup, tmp_path):
+    directory = tmp_path / "lead-reads"
+    directory.mkdir()
+    session = SimpleNamespace(turn_id=setup.context.turn_id, directory=directory, launched=False)
+    token = turn_transport.current_lead_reads.set(session)
+    yield session
+    turn_transport.current_lead_reads.reset(token)
+
+
+async def test_native_lead_reads_mount_only_this_turns_session(setup, lead_reads):
+    invocation = await native_claude_invocation(setup)
+    assert "--mcp-config" in invocation.argv
+    await setup.transport.run(invocation, CancellationContext())
+    (envelope,) = setup.runtime.calls
+    (mount,) = (m for m in envelope.sandbox.mounts if m.purpose == "lead-read-tools")
+    assert (mount.source, mount.target) == (lead_reads.directory, Path("/lead-tools"))
+    assert mount.mode.value == "ro"
+    assert envelope.sandbox.empty_workspace
+    assert lead_reads.launched
+
+
+@pytest.mark.parametrize("broken", ["missing", "other-turn", "argv", "provider"])
+async def test_native_lead_reads_fail_closed(setup, lead_reads, broken):
+    invocation = await native_claude_invocation(
+        setup, provider="agy" if broken == "provider" else "claude"
+    )
+    if broken == "missing":
+        turn_transport.current_lead_reads.set(None)
+    elif broken == "other-turn":
+        lead_reads.turn_id = uuid.uuid4()
+    elif broken == "argv":
+        argv = list(invocation.argv)
+        argv[argv.index("--tools") + 1] = "Bash"
+        invocation = replace(invocation, argv=tuple(argv))
+    with pytest.raises(ProviderNotStartedError):
+        await setup.transport.run(invocation, CancellationContext())
+    assert not setup.runtime.calls and not lead_reads.launched
+
+
+async def test_non_native_claude_lead_gets_no_read_mount(setup, lead_reads):
+    configured = setup.profile.model_copy(update={"provider": "claude"})
+    setup.registries.profiles.get = lambda key: configured
+    setup.phase.profile_revision = content_revision(configured)
+    capture = Capture()
+    with pytest.raises(Captured):
+        await ClaudeCliAdapter(capture).execute(setup.request, configured, CancellationContext())
+    assert "--mcp-config" not in capture.invocation.argv
+    await setup.transport.run(capture.invocation, CancellationContext())
+    (envelope,) = setup.runtime.calls
+    assert all(m.purpose != "lead-read-tools" for m in envelope.sandbox.mounts)

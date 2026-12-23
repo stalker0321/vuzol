@@ -40,11 +40,12 @@ from vuzol.leadership.invocation_context import (
     current_turn,
     invocation_current,
 )
+from vuzol.leadership.mcp_read_server import current_lead_reads
 from vuzol.leadership.persistence import LeadershipInference
 from vuzol.projects.executor_preference import apply_profile_overrides
 from vuzol.providers.accounts import current_account_execution
 from vuzol.providers.ports import CodexInvocation, CodexProcessResult
-from vuzol.providers.stream_cli import decode_stream_stdin
+from vuzol.providers.stream_cli import LEAD_NATIVE_TOOLS_KEY, LEAD_READ_MOUNT, decode_stream_stdin
 from vuzol.storage.errors import LeaseLost
 from vuzol.storage.models import SupervisedProcess
 from vuzol.storage.types import ProcessOutcome, ProcessStatus, TerminationStage
@@ -226,6 +227,15 @@ class TurnSandboxTransport:
                 or str(profile.state_directory) != invocation.state_directory
             ):
                 raise ValueError("turn inference profile does not match its pinned assignment")
+            # The durable request, not the invocation, says whether reads are native.
+            lead_reads = None
+            if (
+                phase.phase == "lead"
+                and phase.request.get("task_draft", {}).get(LEAD_NATIVE_TOOLS_KEY) is True
+            ):
+                lead_reads = current_lead_reads.get()
+                if lead_reads is None or lead_reads.turn_id != context.turn_id:
+                    raise ValueError("turn inference has no read tool server for this turn")
             _require_provider_command(
                 invocation.argv,
                 profile.provider,
@@ -234,6 +244,7 @@ class TurnSandboxTransport:
                 require_read_only=True,
                 output_json_schema=phase.request.get("output_json_schema"),
                 require_prompt_only=profile.provider == "pi" and phase.phase != "planner",
+                lead_read_tools=lead_reads is not None,
             )
             # Verify the adapter forwarded the frozen phase input, not a different prompt.
             body = decode_stream_stdin(profile.provider, invocation.stdin)
@@ -307,6 +318,18 @@ class TurnSandboxTransport:
                         else MountMode.READ_WRITE,
                         purpose="provider-state",
                     ),
+                    *(
+                        (
+                            SandboxMount(
+                                source=lead_reads.directory,
+                                target=LEAD_READ_MOUNT,
+                                mode=MountMode.READ_ONLY,
+                                purpose="lead-read-tools",
+                            ),
+                        )
+                        if lead_reads is not None
+                        else ()
+                    ),
                 ),
                 cpu_count=sandbox.cpu_count,
                 memory_bytes=sandbox.memory_bytes,
@@ -371,6 +394,8 @@ class TurnSandboxTransport:
             )
             session.add(process)
             await session.flush()
+            if lead_reads is not None:
+                lead_reads.launched = True
             return envelope, targets, process.id
 
     async def _watch(

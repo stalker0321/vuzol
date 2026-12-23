@@ -359,3 +359,33 @@ async def test_claude_classifies_error_text_not_usage_metadata(
         )
     assert caught.value.category is category
     assert caught.value.retryable is retryable
+
+
+def test_lead_read_tools_leave_only_the_scoped_mcp_server():
+    argv = canonical_stream_argv("claude", "opus", read_only=True, lead_read_tools=True)
+    value = {
+        flag: argv[argv.index(flag) + 1]
+        for flag in argv
+        if flag.startswith("--") and flag not in {"--allowedTools", "--strict-mcp-config"}
+    }
+    assert value["--tools"] == ""
+    assert value["--permission-mode"] == "plan"
+    assert argv[argv.index("--allowedTools") + 1] == "mcp__vuzol_lead"
+    assert "--strict-mcp-config" in argv
+    assert json.loads(value["--mcp-config"]) == {
+        "mcpServers": {
+            "vuzol_lead": {
+                "type": "stdio",
+                "command": "/usr/bin/python3",
+                "args": ["-I", "-S", "/lead-tools/relay.py"],
+            }
+        }
+    }
+    plain = canonical_stream_argv("claude", "opus", read_only=True)
+    assert not {"--tools", "--mcp-config", "--allowedTools"} & set(plain)
+
+
+@pytest.mark.parametrize("provider,read_only", [("claude", False), ("agy", True)])
+def test_lead_read_tools_require_read_only_claude(provider, read_only):
+    with pytest.raises(ValueError, match="read-only claude"):
+        canonical_stream_argv(provider, "m", read_only=read_only, lead_read_tools=True)

@@ -1187,9 +1187,12 @@ def _require_provider_command(
     web_search: bool = False,
     mcp_servers: Mapping[str, str] | None = None,
     output_json_schema: dict[str, Any] | None = None,
+    lead_read_tools: bool = False,
 ) -> None:
     effort = reasoning_effort if isinstance(reasoning_effort, str) else None
     modes = (True,) if require_read_only or require_prompt_only else (False, True)
+    if lead_read_tools and provider != "claude":
+        raise ValueError("only claude has native lead read tools")
     if provider == "codex":
         expected = {
             canonical_codex_argv(
@@ -1200,6 +1203,16 @@ def _require_provider_command(
                 mcp_servers=mcp_servers,
             )
             for read_only in modes
+        }
+    elif lead_read_tools:
+        expected = {
+            canonical_claude_argv(
+                model,
+                reasoning_effort=effort,
+                read_only=True,
+                output_json_schema=output_json_schema,
+                lead_read_tools=True,
+            )
         }
     elif provider in {"claude", "agy"}:
         canonical = canonical_claude_argv if provider == "claude" else canonical_agy_argv

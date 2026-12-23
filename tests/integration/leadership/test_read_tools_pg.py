@@ -433,3 +433,76 @@ async def test_system_diagnostics_sections_filter_by_project(postgres_dsn, monke
         assert [row["project_id"] for row in await diagnose("inferences")] == [PROJECT]
         assert len(await diagnose("inferences", PROJECT)) == 1
         assert await diagnose("inferences", "other") == []
+
+
+async def test_native_reads_are_audited_while_the_send_is_open(postgres_dsn, monkeypatch):
+    """One claude call, one receipt: its MCP reads land on the row still being sent."""
+    pytest.importorskip("mcp")
+    import shutil
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from vuzol.config.models import LaunchMode
+    from vuzol.leadership.mcp_read_server import current_lead_reads
+
+    states = []
+
+    class NativeCli(Scripted):
+        async def execute(self, request, profile, cancellation):
+            session = current_lead_reads.get()
+            session.launched = True
+            relay = StdioServerParameters(
+                command=sys.executable, args=["-I", "-S", str(session.directory / "relay.py")]
+            )
+            async with stdio_client(relay) as streams, ClientSession(*streams) as mcp:
+                await mcp.initialize()
+                await mcp.list_tools()
+                self.status = await mcp.call_tool("read_status", {})
+                self.escape = await mcp.call_tool("read_file", {"path": "../secret"})
+            async with factory() as db:
+                states.append((await db.scalars(select(LeadershipInference))).one().state)
+            return await super().execute(request, profile, cancellation)
+
+    root = Path(tempfile.mkdtemp(prefix="vz"))
+    settings = _settings(monkeypatch, "lead-local")
+    settings = settings.model_copy(
+        update={
+            "worktree_root": root,
+            "project_lead": settings.project_lead.model_copy(update={"native_read_tools": True}),
+        }
+    )
+    profile = _profile().model_copy(
+        update={
+            "provider": "claude",
+            "launch_mode": LaunchMode.CLI,
+            "context_limit": 100000,
+            "sandbox_required": True,
+            "runtime_identity": "claude",
+            "state_directory": root,
+        }
+    )
+    adapter = NativeCli({"reply": "", "commands": []})
+    try:
+        async with _factory(postgres_dsn) as factory:
+            await _enable(factory, await _session(factory))
+            lead = _worker(
+                factory, settings, adapter, owner="reads", profiles=ProfileRegistry((profile,))
+            )
+            await lead._infer(await _claim(factory, lead, "reads"))
+            assert states == ["sending"]
+            assert not adapter.status.isError
+            assert json.loads(adapter.escape.content[0].text) == {"error": "unsafe_path"}
+            async with factory() as session:
+                row = (await session.scalars(select(LeadershipInference))).one()
+                assert row.state == "received"
+                assert [(a["call"], a["name"]) for a in row.tool_audit] == [
+                    (0, "read_status"),
+                    (1, "read_file"),
+                ]
+                assert await session.scalar(select(func.count()).select_from(UsageRecord)) == 1
+    finally:
+        shutil.rmtree(root, ignore_errors=True)

@@ -2,6 +2,12 @@
 
 This file records completed implementation changes, not plans or speculative ideas.
 
+## 2026-12-23
+
+- Project leads on Claude CLI can call their read tools natively over MCP inside one
+  session (`project_lead.native_read_tools`, off by default). Other providers, and Claude
+  when the read server is unavailable, keep the JSON tool rounds.
+
 ## 2026-11-09
 
 - Project leads: unreadable answers are redone and then fall back to another model; a

@@ -30,6 +30,26 @@ from vuzol.providers.errors import ProviderFailure
 from vuzol.providers.ports import CodexInvocation, CodexProcessTransport
 from vuzol.workflows.ports import CancellationContext
 
+# Set in a lead request's durable task_draft when its reads go over native MCP. The
+# adapter and the transport both derive the command from it, so neither can disagree.
+LEAD_NATIVE_TOOLS_KEY = "lead_native_tools"
+LEAD_READ_SERVER = "vuzol_lead"
+LEAD_READ_MOUNT = Path("/lead-tools")
+LEAD_READ_RELAY = "relay.py"
+_LEAD_MCP_CONFIG = json.dumps(
+    {
+        "mcpServers": {
+            LEAD_READ_SERVER: {
+                "type": "stdio",
+                # Absolute: the sandbox PATH starts with Safe Chain's python shim.
+                "command": "/usr/bin/python3",
+                "args": ["-I", "-S", str(LEAD_READ_MOUNT / LEAD_READ_RELAY)],
+            }
+        }
+    },
+    sort_keys=True,
+)
+
 
 def _cli_json_schema(provider: str, schema: dict[str, Any]) -> dict[str, Any]:
     """Flatten a top-level union for Claude, which rejects it in --json-schema.
@@ -62,9 +82,12 @@ def canonical_stream_argv(
     reasoning_effort: str | None = None,
     read_only: bool = False,
     output_json_schema: dict[str, Any] | None = None,
+    lead_read_tools: bool = False,
 ) -> tuple[str, ...]:
     if provider not in {"claude", "agy"}:
         raise ValueError("unsupported stream CLI")
+    if lead_read_tools and (provider != "claude" or not read_only):
+        raise ValueError("native lead read tools require a read-only claude command")
     if not model.strip():
         raise ValueError("CLI model is required")
     if provider == "claude":
@@ -98,6 +121,19 @@ def canonical_stream_argv(
         if provider == "claude"
         else ["--mode", "plan" if read_only else "accept-edits", "--dangerously-skip-permissions"]
     )
+    if lead_read_tools:
+        # No built-in tools at all: the session can call only the scoped read server.
+        args.extend(
+            [
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--mcp-config",
+                _LEAD_MCP_CONFIG,
+                "--allowedTools",
+                f"mcp__{LEAD_READ_SERVER}",
+            ]
+        )
     if output_json_schema is not None:
         args.extend(
             [
@@ -331,6 +367,12 @@ class StreamCliAdapter:
             or request.role in {ProviderRole.REVIEWER, ProviderRole.LEAD, ProviderRole.PLANNER}
             or request.sandbox_reference.startswith(("model-call:", "lead-turn:"))
         )
+        lead_read_tools = (
+            self.provider == "claude"
+            and request.role is ProviderRole.LEAD
+            and request.sandbox_reference.startswith("lead-turn:")
+            and request.task_draft.get(LEAD_NATIVE_TOOLS_KEY) is True
+        )
         payload_json = json.dumps(
             {
                 "schema_version": request.schema_version,
@@ -359,6 +401,7 @@ class StreamCliAdapter:
                 reasoning_effort=profile.model_reasoning_effort,
                 read_only=read_only,
                 output_json_schema=request.output_json_schema,
+                lead_read_tools=lead_read_tools,
             ),
             stdin=stdin_payload,
             runtime_identity=profile.runtime_identity,

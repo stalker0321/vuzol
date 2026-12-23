@@ -140,6 +140,8 @@ services:
       - *accounts
       - /srv/vuzol/repositories:/srv/vuzol/repositories:ro
       - /var/lib/vuzol/deploy:/var/lib/vuzol/deploy
+      # Server operations the owner approved; no other container may write them.
+      - /var/lib/vuzol/ops:/var/lib/vuzol/ops
 
   telegram-delivery:
     <<: *app

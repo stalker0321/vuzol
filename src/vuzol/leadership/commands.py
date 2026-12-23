@@ -32,6 +32,7 @@ class LeadCommandName(StrEnum):
     QUEUE_TASK = "queue_task"
     DROP_QUEUED_TASK = "drop_queued_task"
     CANCEL_TASK = "cancel_task"
+    PROPOSE_SERVER_OP = "propose_server_op"
     START_JOB = "start_job"
     CANCEL_JOB = "cancel_job"
     ACCEPT_RESULT = "accept_result"

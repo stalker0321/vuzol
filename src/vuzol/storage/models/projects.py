@@ -257,6 +257,39 @@ class ProjectTaskQueueItem(IdentityMixin, Base):
     )
 
 
+class ServerOpRequest(IdentityMixin, Base):
+    """An allowlisted server operation the system project's lead asked the owner to run."""
+
+    __tablename__ = "server_op_requests"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('proposed', 'approved', 'running', 'succeeded', 'failed', 'cancelled')",
+            name="server_op_request_state",
+        ),
+        Index("ix_server_op_requests_recent", "project_id", "created_at"),
+    )
+
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    goal_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    owner_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    thread_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    op_id: Mapped[str] = mapped_column(String(50), nullable=False)
+    params: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    # The host runner alone sets running, succeeded and failed (vuzol-ops-runner.sh).
+    state: Mapped[str] = mapped_column(String(10), nullable=False, default="proposed")
+    card_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    decided_by_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    output: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+
 class GoalDocument(IdentityMixin, Base):
     """A large document the owner attached to a goal: the lead sees an excerpt, workers all."""
 

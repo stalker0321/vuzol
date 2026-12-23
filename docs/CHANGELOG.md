@@ -7,6 +7,9 @@ This file records completed implementation changes, not plans or speculative ide
 - Project leads on Claude CLI can call their read tools natively over MCP inside one
   session (`project_lead.native_read_tools`, off by default). Other providers, and Claude
   when the read server is unavailable, keep the JSON tool rounds.
+- The `vuzol` project lead can propose allowlisted server operations (`propose_server_op`).
+  The owner confirms each one with a button; a host runner executes it and posts the result
+  (prompt v25).
 
 ## 2026-11-09
 

@@ -20,6 +20,7 @@ from telegram.ext import (
 )
 
 from vuzol.config import ScopedSecretResolver, Settings
+from vuzol.telegram import server_ops
 from vuzol.telegram.deploy import (
     CANCELLED_TEXT,
     QUEUED_TEXT,
@@ -120,6 +121,10 @@ def _callback_answer(result: IngressResult | None) -> tuple[str | None, bool]:
         "deploy_cancelled": CANCELLED_TEXT,
         "deploy_target_unknown": UNKNOWN_TARGET_TEXT,
         "deploy_queue_unavailable": UNAVAILABLE_TEXT,
+        "server_op_queued": server_ops.RUNNING_TEXT,
+        "server_op_cancelled": server_ops.CANCELLED_TEXT,
+        "server_op_decided": server_ops.DECIDED_TEXT,
+        "server_op_unavailable": server_ops.UNAVAILABLE_TEXT,
         "memory_undone": "Отменено",
         "memory_forgotten": "🗑 Забыл",
         "memory_already_undone": "Уже отменено",
@@ -692,6 +697,25 @@ def control_update(update: Update, bot_id: str) -> ControlUpdate | WorkPackageCo
             )
         except ValueError:
             return None
+    if parts[:2] == ["v3", "so"]:
+        action = {"go": "server_op_go", "no": "server_op_cancel"}.get(":".join(parts[2:-1]))
+        if action is None:
+            return None
+        try:
+            server_op_id = uuid.UUID(hex=parts[-1])
+        except ValueError:
+            return None
+        return ControlUpdate(
+            bot_id=bot_id,
+            update_id=update.update_id,
+            callback_query_id=query.id,
+            chat_id=query.message.chat.id,
+            user_id=user.id,
+            message_thread_id=message_thread_id,
+            message_id=message_id,
+            action_kind=action,
+            server_op_id=server_op_id,
+        )
     if parts == ["v3", "st", "close"]:
         return ControlUpdate(
             bot_id=bot_id,

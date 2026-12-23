@@ -24,7 +24,7 @@ if [ "${VUZOL_DEPLOY_LOCK_HELD:-}" != 1 ]; then
   flock -n 9 || { echo "another deploy is running" >&2; exit 1; }
 fi
 
-for unit in $UNITS vuzol-opencode-usage.service vuzol-backup.service vuzol-retention.service vuzol-health-report.service vuzol-health-alert.service vuzol-deploy-runner.service; do
+for unit in $UNITS vuzol-opencode-usage.service vuzol-backup.service vuzol-retention.service vuzol-health-report.service vuzol-health-alert.service vuzol-deploy-runner.service vuzol-ops-runner.service; do
   if [ -d "/etc/systemd/system/$unit.d" ]; then
     echo "drop-ins found in /etc/systemd/system/$unit.d; fold them into deploy/production/systemd" >&2
     exit 1
@@ -62,9 +62,18 @@ if [ -f "$REL/deploy/production/vuzol-deploy-runner.sh" ]; then
 fi
 # The queued deploy: ingress (container UID 1000) writes it, the executor reads it.
 install -d -o 1000 -g vuzol-executor -m 2775 /var/lib/vuzol/deploy
+if [ -f "$REL/deploy/production/vuzol-ops-runner.sh" ]; then
+  install -m 0755 "$REL/deploy/production/vuzol-ops-runner.sh" /usr/local/bin/vuzol-ops-runner.sh
+fi
+# Approved server operations: only ingress writes them and only the root runner reads them.
+install -d -o 1000 -g root -m 0700 /var/lib/vuzol/ops
 
 install -m 0644 "$REL"/deploy/production/systemd/*.service "$REL"/deploy/production/systemd/*.timer \
   /etc/systemd/system/
+# Rolling back to a release without the ops runner before it was ever installed: no unit.
+if [ -f /etc/systemd/system/vuzol-ops-runner.timer ]; then
+  TIMERS="$TIMERS vuzol-ops-runner.timer"
+fi
 systemctl daemon-reload
 systemctl enable --quiet --now $TIMERS
 systemctl enable --quiet $UNITS

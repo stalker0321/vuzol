@@ -22,6 +22,17 @@ builds image `vuzol:<sha12>`, runs migrations, points `/opt/vuzol/current` and
 recreates containers, then checks that everything runs. Rollback: run it with the previous
 commit. Migrations are not downgraded, so they must stay compatible with the previous release.
 
+## Server operations from Telegram
+
+The `vuzol` lead can only propose an operation from the allowlist in `vuzol.ops.server_ops`.
+When the owner presses «Выполнить», ingress marks the `server_op_requests` row approved and
+writes `/var/lib/vuzol/ops/<id>.json` (`0700`, mounted into ingress alone).
+`vuzol-ops-runner.timer` runs `vuzol-ops-runner.sh` as root every 15 seconds. It has its own
+copy of the allowlist and runs a request only if the file and the approved row agree, at most
+once. It takes the deploy lock, so an operation waits for a deploy and the other way round. An
+operation cut off midway is reported as failed and never repeated. To add an operation or a
+target, change both allowlists; a test compares them. Logs: `journalctl -u vuzol-ops-runner`.
+
 ## Rules
 
 - Deploy only committed code. No `PYTHONPATH` overrides, no image patching.

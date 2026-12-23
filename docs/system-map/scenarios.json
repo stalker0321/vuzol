@@ -92,6 +92,8 @@
     "callback:ControlUpdate:resume": "controls",
     "callback:ControlUpdate:retry": "controls",
     "callback:ControlUpdate:secret_cancel": "controls",
+    "callback:ControlUpdate:server_op_cancel": "controls",
+    "callback:ControlUpdate:server_op_go": "controls",
     "callback:ControlUpdate:start": "controls",
     "callback:ControlUpdate:uncertain": "controls",
     "telegram-handler:filters.ALL": "intake",

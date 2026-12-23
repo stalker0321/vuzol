@@ -53,6 +53,7 @@ from vuzol.leadership.policy import (
     integration_branch_rejection,
 )
 from vuzol.leadership.wakeups import enabled_wakeup_key, enqueue_goal_wakeup, resume_wakeup_key
+from vuzol.ops.server_ops import SERVER_OPS_PROJECT_ID
 from vuzol.storage.models import Event, Task, WorkPackage
 from vuzol.storage.types import WorkPackageStatus
 from vuzol.storage.unit_of_work import UnitOfWork
@@ -112,8 +113,10 @@ _PAUSED_ADMITTED = (
         LeadCommandName.REVOKE_DELEGATION,
         LeadCommandName.ANSWER_PERMISSION,
         LeadCommandName.REQUEST_PERMISSION,
+        LeadCommandName.PROPOSE_SERVER_OP,
     }
 )
+_SELF_CONFIRMING_COMMANDS = READ_COMMANDS | MEMORY_COMMANDS | {LeadCommandName.PROPOSE_SERVER_OP}
 _WORK_ADMISSION_COMMANDS = frozenset(
     {
         LeadCommandName.START_BATCH,
@@ -251,6 +254,7 @@ class LeadershipCommandService:
                     LeadCommandName.SET_WORK_LIMITS,
                     LeadCommandName.REVOKE_DELEGATION,
                     LeadCommandName.CLOSE_GOAL,
+                    LeadCommandName.PROPOSE_SERVER_OP,
                 }
             ):
                 return await store(
@@ -387,6 +391,8 @@ class LeadershipCommandService:
             return await _apply_queue(ctx)
         if name in JOB_COMMANDS:
             return await self._apply_job(ctx)
+        if name is LeadCommandName.PROPOSE_SERVER_OP:
+            return await _propose_server_op(ctx)
         if name is LeadCommandName.PARK_GOAL:
             return await _park_goal(ctx)
         if name is LeadCommandName.CLOSE_GOAL:
@@ -994,6 +1000,14 @@ async def _apply_queue(ctx: _CommandContext) -> _Outcome:
         item = await drop_queued_task(session, goal, str(payload.get("queue_id", "")))
         body = {"queue_id": str(item.id), "state": item.state}
     return _Outcome(CommandStatus.APPLIED, None, body, goal)
+
+
+async def _propose_server_op(ctx: _CommandContext) -> _Outcome:
+    from vuzol.leadership.server_ops import propose_server_op
+
+    request = await propose_server_op(ctx.uow, ctx.goal, ctx.command.payload)
+    body = {"server_op_request_id": str(request.id), "state": request.state}
+    return _Outcome(CommandStatus.APPLIED, None, body, ctx.goal)
 
 
 async def _park_goal(ctx: _CommandContext) -> _Outcome:
@@ -1766,7 +1780,13 @@ def _view(name: LeadCommandName, goal: ManagedGoal, delegation: GoalDelegation) 
     if name is LeadCommandName.GET_CAPABILITIES:
         return {
             "actions": sorted(
-                set(delegation.allowed_actions) | {c.value for c in MEMORY_COMMANDS | JOB_COMMANDS}
+                set(delegation.allowed_actions)
+                | {c.value for c in MEMORY_COMMANDS | JOB_COMMANDS}
+                | (
+                    {LeadCommandName.PROPOSE_SERVER_OP.value}
+                    if goal.project_id == SERVER_OPS_PROJECT_ID
+                    else set()
+                )
             ),
             "integration_branch": goal.integration_branch,
             "environments": list(delegation.environments),
@@ -1972,9 +1992,10 @@ async def _store(
         if outcome.status in {
             CommandStatus.APPLIED,
             CommandStatus.WAITING,
-        } and command.name not in {item.value for item in READ_COMMANDS | MEMORY_COMMANDS}:
+        } and command.name not in {item.value for item in _SELF_CONFIRMING_COMMANDS}:
             # Live 2026-10-30: «добавь в словарь» also redrew the goal card; notes
-            # and vocabulary confirm themselves and leave the goal unchanged.
+            # and vocabulary confirm themselves and leave the goal unchanged; a server
+            # operation has its own card.
             await enqueue_goal_status(session, outcome.goal)
     await session.flush()
     return CommandResult(

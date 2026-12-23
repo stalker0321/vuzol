@@ -242,6 +242,14 @@ Project topics use adaptive workflow selection. Implementation requests use the 
 repository-aware architecture and design discussions use the read-only architecture-agent
 workflow and return their textual result in the task card.
 
+### Server operations
+
+Only in the `vuzol` project topic, the lead can propose one maintenance operation: disk
+status or cleanup, service status, node health, or a restart of one node tunnel or one
+container. The card shows what the operation does and the lead's reason. «✅ Выполнить» and
+«❌ Отмена» work only for the goal's owner; the first press decides. The result arrives as a
+separate message in the topic. See [the host side](../deploy/production/README.md).
+
 ### Project model assignments (`/model`)
 
 In a project topic, `/model` opens the durable project role matrix. Choose a role, then

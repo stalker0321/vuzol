@@ -16,6 +16,7 @@ from vuzol.leadership.commands import (
 )
 from vuzol.leadership.persistence import POLICY_REVISION
 from vuzol.leadership.rules import delegation_is_expired, integration_branch_rejection
+from vuzol.ops.server_ops import SERVER_OPS_PROJECT_ID
 
 __all__ = ["PolicyDecision", "authorize", "delegation_is_expired", "integration_branch_rejection"]
 
@@ -53,6 +54,9 @@ def authorize(
         # or revoke a goal that already exists.
         return PolicyDecision(False, "denied", "feature_disabled")
 
+    if command is LeadCommandName.PROPOSE_SERVER_OP and project_id != SERVER_OPS_PROJECT_ID:
+        return PolicyDecision(False, "denied", "system_project_only")
+
     if command in OWNER_ONLY_COMMANDS:
         if actor.kind is not ActorKind.HUMAN:
             return PolicyDecision(False, "denied", "owner_decision_required")
@@ -84,7 +88,10 @@ def authorize(
     if delegation_policy_revision != POLICY_REVISION:
         return PolicyDecision(False, "denied", "policy_revision_mismatch")
     # Notes and read-only research are intrinsic to a valid lead delegation.
-    if command in MEMORY_COMMANDS | JOB_COMMANDS | QUEUE_COMMANDS:
+    # A server operation is only proposed here: the owner's button decides it.
+    if command in MEMORY_COMMANDS | JOB_COMMANDS | QUEUE_COMMANDS | {
+        LeadCommandName.PROPOSE_SERVER_OP
+    }:
         return PolicyDecision(True, "applied")
     if command in {
         LeadCommandName.SKIP_ITEM,

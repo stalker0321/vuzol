@@ -27,7 +27,7 @@ The committed credentials are local-development defaults only. Production suppli
 
 Alembic owns the schema; `alembic/versions` is the authority and `vuzol.storage.models`
 plus the subsystem `persistence` modules hold the mappings. As of November 2026 there are
-69 application tables, by owner:
+70 application tables, by owner:
 
 - workflow core: `tasks`, `runs`, `steps`, `events`, `task_spec_revisions`, `work_attempts`,
   `effects`, `input_bindings`;
@@ -36,7 +36,8 @@ plus the subsystem `persistence` modules hold the mappings. As of November 2026 
   `topic_task_counters`;
 - project leads: `managed_goals`, `goal_delegations`, `goal_documents`,
   `managed_goal_evidence`, `leadership_turns`, `leadership_inferences`,
-  `leadership_command_receipts`, `lead_jobs`, `project_task_queue`, `transcription_terms`;
+  `leadership_command_receipts`, `lead_jobs`, `project_task_queue`, `transcription_terms`,
+  `server_op_requests`;
 - plans and packages: `work_packages`, `plan_revisions`, `plan_revision_items`,
   `work_item_drafts`, `materialization_links`, `edit_sessions`, `work_package_open_details`;
 - memory and conversation: `memory_units` (notebooks, decision log, recall),

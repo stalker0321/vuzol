@@ -246,3 +246,19 @@ def test_deploy_bounds_retained_releases_and_build_cache() -> None:
     script = (REPO_ROOT / "deploy/production/deploy.sh").read_text()
     assert "\nKEEP=2\n" in script
     assert "docker builder prune -f --max-used-space 500mb " in script
+
+
+def test_ops_runner_is_installed_like_the_deploy_runner() -> None:
+    script = (REPO_ROOT / "deploy/production/deploy.sh").read_text()
+    runner = _read(REPO_ROOT / "deploy/production/vuzol-ops-runner.sh")
+    service = _read(UNITS / "vuzol-ops-runner.service")
+    timer = _read(UNITS / "vuzol-ops-runner.timer")
+    assert "ExecStart=/usr/local/bin/vuzol-ops-runner.sh" in service
+    assert "Type=oneshot" in service and "NoNewPrivileges=true" in service
+    assert "OnUnitActiveSec=15s" in timer and "WantedBy=timers.target" in timer
+    assert "/usr/local/bin/vuzol-ops-runner.sh\n" in script
+    assert 'TIMERS="$TIMERS vuzol-ops-runner.timer"' in script
+    # The queue is closed to every other account, the executor's included.
+    assert "install -d -o 1000 -g root -m 0700 /var/lib/vuzol/ops\n" in script
+    # One lock: an operation never overlaps a deploy.
+    assert "/run/vuzol-deploy.lock" in script and "/run/vuzol-deploy.lock" in runner

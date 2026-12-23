@@ -71,6 +71,7 @@ from vuzol.storage.models.projects import (
     ProjectProvisioning,
     ProjectTaskQueueItem,
     SecretIngressRequest,
+    ServerOpRequest,
     TopicMapping,
 )
 from vuzol.storage.models.providers import (
@@ -137,6 +138,7 @@ __all__ = [
     "RoutingDecision",
     "Run",
     "SecretIngressRequest",
+    "ServerOpRequest",
     "Step",
     "SubscriptionLimitSampleRow",
     "SubscriptionLimitSnapshotRow",

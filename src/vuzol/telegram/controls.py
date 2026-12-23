@@ -45,6 +45,7 @@ from vuzol.telegram.layout import is_status_dashboard_topic
 from vuzol.telegram.limit_stats import apply_stats_close
 from vuzol.telegram.model_command import ProjectModelController
 from vuzol.telegram.policy import TelegramPolicyError, authorize
+from vuzol.telegram.server_ops import apply_server_op_control, is_server_ops_topic
 from vuzol.telegram.work_package_projections import WORK_PACKAGE_PROJECTION_DESTINATION
 from vuzol.telegram.work_packages import (
     ContinueDiscussionOverrides,
@@ -113,6 +114,19 @@ class TelegramControlService:
                 if not topic.enabled or not is_deploy_topic(topic):
                     raise TelegramPolicyError("outside_scope")
                 return await apply_deploy_control(self._runtime, self._session_factory, update)
+            if update.action_kind in {"server_op_go", "server_op_cancel"}:
+                if (
+                    update.message_id is None
+                    or update.message_thread_id is None
+                    or update.server_op_id is None
+                ):
+                    raise TelegramPolicyError("control_binding_missing")
+                topic = self._runtime.registries.topics.resolve(
+                    update.chat_id, update.message_thread_id
+                )
+                if not topic.enabled or not is_server_ops_topic(topic):
+                    raise TelegramPolicyError("outside_scope")
+                return await apply_server_op_control(self._session_factory, update)
             if update.action_kind == "stats_close":
                 if update.message_id is None or update.message_thread_id is None:
                     raise TelegramPolicyError("control_binding_missing")

@@ -57,10 +57,11 @@ class ControlUpdate(TelegramModel):
             r"project_model_matrix_menu|project_model_matrix_slot|project_model_matrix_pick|"
             r"global_model_matrix_menu|global_model_matrix_slot|global_model_matrix_pick|"
             r"project_model_select_worker|project_model_select_effort|secret_cancel|chat_retry|"
-            r"deploy_go|deploy_cancel|stats_close)$"
+            r"deploy_go|deploy_cancel|server_op_go|server_op_cancel|stats_close)$"
         )
     )
     deploy_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{12}$")
+    server_op_id: uuid.UUID | None = None
     task_id: uuid.UUID | None = None
     assistant_turn_id: uuid.UUID | None = None
     note_id: uuid.UUID | None = None

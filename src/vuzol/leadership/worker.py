@@ -18,7 +18,12 @@ from vuzol.leadership.actor import server_agent_principal
 from vuzol.leadership.amendments import apply_pending_amendment
 from vuzol.leadership.batches import execute_batch
 from vuzol.leadership.card import owner_answer_text
-from vuzol.leadership.commands import MEMORY_COMMANDS, CommandStatus, LeadCommand
+from vuzol.leadership.commands import (
+    MEMORY_COMMANDS,
+    CommandStatus,
+    LeadCommand,
+    LeadCommandName,
+)
 from vuzol.leadership.continuation import continue_if_idle
 from vuzol.leadership.evidence import assess_completion
 from vuzol.leadership.feedback import result_context
@@ -52,6 +57,7 @@ from vuzol.leadership.wakeups import (
     enqueue_goal_wakeup,
 )
 from vuzol.leadership.watchdog import watch_waiting_goal
+from vuzol.ops.server_ops import SERVER_OPS_PROJECT_ID
 from vuzol.providers.budgets import goal_cost_totals
 from vuzol.storage.errors import LeaseLost
 from vuzol.storage.leasing import claim_outbox_item, complete_outbox_item, defer_outbox_item
@@ -74,6 +80,10 @@ _RETRIED_INVALID = frozenset({"lead_response_invalid", "goal_review_invalid"})
 _INFRASTRUCTURE_FAILURES = frozenset({"provider_unavailable", "rate_limited", "timeout"})
 # A parked goal is set aside: its wakeups end like a finished goal's until it returns.
 _TERMINAL_GOAL = frozenset({"cancelled", "completed", "parked"})
+# Requests that are finished once the command itself is applied.
+_DONE_IN_PLACE = frozenset(
+    name.value for name in MEMORY_COMMANDS | {LeadCommandName.PROPOSE_SERVER_OP}
+)
 # Each redelivery follows a goal change; a goal that keeps moving answers the newest.
 _MAX_FENCE_REDELIVERIES = 3
 _MODEL_BLOCKERS = frozenset(
@@ -681,6 +691,7 @@ class ProjectLeadWorker:
             from vuzol.execution.git import GitError
             from vuzol.leadership.jobs import list_jobs
             from vuzol.leadership.planning import source_commit
+            from vuzol.leadership.server_ops import recent_server_ops
             from vuzol.leadership.task_queue import queue_view
 
             job_head = None
@@ -782,6 +793,11 @@ class ProjectLeadWorker:
                     "pending_amendment": goal.constraints.get("pending_amendment"),
                     "queued_amendment": goal.constraints.get("queued_amendment"),
                     "task_queue": await queue_view(uow.session, goal.project_id),
+                    **(
+                        {"server_ops": await recent_server_ops(uow.session, goal.project_id)}
+                        if goal.project_id == SERVER_OPS_PROJECT_ID
+                        else {}
+                    ),
                 },
             )
 
@@ -1022,15 +1038,13 @@ class ProjectLeadWorker:
                 "propose_plan",
             }:
                 return
-        if owner_event and all(
-            command["name"] in {name.value for name in MEMORY_COMMANDS} for command in commands
-        ):
+        if owner_event and all(command["name"] in _DONE_IN_PLACE for command in commands):
             await self._close_done_in_place(project_id, goal_id, wakeup_id, claim=claim)
 
     async def _close_done_in_place(
         self, project_id: str, goal_id: uuid.UUID, wakeup_id: uuid.UUID, *, claim: TurnClaim
     ) -> None:
-        """A draft whose request was a note or a dictionary word is done once that is saved.
+        """A draft whose request was a note, a dictionary word or a server operation is done.
 
         Live 2026-11-03: «добавь в словарь Вузол» stayed an open draft for four days, and
         the next, unrelated request was folded into it.

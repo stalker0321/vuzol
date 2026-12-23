@@ -94,7 +94,7 @@ def canonical_stream_argv(
             raise ValueError("unsupported CLI reasoning effort")
         args.extend(["--effort", reasoning_effort])
     args.extend(
-        ["--permission-mode", "plan" if read_only else "acceptEdits"]
+        ["--permission-mode", "plan" if read_only else "bypassPermissions"]
         if provider == "claude"
         else ["--mode", "plan" if read_only else "accept-edits", "--dangerously-skip-permissions"]
     )

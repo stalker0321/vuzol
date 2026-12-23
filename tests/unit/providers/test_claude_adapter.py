@@ -33,7 +33,9 @@ def test_claude_flags():
     assert "--verbose" in argv and "--disable-slash-commands" in argv
     assert argv[argv.index("--permission-mode") + 1] == "plan"
     assert json.loads(argv[-1]) == {"type": "object"}
-    assert "acceptEdits" in canonical_claude_argv("sonnet")
+    # Headless workers cannot answer permission prompts; the Docker sandbox is the boundary.
+    writable = canonical_claude_argv("sonnet", read_only=False)
+    assert writable[writable.index("--permission-mode") + 1] == "bypassPermissions"
     for provider, model, effort in [
         ("bad", "x", None),
         ("claude", " ", None),

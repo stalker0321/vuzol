@@ -9,7 +9,7 @@ UV=${UV:-/usr/local/bin/uv}
 RELEASES=/opt/vuzol/releases
 UNITS="vuzol-executor.service vuzol-applier.service vuzol-static-publisher-worker.service vuzol-project-setup.service"
 TIMERS="vuzol-opencode-usage.timer vuzol-backup.timer vuzol-retention.timer vuzol-health-report.timer vuzol-health-alert.timer vuzol-deploy-runner.timer"
-KEEP=3
+KEEP=2
 
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 [ $# = 1 ] || { echo "usage: $0 <commit>" >&2; exit 1; }
@@ -104,5 +104,5 @@ ls -1dt "$RELEASES"/*/.installed | tail -n +$((KEEP + 1)) | while read -r marker
 done
 docker image prune -f >/dev/null
 # Every release builds an image; unbounded build cache filled the disk on 2026-10-24.
-docker builder prune -f --max-used-space 2gb >/dev/null
+docker builder prune -f --max-used-space 500mb >/dev/null
 echo "== deployed $SHA"

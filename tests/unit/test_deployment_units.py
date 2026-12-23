@@ -240,3 +240,9 @@ def test_applier_has_only_the_managed_repository_write_boundary() -> None:
     assert "docker.sock" not in text
     assert "NoNewPrivileges=true" in text
     assert "ProtectSystem=strict" in text
+
+
+def test_deploy_bounds_retained_releases_and_build_cache() -> None:
+    script = (REPO_ROOT / "deploy/production/deploy.sh").read_text()
+    assert "\nKEEP=2\n" in script
+    assert "docker builder prune -f --max-used-space 500mb " in script

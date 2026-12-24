@@ -258,6 +258,13 @@ changes of state redraw it at once. «⏹ Остановить» (`v3:dr:stop:<i
 goal's owner while the run is active; a second press changes nothing. A deleted card is posted
 again at the next update. See [Coding runtime](CODING_RUNTIME.md#detached-runs).
 
+An external billed job uses the same card. Before it starts, the card lists the target,
+hardware and price, spend cap, time limit, hosts, secret names, image, command and the lead's
+reason, with «✅ Запустить» (`v3:cj:go:<id>`) and «❌ Отмена» (`v3:cj:no:<id>`). They work only
+for the goal's owner and the first press decides. If another run of the project is active, the
+proposal stays and can be approved later. Afterwards the card shows the estimated spend and
+the stop button. See [External compute](CODING_RUNTIME.md#external-compute).
+
 ### Project model assignments (`/model`)
 
 In a project topic, `/model` opens the durable project role matrix. Choose a role, then

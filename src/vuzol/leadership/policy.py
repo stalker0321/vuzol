@@ -121,6 +121,8 @@ def authorize(
         "start_detached_run": "start_batch",
         "resume_detached_run": "start_batch",
         "cancel_detached_run": "cancel_goal",
+        "propose_compute_job": "start_batch",
+        "cancel_compute_job": "cancel_goal",
     }
     if action not in delegation_actions and action in equivalent:
         action = equivalent[action]

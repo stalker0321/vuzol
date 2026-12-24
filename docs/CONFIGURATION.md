@@ -58,12 +58,19 @@ process must agree on `project_lead.enabled`.
 | `inbox` | interpreter | `enabled`, `profile_id`, `fallback_profile_ids`, `brave_key_file`, `searxng_url`, `settle_seconds` |
 | `monitor` | interpreter | `enabled`, `chat_id`, `message_thread_id`, `profile_ids`, `interests`, `digest_hours`, `sources` ([Monitor](MONITOR.md)) |
 | `project_setup` | `vuzol-project-setup` (root) | `enabled`, `template_project_id` |
-| `execution` | executor | `provider_parallelism`, `model_call_parallelism`, `model_call_sandbox_profile`, `model_call_mcp_servers`, `worker_mcp_servers`, `nodes`, `detached_runs_per_node`, `detached_run_poll_seconds`, `proxy_image`, `rootless_docker_socket` |
+| `execution` | executor | `provider_parallelism`, `model_call_parallelism`, `model_call_sandbox_profile`, `model_call_mcp_servers`, `worker_mcp_servers`, `nodes`, `detached_runs_per_node`, `detached_run_poll_seconds`, `compute`, `proxy_image`, `rootless_docker_socket` |
 | `chat` | interpreter | `/think` discussion mode: `enabled`, `profile_id`, `rich_messages`, `memory_enabled` |
 
 `execution.nodes` is a list of `{id, docker_socket, model_call_parallelism,
 provider_parallelism, max_copy_back_bytes}`; each node's socket is forwarded by
 `vuzol-node-tunnel@<id>` from `/etc/vuzol/nodes/<id>.env` ([Second node](SECOND_NODE.md)).
+`execution.compute` turns on external billed jobs and is read by the executor only:
+`{hf_namespace, hf_bucket, hf_token_reference, secrets, allowed_hardware, max_spend_usd,
+max_artifact_bytes, accept_unenforced_egress}`. `hf_namespace` pays; `hf_bucket` is an existing
+private Storage Bucket (`owner/name`). `hf_token_reference` needs rights for Jobs and the
+bucket; `secrets` maps names a job may ask for to other `env:`/`file:` references, best a
+read-only token, and must not contain the first one. `max_spend_usd` is the highest cap of one
+job (20 by default). See [External compute](CODING_RUNTIME.md#external-compute).
 MCP server maps are `{"name": "https://..."}`: an agent can use a server only when both its
 own role lists it and the executor's allowlist has the same URL.
 

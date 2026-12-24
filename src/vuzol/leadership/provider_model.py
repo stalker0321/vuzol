@@ -19,6 +19,7 @@ from vuzol.config.models import LaunchMode, ProviderProfileConfig, ProviderRole
 from vuzol.config.settings import HardLimits
 from vuzol.discussion.context_budget import CHAT_INPUT_CHARS
 from vuzol.leadership.commands import MAX_MEMORY_COMMANDS, MEMORY_COMMANDS
+from vuzol.leadership.compute_jobs import ProposeComputeJobPayload
 from vuzol.leadership.detached_runs import DetachedRunPayload, StartDetachedRunPayload
 from vuzol.leadership.inference import invoke
 from vuzol.leadership.invocation_context import current_turn
@@ -44,7 +45,7 @@ from vuzol.providers.domain import ContextItem, ProviderRequest, ProviderResultS
 from vuzol.providers.ports import ProviderAdapter
 from vuzol.providers.stream_cli import LEAD_NATIVE_TOOLS_KEY
 
-PROMPT_REVISION = "project-lead-prompt.v29"
+PROMPT_REVISION = "project-lead-prompt.v30"
 NATIVE_PROMPT_REVISION = f"{PROMPT_REVISION}-native"
 LEDGER_PURPOSE = "project_lead"
 
@@ -262,8 +263,13 @@ class _StartDetachedRunCommand(_Command):
 
 
 class _DetachedRunCommand(_Command):
-    name: Literal["resume_detached_run", "cancel_detached_run"]
+    name: Literal["resume_detached_run", "cancel_detached_run", "cancel_compute_job"]
     payload: DetachedRunPayload
+
+
+class _ProposeComputeJobCommand(_Command):
+    name: Literal["propose_compute_job"]
+    payload: ProposeComputeJobPayload
 
 
 class _Response(BaseModel):
@@ -293,6 +299,7 @@ class _Response(BaseModel):
         | _ServerOpCommand
         | _StartDetachedRunCommand
         | _DetachedRunCommand
+        | _ProposeComputeJobCommand
     ] = Field(default_factory=list, max_length=8)
 
 
@@ -1095,6 +1102,33 @@ _DETACHED_RUN_PROTOCOL = (
 )
 
 
+# Only where an external target is configured.
+_COMPUTE_PROTOCOL = (
+    "Work that needs a GPU or more memory than this server has can run as an external, billed "
+    "job. propose_compute_job {title, reason, target:'hf-jobs', image, command:[program, "
+    "args...], hardware_flavor, resources:{cpu, memory_mb, gpu_flavor}|null, egress_profile, "
+    "secret_names:[], max_spend_usd, max_duration_seconds, stall_timeout_seconds|null} asks the "
+    "owner for one run and starts nothing: only the owner's button does. Choose from "
+    "detached_runs.compute in result_context: the cheapest hardware that fits, the narrowest "
+    "egress_profile, only the secrets the program needs, and a cap you can justify in reason "
+    "(plain Russian). Every spend, also a repeat, needs a new proposal. The job gets a public "
+    "Docker image and the command, not this repository: put a short program into the command, "
+    "or run one published on an allowed host; every URL in the command must be on a host of "
+    "the profile. A secret arrives as an environment variable with its name in upper case "
+    "(hf_token as HF_TOKEN); never write a value yourself. Files written to /data/outputs "
+    "there come back to /data/outputs/compute-<id> here with their sha256 in artifacts; that "
+    "folder starts empty and has nothing of this project. Save metrics.json and config.json "
+    "for an experiment. For progress the program prints a line VUZOL_PROGRESS followed by "
+    "{done, total, errors, note} as JSON; set stall_timeout_seconds only for such a program. "
+    "The job is stopped at max_duration_seconds or when the estimated cost reaches "
+    "max_spend_usd. While a proposal waits (state proposed), do not repeat it and do not "
+    "ask_owner about it. "
+    "detached_run_event wakes you after a refusal, a milestone and the end; after a refusal do "
+    "not propose the same again unless the owner asks. "
+    "cancel_compute_job {run_id} withdraws a proposal or stops a job."
+)
+
+
 _WORK_KIND_PROTOCOL = (
     "work_kind of a plan item says what proves it. Absent or code: a commit, checks and review. "
     "data: new files in /data/outputs or a completed detached run. experiment: recorded metrics "
@@ -1309,6 +1343,8 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
     ]
     if snapshot.project_id == SERVER_OPS_PROJECT_ID:
         lines.append(_SERVER_OPS_PROTOCOL)
+    if (snapshot.result_context.get("detached_runs") or {}).get("compute"):
+        lines.append(_COMPUTE_PROTOCOL)
     # Block 2: the goal and project context, stable for the whole goal.
     lines.append(f"request: {snapshot.request}")
     if snapshot.superseded_request:

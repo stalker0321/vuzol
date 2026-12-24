@@ -20,6 +20,7 @@ from vuzol.config.settings import Settings
 from vuzol.execution.data_outputs import prepare_outputs_root
 from vuzol.execution.detached_runs import (
     LOCAL_NODE,
+    Collected,
     LaunchRefused,
     Observation,
     parse_progress,
@@ -42,6 +43,7 @@ COPY_SECONDS = 1_800
 STOP_GRACE_SECONDS = 30
 # What Docker reports when the program itself cannot be executed.
 _NOT_EXECUTABLE = {126, 127}
+_LOST = Collected("Данных прогона на узле нет")
 
 
 class DependencyRuntime(Protocol):
@@ -163,16 +165,16 @@ class DetachedContainers:
             return ""
         return log[-16_384:]
 
-    async def collect(self, run: DetachedRun) -> bool:
+    async def collect(self, run: DetachedRun) -> Collected:
         if run.node == LOCAL_NODE:
-            return True  # Bind-mounted: the data has been here all along.
+            return Collected()  # Bind-mounted: the data has been here all along.
         if run.node not in self._nodes:
-            return False
+            return _LOST
         node = self._node(run)
         volume = f"{run.container_name}-outputs"
         found = await self._docker(run, "volume", "ls", "--quiet", "--filter", f"name={volume}")
         if volume not in found.split():
-            return False
+            return _LOST
         outputs = await asyncio.to_thread(
             prepare_outputs_root, self._settings.execution.data_root, run.project_id
         )
@@ -186,7 +188,7 @@ class DetachedContainers:
             normalize_permissions=True,
             timeout_seconds=COPY_SECONDS,
         )
-        return True
+        return Collected()
 
     async def cleanup(self, run: DetachedRun) -> None:
         if run.node in self._nodes:
@@ -217,6 +219,8 @@ class DetachedContainers:
         )
         if seccomp is None or digest is None:
             raise LaunchRefused("не настроен seccomp-профиль песочницы")
+        if run.code_commit is None:
+            raise LaunchRefused("у прогона нет кода проекта")
         try:
             await self._docker(run, "image", "inspect", "--format", "{{.Id}}", sandbox.image)
         except SandboxError as error:

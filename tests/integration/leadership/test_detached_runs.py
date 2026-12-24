@@ -23,6 +23,7 @@ from tests.integration.leadership.test_managed_goal_flow import (
 from tests.integration.leadership.test_task_control import command
 
 from vuzol.execution.detached_runs import (
+    Collected,
     DetachedRunPoller,
     LaunchRefused,
     Observation,
@@ -98,7 +99,7 @@ class Containers:
     async def collect(self, run):
         self._reach()
         self.log.append("collect")
-        return self.has_data
+        return Collected(None if self.has_data else "Данных прогона на узле нет")
 
     async def cleanup(self, run):
         self._reach()

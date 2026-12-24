@@ -106,6 +106,7 @@ def build_project_lead_worker(
         verifier=selection,
         data_root=settings.execution.data_root,
         nodes=settings.execution.nodes,
+        compute=settings.execution.compute,
         job_runner=ResearchJobRunner(
             session_factory,
             owner=f"{owner}:jobs",

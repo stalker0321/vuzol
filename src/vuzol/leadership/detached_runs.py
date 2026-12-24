@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vuzol.config.settings import ExecutionNode
+from vuzol.config.settings import ComputeSettings, ExecutionNode
 from vuzol.discussion.domain import DomainError
 from vuzol.execution.detached_runs import (
     ACTIVE_STATES,
@@ -37,15 +37,11 @@ class _Payload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class StartDetachedRunPayload(_Payload):
+class LaunchRequest(_Payload):
     # Shown to the owner on the run's card.
     title: str = Field(min_length=1, max_length=120)
     # Arguments, not a shell line: nothing here is interpreted before the program sees it.
     command: list[str] = Field(min_length=1, max_length=64)
-    node: str = Field(default=LOCAL_NODE, min_length=1, max_length=60)
-    # Longer than the slowest single step between two progress writes.
-    stall_timeout_seconds: int = Field(default=1800, ge=60, le=24 * 3600)
-    max_duration_seconds: int = Field(default=24 * 3600, ge=60, le=MAX_DURATION_SECONDS)
 
     @field_validator("title")
     @classmethod
@@ -63,6 +59,13 @@ class StartDetachedRunPayload(_Payload):
         if any("\0" in part for part in value) or sum(map(len, value)) > COMMAND_CHARS:
             raise ValueError("command is not executable")
         return value
+
+
+class StartDetachedRunPayload(LaunchRequest):
+    node: str = Field(default=LOCAL_NODE, min_length=1, max_length=60)
+    # Longer than the slowest single step between two progress writes.
+    stall_timeout_seconds: int = Field(default=1800, ge=60, le=24 * 3600)
+    max_duration_seconds: int = Field(default=24 * 3600, ge=60, le=MAX_DURATION_SECONDS)
 
 
 class DetachedRunPayload(_Payload):
@@ -86,7 +89,7 @@ async def start_run(
         node = resolve_node_selector(request.node, nodes) or LOCAL_NODE
     except ValueError as error:
         raise DomainError("detached_run_node_unknown") from error
-    run = _new_run(
+    run = new_run(
         goal,
         title=request.title,
         command=request.command,
@@ -110,14 +113,17 @@ async def resume_run(
 
     It runs the current code: a run that failed on a bug continues with the fix.
     """
-    previous = await _scoped_run(session, goal, payload)
+    previous = await scoped_run(session, goal, payload)
+    if previous.compute_target is not None:
+        # A continuation would be billed without the owner's word.
+        raise DomainError("detached_run_not_resumable")
     if previous.state in ACTIVE_STATES:
         raise DomainError("detached_run_active")
     if not resumable(previous):
         raise DomainError("detached_run_not_resumable")
     if previous.node != LOCAL_NODE and previous.node not in {node.id for node in nodes}:
         raise DomainError("detached_run_node_unknown")
-    run = _new_run(
+    run = new_run(
         goal,
         title=previous.title,
         command=previous.command,
@@ -138,7 +144,7 @@ async def resume_run(
 async def cancel_run(
     session: AsyncSession, goal: ManagedGoal, payload: dict[str, Any], *, actor: str
 ) -> DetachedRun:
-    run = await _scoped_run(session, goal, payload)
+    run = await scoped_run(session, goal, payload)
     if run.state not in ACTIVE_STATES:
         raise DomainError("detached_run_finished")
     # Already being stopped is what the caller wants, not an error.
@@ -147,22 +153,29 @@ async def cancel_run(
 
 
 async def runs_context(
-    session: AsyncSession, project_id: str, nodes: Sequence[ExecutionNode]
+    session: AsyncSession,
+    project_id: str,
+    nodes: Sequence[ExecutionNode],
+    compute: ComputeSettings | None = None,
 ) -> dict[str, Any]:
     """The project's runs for a lead turn, including those another goal left behind."""
+    from vuzol.leadership.compute_jobs import compute_context
+
+    external = compute_context(compute)
     return {
         "nodes": [LOCAL_NODE, *(node.id for node in nodes)],
+        **({"compute": external} if external is not None else {}),
         "runs": await recent_runs(session, project_id, limit=4),
     }
 
 
-def _new_run(
+def new_run(
     goal: ManagedGoal,
     *,
     title: str,
     command: list[str],
     node: str,
-    commit: str,
+    commit: str | None,
     stall_timeout_seconds: int,
     max_duration_seconds: int,
 ) -> DetachedRun:
@@ -218,7 +231,7 @@ async def _queue(session: AsyncSession, run: DetachedRun) -> DetachedRun:
     return run
 
 
-async def _scoped_run(
+async def scoped_run(
     session: AsyncSession, goal: ManagedGoal, payload: dict[str, Any]
 ) -> DetachedRun:
     """A run of this project and owner; another goal of the project may have started it."""

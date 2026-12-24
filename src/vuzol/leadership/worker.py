@@ -14,7 +14,7 @@ from typing import Any, cast
 from sqlalchemy import ColumnElement, and_, func, literal, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from vuzol.config.settings import ExecutionNode
+from vuzol.config.settings import ComputeSettings, ExecutionNode
 from vuzol.execution.detached_runs import WAKEUP_KIND as DETACHED_RUN_WAKEUP
 from vuzol.execution.detached_runs import goal_has_active_run
 from vuzol.leadership.actor import server_agent_principal
@@ -193,9 +193,11 @@ class ProjectLeadWorker:
         job_runner: ResearchJobRunner | None = None,
         data_root: Path | None = None,
         nodes: Sequence[ExecutionNode] = (),
+        compute: ComputeSettings | None = None,
     ) -> None:
         self._data_root = data_root
         self._nodes = tuple(nodes)
+        self._compute = compute
         self._factory = session_factory
         self._owner = owner
         self._model = model
@@ -856,7 +858,9 @@ class ProjectLeadWorker:
                     "pending_amendment": goal.constraints.get("pending_amendment"),
                     "queued_amendment": goal.constraints.get("queued_amendment"),
                     "task_queue": await queue_view(uow.session, goal.project_id),
-                    "detached_runs": await runs_context(uow.session, goal.project_id, self._nodes),
+                    "detached_runs": await runs_context(
+                        uow.session, goal.project_id, self._nodes, self._compute
+                    ),
                     **(
                         {"server_ops": await recent_server_ops(uow.session, goal.project_id)}
                         if goal.project_id == SERVER_OPS_PROJECT_ID
@@ -1680,6 +1684,7 @@ class ProjectLeadWorker:
             batch_executor=execute_batch,
             repository_paths=self._repository_paths,
             nodes=self._nodes,
+            compute=self._compute,
         )
 
     async def _release_outbox(self, token: OutboxLeaseToken) -> None:

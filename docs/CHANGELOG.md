@@ -48,6 +48,14 @@ This file records completed implementation changes, not plans or speculative ide
   `ops` item runs no worker, and the lead can start it only after its operation succeeded.
   Plan cards name the kind. A detached run that ends after the code was applied reopens the
   goal review.
+- External billed compute (Hugging Face Jobs), off by default. A lead proposes one job
+  (`propose_compute_job`, `cancel_compute_job`; prompt v30) with hardware, egress profile,
+  secret names, spend cap and time limit; it starts only after the owner presses «✅ Запустить»
+  on its card, and the database refuses any other start. It then is an ordinary detached run:
+  same card, stop button and wakeups. The job is stopped when the estimated cost reaches the
+  cap, and carries a timeout of its own that the cap can pay for. Files come home with their
+  sha256. Hugging Face cannot restrict a job's network, so a profile's hosts are declared, not
+  enforced, inside a job; the server must accept that explicitly (`accept_unenforced_egress`).
 - An unreadable review is redone once and then goes to the fallback reviewer; a repair after
   an empty repair still sees the review it must satisfy.
 

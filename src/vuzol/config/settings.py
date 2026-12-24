@@ -1,5 +1,6 @@
 """Typed process settings and enforceable operational defaults."""
 
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -428,6 +429,43 @@ class ExecutionNode(BaseModel):
         return value
 
 
+class ComputeSettings(BaseModel):
+    """Hugging Face Jobs as an external, billed target for detached runs.
+
+    Every job still needs the owner's button; these are the outer limits of what a lead may
+    ask for.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # The account or organization that pays.
+    hf_namespace: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+    # A private Storage Bucket for results; each job sees only its own folder.
+    hf_bucket: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]*$")
+    # Starts and stops jobs and reads the bucket. It never enters a job.
+    hf_token_reference: str = Field(pattern=r"^(env|file):.+$")
+    # What a job may be approved for: name -> reference. ``hf_token`` arrives as ``HF_TOKEN``.
+    secrets: dict[
+        Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")],
+        Annotated[str, Field(pattern=r"^(env|file):.+$")],
+    ] = Field(default_factory=dict)
+    # Narrows the built-in hardware list; empty allows all of it.
+    allowed_hardware: tuple[str, ...] = ()
+    # The highest cap one job may ask for.
+    max_spend_usd: Decimal = Field(default=Decimal(20), gt=0, le=1000)
+    max_artifact_bytes: int = Field(default=2 * 1024**3, ge=1)
+    # Hugging Face cannot restrict a job's network, so an egress profile is only declared
+    # there. Until the owner of this server accepts that here, no job can be proposed.
+    accept_unenforced_egress: bool = False
+
+    @model_validator(mode="after")
+    def keep_control_token_out_of_jobs(self) -> "ComputeSettings":
+        if self.hf_token_reference in self.secrets.values():
+            # With it a job could start more jobs, past any cap.
+            raise ValueError("the token that starts jobs must not be offered to jobs")
+        return self
+
+
 class ExecutionSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -466,6 +504,8 @@ class ExecutionSettings(BaseModel):
     # Long jobs that outlive their agent (vuzol.execution.detached_runs), per machine.
     detached_runs_per_node: int = Field(default=1, ge=1, le=16)
     detached_run_poll_seconds: int = Field(default=15, ge=1, le=600)
+    # External billed compute for detached runs; absent means there is none.
+    compute: ComputeSettings | None = None
 
     @field_validator(
         "rootless_docker_socket",

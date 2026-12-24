@@ -31,6 +31,7 @@ from vuzol.execution.artifact_production import (
 )
 from vuzol.execution.artifacts import ArtifactStore
 from vuzol.execution.codex import ExecutionEnvelopeFactory, SandboxCodexTransport
+from vuzol.execution.compute_runs import build_run_lane
 from vuzol.execution.dependency_build import SandboxedDependencyBuilder
 from vuzol.execution.detached_containers import DetachedContainers
 from vuzol.execution.detached_runs import DetachedRunPoller
@@ -543,7 +544,9 @@ async def run() -> None:
 
         detached_runs = DetachedRunPoller(
             factory,
-            DetachedContainers(settings, runtime.registries, envelope_factory),
+            build_run_lane(
+                settings, DetachedContainers(settings, runtime.registries, envelope_factory)
+            ),
             owner=f"{owner}:detached-runs",
             poll_seconds=settings.execution.detached_run_poll_seconds,
             per_node=settings.execution.detached_runs_per_node,

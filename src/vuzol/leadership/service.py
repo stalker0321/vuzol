@@ -15,7 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from vuzol.config.settings import ExecutionNode
+from vuzol.config.settings import ComputeSettings, ExecutionNode
 from vuzol.discussion.domain import DomainError, PlanDraft
 from vuzol.execution.detached_runs import cancel_goal_runs, goal_has_active_run
 from vuzol.leadership.actor import Actor, ActorKind, ActorRejected
@@ -160,6 +160,7 @@ class LeadershipCommandService:
         batch_executor: BatchExecutor | None = None,
         repository_paths: Mapping[str, Path] | None = None,
         nodes: Sequence[ExecutionNode] = (),
+        compute: ComputeSettings | None = None,
     ) -> None:
         self._factory = session_factory
         self._enabled = enabled
@@ -170,6 +171,7 @@ class LeadershipCommandService:
         self._batch_executor = batch_executor
         self._repository_paths = dict(repository_paths or {})
         self._nodes = tuple(nodes)
+        self._compute = compute
 
     async def apply(
         self,
@@ -437,11 +439,14 @@ class LeadershipCommandService:
         )
 
     async def _apply_detached_run(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.compute_jobs import cancel_job, propose_job
         from vuzol.leadership.detached_runs import cancel_run, resume_run, start_run
 
         goal, payload = ctx.goal, ctx.command.payload
         if ctx.name is LeadCommandName.CANCEL_DETACHED_RUN:
             run = await cancel_run(ctx.session, goal, payload, actor=ctx.actor.subject)
+        elif ctx.name is LeadCommandName.CANCEL_COMPUTE_JOB:
+            run = await cancel_job(ctx.session, goal, payload, actor=ctx.actor.subject)
         else:
             if goal.constraints.get("pending_amendment"):
                 return _Outcome(CommandStatus.DENIED, "amendment_pending", {}, goal)
@@ -452,14 +457,17 @@ class LeadershipCommandService:
             ):
                 # The owner is being asked something; only they may go on past it.
                 return _Outcome(CommandStatus.DENIED, "goal_waiting", {}, goal)
-            begin = start_run if ctx.name is LeadCommandName.START_DETACHED_RUN else resume_run
-            run = await begin(
-                ctx.session,
-                goal,
-                payload,
-                repository=self._repository_paths.get(goal.project_id),
-                nodes=self._nodes,
-            )
+            if ctx.name is LeadCommandName.PROPOSE_COMPUTE_JOB:
+                run = await propose_job(ctx.session, goal, payload, settings=self._compute)
+            else:
+                begin = start_run if ctx.name is LeadCommandName.START_DETACHED_RUN else resume_run
+                run = await begin(
+                    ctx.session,
+                    goal,
+                    payload,
+                    repository=self._repository_paths.get(goal.project_id),
+                    nodes=self._nodes,
+                )
         _bump(goal, ctx.actor)
         body = {"detached_run_id": str(run.id), "state": run.state}
         return _Outcome(CommandStatus.APPLIED, None, body, goal)

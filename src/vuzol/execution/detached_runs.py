@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import PurePosixPath
 from typing import Any, Literal, Protocol
 
@@ -42,6 +43,8 @@ from vuzol.storage.models import (
 from vuzol.storage.types import DeliveryStatus, ProcessStatus
 
 ACTIVE_STATES = ("queued", "running")
+# An external job also waits for the owner's button first; nothing exists for it until then.
+OPEN_STATES = ("proposed", *ACTIVE_STATES)
 LOCAL_NODE = "local"
 OUTPUTS = PurePosixPath("/data/outputs")
 CARD_ROLE = "detached_run_card"
@@ -63,6 +66,7 @@ LAUNCH_DEADLINE = timedelta(minutes=30)
 # How long an unreachable node may keep a decided run (and the project's outputs) open.
 FINISH_DEADLINE = timedelta(hours=6)
 UNSEEN_AFTER = timedelta(minutes=10)
+WAITING_NOTE = "Ждёт свободной машины"
 _CARD_SECONDS = 60.0
 _SCAN_SECONDS = 2.0
 _MAX_BACKOFF_SECONDS = 300.0
@@ -189,6 +193,18 @@ class Observation:
     exit_code: int | None = None
     oom_killed: bool = False
     progress: Progress | None = None
+    # External jobs: queued for hardware, what was billed so far, why it ended.
+    waiting: bool = False
+    spent_usd: Decimal | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Collected:
+    """How bringing the data home ended; ``problem`` means that it stayed where it was."""
+
+    problem: str | None = None
+    artifacts: dict[str, Any] | None = None
 
 
 def duration_text(seconds: float) -> str:
@@ -200,6 +216,23 @@ def duration_text(seconds: float) -> str:
         return f"{hours} ч {minutes} мин" if minutes else f"{hours} ч"
     days, hours = divmod(hours, 24)
     return f"{days} д {hours} ч" if hours else f"{days} д"
+
+
+def usd(amount: Decimal) -> str:
+    return f"${amount.quantize(Decimal('0.01'))}"
+
+
+def over_budget(run: DetachedRun) -> bool:
+    return (
+        run.max_spend_usd is not None
+        and run.spent_usd is not None
+        and run.spent_usd >= run.max_spend_usd
+    )
+
+
+def _budget_reason(run: DetachedRun) -> str:
+    assert run.max_spend_usd is not None
+    return f"Достигнут предел расходов: {usd(run.max_spend_usd)}"
 
 
 def decide(run: DetachedRun, outcome: str, now: datetime, reason: str | None = None) -> None:
@@ -218,17 +251,32 @@ def observe(run: DetachedRun, seen: Observation, now: datetime) -> RunEvent | No
     not be reported as late or stalled.
     """
     run.last_seen_at = now
+    if seen.spent_usd is not None:
+        run.spent_usd = max(seen.spent_usd, run.spent_usd or Decimal(0))
+    if seen.waiting:
+        # Neither limit runs, and nothing is billed, until the target has a machine.
+        run.started_at = run.last_progress_at = now
+        run.progress_note = WAITING_NOTE
+        return None
+    if run.progress_note == WAITING_NOTE:
+        run.progress_note = None
     event = record_progress(run, seen.progress, now) if seen.progress is not None else None
     started = run.started_at or now
     if seen.status == "missing":
-        decide(run, "failed", now, "Контейнер пропал с узла до окончания работы")
+        decide(run, "failed", now, seen.reason or "Контейнер пропал с узла до окончания работы")
     elif seen.status == "exited":
         if seen.exit_code == 0:
             decide(run, "completed", now)
+        elif over_budget(run):
+            decide(run, "failed", now, _budget_reason(run))
         elif seen.oom_killed:
             decide(run, "failed", now, "Программе не хватило памяти")
+        elif seen.reason is not None:
+            decide(run, "failed", now, seen.reason)
         else:
             decide(run, "failed", now, f"Программа завершилась с кодом {seen.exit_code}")
+    elif over_budget(run):
+        decide(run, "failed", now, _budget_reason(run))
     elif now - started >= timedelta(seconds=run.max_duration_seconds):
         limit = duration_text(run.max_duration_seconds)
         decide(run, "failed", now, f"Превышен предельный срок: {limit}")
@@ -290,11 +338,14 @@ async def _outputs_held_by_step(session: AsyncSession, project_id: str) -> bool:
 
 
 async def goal_has_active_run(session: AsyncSession, goal_id: uuid.UUID) -> bool:
-    """The goal's own run is going: its events, not idleness, bring the next lead turn."""
+    """The goal's own run is going, or waits for the owner's approval.
+
+    Its events, not idleness, bring the next lead turn.
+    """
     return (
         await session.scalar(
             select(DetachedRun.id)
-            .where(DetachedRun.goal_id == goal_id, DetachedRun.state.in_(ACTIVE_STATES))
+            .where(DetachedRun.goal_id == goal_id, DetachedRun.state.in_(OPEN_STATES))
             .limit(1)
         )
         is not None
@@ -349,7 +400,7 @@ async def _wake_lead(session: AsyncSession, run: DetachedRun, event: str, key: s
     )
 
 
-def _record(session: AsyncSession, run: DetachedRun, previous: str | None, actor: str) -> None:
+def record_state(session: AsyncSession, run: DetachedRun, previous: str | None, actor: str) -> None:
     session.add(
         Event(
             entity_type="detached_run",
@@ -366,6 +417,16 @@ def _record(session: AsyncSession, run: DetachedRun, previous: str | None, actor
                 "done": run.done_count,
                 "total": run.total_count,
                 "errors": run.error_count,
+                **(
+                    {
+                        "compute_target": run.compute_target,
+                        "spent_usd": str(run.spent_usd or 0),
+                        "max_spend_usd": str(run.max_spend_usd),
+                        "approved_by_user_id": run.approved_by_user_id,
+                    }
+                    if run.compute_target is not None
+                    else {}
+                ),
             },
         )
     )
@@ -378,19 +439,26 @@ async def finish(session: AsyncSession, run: DetachedRun, now: datetime, *, acto
     run.finished_at = now
     counted = f"{run.done_count} из {run.total_count}" if run.total_count else str(run.done_count)
     summary = f"Обработано {counted}, ошибок {run.error_count}."
+    if previous == "proposed":
+        summary = "Не запускался: запуск не одобрен."
+    elif run.compute_target is not None:
+        files = (run.artifacts or {}).get("total_files", 0)
+        summary += (
+            f" Получено файлов: {files}. Потрачено примерно {usd(run.spent_usd or Decimal(0))}."
+        )
     run.result_summary = f"{summary} {run.progress_note}" if run.progress_note else summary
-    _record(session, run, previous, actor)
+    record_state(session, run, previous, actor)
     await enqueue_card(session, run)
     await _wake_lead(session, run, run.state, "finished")
 
 
 async def request_cancel(session: AsyncSession, run: DetachedRun, *, actor: str) -> bool:
     """Decide that a run ends now; the caller holds its row lock. False: already ending."""
-    if run.state not in ACTIVE_STATES or run.outcome is not None:
+    if run.state not in OPEN_STATES or run.outcome is not None:
         return False
     now = datetime.now(UTC)
     decide(run, "cancelled", now)
-    if run.state == "queued":
+    if run.state in {"proposed", "queued"}:
         # Nothing was started, so there is nothing to stop.
         await finish(session, run, now, actor=actor)
     else:
@@ -401,7 +469,7 @@ async def request_cancel(session: AsyncSession, run: DetachedRun, *, actor: str)
 async def cancel_goal_runs(session: AsyncSession, goal_id: uuid.UUID, *, actor: str) -> None:
     runs = await session.scalars(
         select(DetachedRun)
-        .where(DetachedRun.goal_id == goal_id, DetachedRun.state.in_(ACTIVE_STATES))
+        .where(DetachedRun.goal_id == goal_id, DetachedRun.state.in_(OPEN_STATES))
         .with_for_update()
         .execution_options(populate_existing=True)
     )
@@ -432,8 +500,8 @@ class RunContainers(Protocol):
 
     async def log_tail(self, run: DetachedRun) -> str: ...
 
-    async def collect(self, run: DetachedRun) -> bool:
-        """Bring the outputs home; False when the node no longer has them."""
+    async def collect(self, run: DetachedRun) -> Collected:
+        """Bring the outputs home, or say why that can never succeed."""
         ...
 
     async def cleanup(self, run: DetachedRun) -> None: ...
@@ -613,7 +681,7 @@ class DetachedRunPoller:
                 return False
             run.state = "running"
             run.started_at = self._clock()
-            _record(session, run, "queued", self._owner)
+            record_state(session, run, "queued", self._owner)
             await enqueue_card(session, run)
             return True
 
@@ -670,16 +738,16 @@ class DetachedRunPoller:
         existed = await self._containers.stop(run)
         if existed:
             await self._last_words(run)
-        lost = False
         if run.outputs_collected_at is None and (existed or run.container_id is not None):
-            lost = not await self._containers.collect(run)
+            collected = await self._containers.collect(run)
             async with self._factory.begin() as session:
                 row = await self._locked(session, run.id)
-                if lost:
-                    row.error_summary = _joined(row.error_summary, "Данных прогона на узле нет")
+                if collected.problem is not None:
+                    row.error_summary = _joined(row.error_summary, collected.problem)
                     row.outcome = "failed" if row.outcome == "completed" else row.outcome
                 else:
                     row.outputs_collected_at = self._clock()
+                    row.artifacts = collected.artifacts
         await self._containers.cleanup(run)
         async with self._factory.begin() as session:
             row = await self._locked(session, run.id)
@@ -695,6 +763,8 @@ class DetachedRunPoller:
             row = await self._locked(session, run.id)
             if seen.progress is not None:
                 record_progress(row, seen.progress, self._clock())
+            if seen.spent_usd is not None:
+                row.spent_usd = max(seen.spent_usd, row.spent_usd or Decimal(0))
             if tail:
                 row.error_summary = f"{row.error_summary}\n{tail}"
 
@@ -718,12 +788,18 @@ class DetachedRunPoller:
                     return
                 run.outcome = "failed" if run.outcome == "completed" else run.outcome
                 if run.outputs_collected_at is None:
-                    lost = (
-                        f"Docker не ответил, контейнер {run.container_name} мог остаться"
-                        if run.node == LOCAL_NODE
-                        else "Данные не удалось забрать, они остались на узле "
-                        f"{run.node}, том {run.container_name}-outputs"
-                    )
+                    if run.compute_target is not None:
+                        lost = (
+                            "Не удалось остановить задание или забрать файлы: проверь его на "
+                            f"стороне исполнителя, файлы в папке vuzol/{run.id.hex}"
+                        )
+                    elif run.node == LOCAL_NODE:
+                        lost = f"Docker не ответил, контейнер {run.container_name} мог остаться"
+                    else:
+                        lost = (
+                            "Данные не удалось забрать, они остались на узле "
+                            f"{run.node}, том {run.container_name}-outputs"
+                        )
                     run.error_summary = _joined(run.error_summary, lost)
                 await finish(session, run, now, actor=self._owner)
             elif run.container_id is None:
@@ -757,7 +833,8 @@ def _joined(first: str | None, second: str) -> str:
 
 def _shown(run: DetachedRun) -> tuple[object, ...]:
     share = percent(run.done_count, run.total_count)
-    return (run.done_count if share is None else share, run.error_count, run.progress_note)
+    spent = usd(run.spent_usd) if run.spent_usd is not None else None
+    return (run.done_count if share is None else share, run.error_count, run.progress_note, spent)
 
 
 def _unseen(run: DetachedRun, now: datetime) -> bool:
@@ -769,7 +846,9 @@ def _unseen(run: DetachedRun, now: datetime) -> bool:
 
 def resumable(run: DetachedRun) -> bool:
     return (
-        run.state in {"stalled", "failed", "cancelled"}
+        # An external job costs money: another one needs its own approval.
+        run.compute_target is None
+        and run.state in {"stalled", "failed", "cancelled"}
         and run.checkpoint_path is not None
         and run.outputs_collected_at is not None
     )
@@ -796,6 +875,15 @@ def run_view(run: DetachedRun, now: datetime) -> dict[str, Any]:
         "started_at": _iso(run.started_at),
         "finished_at": _iso(run.finished_at),
     }
+    if run.compute_target is not None:
+        view["compute"] = {
+            "target": run.compute_target,
+            **(run.compute_spec or {}),
+            "max_spend_usd": str(run.max_spend_usd),
+            "spent_usd": str(run.spent_usd or 0),
+            "approved_by_owner": run.approved_at is not None,
+        }
+        view["artifacts"] = run.artifacts
     if run.state in ACTIVE_STATES:
         view["ending_as"] = run.outcome
         view["eta_seconds"] = eta_seconds(run, now)
@@ -821,7 +909,7 @@ async def recent_runs(
         query = query.where(DetachedRun.project_id == project_id)
     rows = await session.scalars(
         query.order_by(
-            DetachedRun.state.in_(ACTIVE_STATES).desc(), DetachedRun.created_at.desc()
+            DetachedRun.state.in_(OPEN_STATES).desc(), DetachedRun.created_at.desc()
         ).limit(limit)
     )
     now = datetime.now(UTC)

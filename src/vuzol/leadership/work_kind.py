@@ -244,7 +244,8 @@ def run_delivered(run: DetachedRun) -> bool:
         run.state == "completed"
         and run.finished_at is not None
         and run.outputs_collected_at is not None
-        and run.done_count > 0
+        # An external program need not count its work; the files it delivered are recorded.
+        and (run.done_count > 0 or bool((run.artifacts or {}).get("total_files")))
     )
 
 
@@ -272,9 +273,23 @@ def run_observation(run: DetachedRun, receipt: Mapping[str, Any] | None = None) 
         "checkpoint": run.checkpoint_path,
         "started_at": _iso(run.started_at),
         "finished_at": _iso(run.finished_at),
-        "files": written[:_LISTED_FILES],
+        "files": (written or _artifact_facts(run))[:_LISTED_FILES],
     }
+    if run.compute_target is not None:
+        view["compute"] = {
+            "target": run.compute_target,
+            "image": (run.compute_spec or {}).get("image"),
+            "hardware_flavor": (run.compute_spec or {}).get("hardware_flavor"),
+            "spent_usd": str(run.spent_usd or 0),
+        }
     return {key: value for key, value in view.items() if value not in (None, [])}
+
+
+def _artifact_facts(run: DetachedRun) -> list[dict[str, Any]]:
+    """Hashes taken while the external job's files were downloaded."""
+    record = run.artifacts or {}
+    directory = str(record.get("directory", "")).removeprefix("/data/outputs/")
+    return [{**entry, "path": f"{directory}/{entry['path']}"} for entry in record.get("files", [])]
 
 
 def _written_since(modified_at: object, started_at: datetime | None) -> bool:

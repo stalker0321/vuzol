@@ -60,6 +60,38 @@ Docker carry it from there (`vuzol.execution.detached_runs`, `detached_container
 - **Resume**: a stalled, failed or cancelled run that declared a checkpoint and whose outputs
   came home can be continued as a new linked run on the current code.
 
+## External compute
+
+Work that needs a GPU can run as one Hugging Face job. It is a row in `detached_runs` with
+`compute_target = 'hf-jobs'`, so everything above about watching, cards, wakeups and ending
+applies; `vuzol.execution.compute_runs` stands in for Docker and
+`vuzol.execution.compute_targets` holds the adapter (`submit`, `status`, `logs`, `cancel`,
+`fetch_artifacts`, and `find` for a job whose id was never recorded).
+
+- **Approval**: `propose_compute_job` stores the state `proposed` and shows a card. Only the
+  goal owner's button moves it to `queued`; a check constraint refuses any other start. Every
+  further job needs a new proposal, and an external run cannot be resumed.
+- **Spend cap**: cost is estimated as started minutes times the approved price. The run ends
+  when the estimate reaches `max_spend_usd`, which is during the last minute the cap pays for.
+  The job's own timeout is the shorter of `max_duration_seconds` and the time the cap buys, so
+  the cap holds while Vuzol is down. A price above the approved one refuses the start. Bucket
+  storage is billed separately by Hugging Face and is not part of the estimate.
+- **Network**: the lead picks a named profile from `vuzol.config.egress_profiles`; there is no
+  profile for the open internet. URLs in the command must be on its hosts, and the adapter's
+  own downloads follow redirects only to hosts of `huggingface-read`. Hugging Face has no
+  per-job network restriction, so **a running program can still reach other hosts**. The card
+  says so, and no job can be proposed until `accept_unenforced_egress` is set.
+- **Secrets**: the request names them (`hf_token`), the row and the card hold only names. The
+  value is resolved for that one approved run at launch and sent in the job's encrypted
+  `secrets`. Known values and anything shaped like a Hugging Face token are removed from logs,
+  progress and errors before they are stored; a log that cannot be checked is dropped. The
+  contents of result files are not scanned. The token that starts jobs is never offered to one.
+- **Code and data**: the job gets a public image and a command, not the repository or
+  `/data`. Its `/data/outputs` is an empty folder `vuzol/<run id>` of the configured private
+  bucket. At the end the files are copied to `/data/outputs/compute-<id>` with their hashes in
+  `artifacts`; the bucket keeps its copy until someone deletes it.
+- **Progress**: a printed line `VUZOL_PROGRESS {"done": 3, "total": 10}`.
+
 ## Work kinds
 
 `work_kind` of a plan item decides what finishes it. The policy is

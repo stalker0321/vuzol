@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
@@ -12,6 +13,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -301,7 +303,8 @@ class DetachedRun(IdentityMixin, TimestampMixin, Base):
     __tablename__ = "detached_runs"
     __table_args__ = (
         CheckConstraint(
-            "state IN ('queued', 'running', 'completed', 'stalled', 'failed', 'cancelled')",
+            "state IN ('proposed', 'queued', 'running', 'completed', 'stalled', 'failed', "
+            "'cancelled')",
             name="detached_run_state",
         ),
         CheckConstraint(
@@ -311,6 +314,21 @@ class DetachedRun(IdentityMixin, TimestampMixin, Base):
         CheckConstraint(
             "stall_timeout_seconds > 0 AND max_duration_seconds > 0", name="detached_run_limits"
         ),
+        CheckConstraint(
+            "CASE WHEN compute_target IS NULL "
+            "THEN compute_spec IS NULL AND code_commit IS NOT NULL AND state <> 'proposed' "
+            "ELSE compute_spec IS NOT NULL AND compute_rate_micro_usd > 0 "
+            "AND compute_rate_micro_usd IS NOT NULL "
+            "AND max_spend_usd > 0 AND max_spend_usd IS NOT NULL END",
+            name="detached_run_compute",
+        ),
+        # Money is spent only on the owner's word, whatever the code above this table does.
+        CheckConstraint(
+            "compute_target IS NULL OR state IN ('proposed', 'cancelled') "
+            "OR (approved_at IS NOT NULL "
+            "AND approved_by_user_id IS NOT DISTINCT FROM owner_user_id)",
+            name="detached_run_approval",
+        ),
         Index("ix_detached_runs_recent", "project_id", "created_at"),
         # One writer of a project's /data/outputs at a time.
         Index(
@@ -318,6 +336,12 @@ class DetachedRun(IdentityMixin, TimestampMixin, Base):
             "project_id",
             unique=True,
             postgresql_where=text("state IN ('queued', 'running')"),
+        ),
+        Index(
+            "uq_detached_runs_proposed_project",
+            "project_id",
+            unique=True,
+            postgresql_where=text("state = 'proposed'"),
         ),
     )
 
@@ -331,8 +355,20 @@ class DetachedRun(IdentityMixin, TimestampMixin, Base):
     node: Mapped[str] = mapped_column(String(31), nullable=False)
     container_name: Mapped[str] = mapped_column(String(100), nullable=False)
     # Empty while the launch is being prepared; the launch is repeatable until it is set.
+    # For an external job this is the target's job id.
     container_id: Mapped[str | None] = mapped_column(String(64))
-    code_commit: Mapped[str] = mapped_column(String(64), nullable=False)
+    # An external job gets an image and a command, never the project's code.
+    code_commit: Mapped[str | None] = mapped_column(String(64))
+    # External billed compute: what the owner approved. Secrets are names, never values.
+    compute_target: Mapped[str | None] = mapped_column(String(31))
+    compute_spec: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    compute_rate_micro_usd: Mapped[int | None] = mapped_column(Integer)
+    max_spend_usd: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    spent_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
+    approved_by_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Files brought home, with their hashes.
+    artifacts: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     resumed_from_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("detached_runs.id", ondelete="SET NULL")
     )

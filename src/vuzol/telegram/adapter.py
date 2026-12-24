@@ -127,6 +127,10 @@ def _callback_answer(result: IngressResult | None) -> tuple[str | None, bool]:
         "server_op_unavailable": server_ops.UNAVAILABLE_TEXT,
         "detached_run_stopping": detached_runs.STOPPING_TEXT,
         "detached_run_ended": detached_runs.STOPPED_TEXT,
+        "compute_job_approved": detached_runs.APPROVED_TEXT,
+        "compute_job_declined": detached_runs.DECLINED_TEXT,
+        "compute_job_decided": detached_runs.DECIDED_TEXT,
+        "compute_job_busy": detached_runs.BUSY_TEXT,
         "memory_undone": "Отменено",
         "memory_forgotten": "🗑 Забыл",
         "memory_already_undone": "Уже отменено",
@@ -718,7 +722,13 @@ def control_update(update: Update, bot_id: str) -> ControlUpdate | WorkPackageCo
             action_kind=action,
             server_op_id=server_op_id,
         )
-    if parts[:3] == ["v3", "dr", "stop"] and len(parts) == 4:
+    # v3:dr stops any detached run; v3:cj decides on a proposed external job.
+    run_action = {
+        "v3:dr:stop": "detached_run_stop",
+        "v3:cj:go": "compute_job_go",
+        "v3:cj:no": "compute_job_cancel",
+    }.get(":".join(parts[:3]))
+    if run_action is not None and len(parts) == 4:
         try:
             detached_run_id = uuid.UUID(hex=parts[3])
         except ValueError:
@@ -731,7 +741,7 @@ def control_update(update: Update, bot_id: str) -> ControlUpdate | WorkPackageCo
             user_id=user.id,
             message_thread_id=message_thread_id,
             message_id=message_id,
-            action_kind="detached_run_stop",
+            action_kind=run_action,
             detached_run_id=detached_run_id,
         )
     if parts == ["v3", "st", "close"]:

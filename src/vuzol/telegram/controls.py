@@ -35,6 +35,7 @@ from vuzol.storage.models import (
 from vuzol.storage.types import EditSessionStatus, RunStatus, StepStatus, WorkPackageStatus
 from vuzol.storage.unit_of_work import UnitOfWork
 from vuzol.telegram.deploy import apply_deploy_control, is_deploy_topic
+from vuzol.telegram.detached_runs import apply_detached_run_control
 from vuzol.telegram.domain import (
     ControlUpdate,
     IngressResult,
@@ -127,6 +128,21 @@ class TelegramControlService:
                 if not topic.enabled or not is_server_ops_topic(topic):
                     raise TelegramPolicyError("outside_scope")
                 return await apply_server_op_control(self._session_factory, update)
+            if update.action_kind == "detached_run_stop":
+                if (
+                    update.message_id is None
+                    or update.message_thread_id is None
+                    or update.detached_run_id is None
+                ):
+                    raise TelegramPolicyError("control_binding_missing")
+                topic = self._runtime.registries.topics.resolve(
+                    update.chat_id, update.message_thread_id
+                )
+                if not topic.enabled or topic.project_id is None:
+                    raise TelegramPolicyError("outside_scope")
+                return await apply_detached_run_control(
+                    self._session_factory, update, topic.project_id
+                )
             if update.action_kind == "stats_close":
                 if update.message_id is None or update.message_thread_id is None:
                     raise TelegramPolicyError("control_binding_missing")

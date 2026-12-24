@@ -22,6 +22,9 @@ builds image `vuzol:<sha12>`, runs migrations, points `/opt/vuzol/current` and
 recreates containers, then checks that everything runs. Rollback: run it with the previous
 commit. Migrations are not downgraded, so they must stay compatible with the previous release.
 
+A queued deploy waits for running sandboxes but not for detached runs (`vuzol-detached-*`):
+they live in Docker, and the restarted executor picks them up again.
+
 ## Server operations from Telegram
 
 The `vuzol` lead can only propose an operation from the allowlist in `vuzol.ops.server_ops`.

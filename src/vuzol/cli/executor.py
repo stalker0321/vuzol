@@ -32,6 +32,8 @@ from vuzol.execution.artifact_production import (
 from vuzol.execution.artifacts import ArtifactStore
 from vuzol.execution.codex import ExecutionEnvelopeFactory, SandboxCodexTransport
 from vuzol.execution.dependency_build import SandboxedDependencyBuilder
+from vuzol.execution.detached_containers import DetachedContainers
+from vuzol.execution.detached_runs import DetachedRunPoller
 from vuzol.execution.domain import ProcessEnvelope, SandboxSpec
 from vuzol.execution.gates import TrustedGateRunner
 from vuzol.execution.git import LocalGit
@@ -109,6 +111,7 @@ class ExecutorChain:
         model_calls: tuple[ExecutorLane, ...] = (),
         node_providers: tuple[ExecutorLane, ...] = (),
         leads: tuple[ExecutorLane, ...] = (),
+        detached_runs: ExecutorLane | None = None,
     ) -> None:
         self._worktrees = worktrees
         self._providers = providers
@@ -122,6 +125,7 @@ class ExecutorChain:
         self._model_calls = model_calls
         self._node_providers = node_providers
         self._leads = leads
+        self._detached_runs = detached_runs
 
     def lanes(self) -> tuple[ExecutorLane, ...]:
         """Long provider turns must not occupy the lead/control event loop."""
@@ -137,6 +141,7 @@ class ExecutorChain:
                 *([self._providers] * self._provider_parallelism),
                 *self._model_calls,
                 *self._node_providers,
+                self._detached_runs,
             )
             if worker is not None
         )
@@ -536,6 +541,16 @@ async def run() -> None:
             for _ in range(node.model_call_parallelism)
         )
 
+        detached_runs = DetachedRunPoller(
+            factory,
+            DetachedContainers(settings, runtime.registries, envelope_factory),
+            owner=f"{owner}:detached-runs",
+            poll_seconds=settings.execution.detached_run_poll_seconds,
+            per_node=settings.execution.detached_runs_per_node,
+            draining=is_deploy_draining,
+            redaction_patterns=settings.redaction_patterns,
+        )
+
         async def recover_cli_resources() -> None:
             await turn_reconciler.reconcile_startup()
             await call_reconciler.reconcile()
@@ -567,6 +582,7 @@ async def run() -> None:
                     for _ in range(node.provider_parallelism)
                 ),
                 leads=extra_leads,
+                detached_runs=detached_runs,
             ),
             settings.workflow.poll_interval_seconds,
             session_factory=factory,

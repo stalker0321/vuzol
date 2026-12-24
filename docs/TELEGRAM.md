@@ -250,6 +250,14 @@ container. The card shows what the operation does and the lead's reason. «✅ �
 «❌ Отмена» work only for the goal's owner; the first press decides. The result arrives as a
 separate message in the topic. See [the host side](../deploy/production/README.md).
 
+### Detached runs
+
+A long job has one card in the project topic, edited in place: state, progress bar, errors,
+time left, machine and the program's own note. Progress redraws it at most once a minute;
+changes of state redraw it at once. «⏹ Остановить» (`v3:dr:stop:<id>`) works only for the
+goal's owner while the run is active; a second press changes nothing. A deleted card is posted
+again at the next update. See [Coding runtime](CODING_RUNTIME.md#detached-runs).
+
 ### Project model assignments (`/model`)
 
 In a project topic, `/model` opens the durable project role matrix. Choose a role, then

@@ -14,7 +14,7 @@ from collections.abc import Coroutine, Mapping
 from pathlib import Path
 from typing import Any
 
-from vuzol.execution.domain import MountMode, ProcessEnvelope
+from vuzol.execution.domain import MountMode, ProcessEnvelope, SandboxSpec
 from vuzol.execution.journal import ExecutionJournal, InvocationJournal
 from vuzol.execution.paths import PathViolation
 from vuzol.providers.grok import (
@@ -556,24 +556,10 @@ async def _bounded_read(
     return b"".join(chunks)
 
 
-def docker_run_argv(
-    socket: Path,
-    name: str,
-    envelope: ProcessEnvelope,
-    *,
-    volumes: Mapping[int, tuple[str, str | None]] | None = None,
-) -> tuple[str, ...]:
-    """Volumes replace bind mounts by index: (volume name, subpath for a single file)."""
-    spec = envelope.sandbox
+def sandbox_isolation_options(spec: SandboxSpec, labels: Mapping[str, str]) -> list[str]:
+    """Identity, limits and isolation every sandbox gets, whoever starts it."""
     seccomp_profile = validate_seccomp_profile(spec.seccomp_profile, spec.seccomp_profile_sha256)
     arguments = [
-        "docker",
-        "--host",
-        f"unix://{socket}",
-        "run",
-        "-i",
-        "--name",
-        name,
         "--pull",
         "never",
         "--network",
@@ -602,22 +588,23 @@ def docker_run_argv(
         "--workdir",
         str(spec.working_directory),
     ]
-    for key, value in envelope.ownership_labels.items():
+    for key, value in labels.items():
         arguments.extend(("--label", f"{key}={value}"))
     if spec.empty_workspace:
         arguments.extend(("--tmpfs", "/workspace:ro,nosuid,nodev,noexec,size=1048576,mode=0555"))
-    if envelope.argv[:1] in {("pi",), ("codex",), ("kimi",), ("grok",), ("claude",), ("agy",)}:
-        # Safe Chain generates an invocation-local interception CA even for
-        # ordinary python calls. Never make the checkout its writable home.
-        arguments.extend(
-            (
-                "--tmpfs",
-                "/opt/safe-chain/certs:rw,nosuid,nodev,noexec,size=1048576,"
-                f"uid={spec.uid},gid={spec.gid},mode=0700",
-            )
-        )
+    return arguments
+
+
+def sandbox_mount_options(
+    spec: SandboxSpec,
+    volumes: Mapping[int, tuple[str, str | None]] | None = None,
+    *,
+    require_volumes: bool = True,
+) -> list[str]:
+    """Mounts, environment and proxy. Without ``require_volumes`` unlisted mounts stay binds."""
+    arguments: list[str] = []
     for index, mount in enumerate(spec.mounts):
-        if volumes is not None:
+        if volumes is not None and (index in volumes or require_volumes):
             volume, subpath = volumes[index]
             mount_spec = f"type=volume,src={volume},dst={mount.target}"
             if subpath is not None:
@@ -654,6 +641,31 @@ def docker_run_argv(
         }
         for key, value in sorted(proxy_environment.items()):
             arguments.extend(("--env", f"{key}={value}"))
+    return arguments
+
+
+def docker_run_argv(
+    socket: Path,
+    name: str,
+    envelope: ProcessEnvelope,
+    *,
+    volumes: Mapping[int, tuple[str, str | None]] | None = None,
+) -> tuple[str, ...]:
+    """Volumes replace bind mounts by index: (volume name, subpath for a single file)."""
+    spec = envelope.sandbox
+    arguments = ["docker", "--host", f"unix://{socket}", "run", "-i", "--name", name]
+    arguments.extend(sandbox_isolation_options(spec, envelope.ownership_labels))
+    if envelope.argv[:1] in {("pi",), ("codex",), ("kimi",), ("grok",), ("claude",), ("agy",)}:
+        # Safe Chain generates an invocation-local interception CA even for
+        # ordinary python calls. Never make the checkout its writable home.
+        arguments.extend(
+            (
+                "--tmpfs",
+                "/opt/safe-chain/certs:rw,nosuid,nodev,noexec,size=1048576,"
+                f"uid={spec.uid},gid={spec.gid},mode=0700",
+            )
+        )
+    arguments.extend(sandbox_mount_options(spec, volumes))
     arguments.append(spec.image)
     if spec.environment.get("PI_CODING_AGENT_DIR") == "/tmp/pi-home":  # noqa: S108
         # A read-only seed and invocation-local tmpfs prevent shared-state writes.

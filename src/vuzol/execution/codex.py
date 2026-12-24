@@ -22,6 +22,8 @@ from vuzol.config.secrets import ScopedSecretResolver
 from vuzol.config.settings import Settings
 from vuzol.execution.artifacts import ArtifactStore
 from vuzol.execution.batch_bridge import BatchBridgeSpec, build_batch_bridge_spec
+from vuzol.execution.data_outputs import prepare_outputs_root
+from vuzol.execution.detached_runs import lock_project_outputs, outputs_held_by_run
 from vuzol.execution.diagnostics import (
     build_cli_forensic_diagnostics,
     should_capture_cli_forensics,
@@ -324,16 +326,15 @@ class ExecutionEnvelopeFactory:
                     )
                 if step.step_type not in {"execute_agent", "review"}:
                     # Persists across tasks and nodes; read-only sandboxes never get it.
-                    data_outputs = data_root / worktree.project_id / "outputs"
-                    data_outputs.mkdir(parents=True, exist_ok=True)
-                    # The sandbox identity is unmapped on the host and the executor must not
-                    # grant per-file ACLs here, so the leaf is open; its parent stays 0750.
-                    data_outputs.chmod(0o777)
+                    # A detached run is their only writer while it lasts: a remote step's
+                    # copy-back would otherwise replace the directory under it.
+                    await lock_project_outputs(session, worktree.project_id)
+                    held = await outputs_held_by_run(session, worktree.project_id)
                     mounts.append(
                         SandboxMount(
-                            source=data_outputs.resolve(strict=True),
+                            source=prepare_outputs_root(data_root, worktree.project_id),
                             target=Path("/data/outputs"),
-                            mode=MountMode.READ_WRITE,
+                            mode=MountMode.READ_ONLY if held else MountMode.READ_WRITE,
                             purpose=OUTPUTS_MOUNT_PURPOSE,
                         )
                     )
@@ -698,6 +699,19 @@ class ExecutionEnvelopeFactory:
             )
             _apply_dependency_environment(environment, dependency, target)
         return _DependencyRuntime(tuple(mounts), tuple(sorted(environment.items())))
+
+    async def dependency_runtime(
+        self, checkout: Path, project_id: str
+    ) -> tuple[tuple[SandboxMount, ...], dict[str, str]]:
+        """Read-only mounts and environment of the project's approved dependencies."""
+        async with self._factory() as session:
+            sources = (
+                await _project_dependency_sources(session, project_id)
+                if self._settings.dependency_provisioning.enabled is True
+                else ()
+            )
+        runtime = self._dependency_runtime(checkout, project_id=project_id, custom_sources=sources)
+        return runtime.mounts, dict(runtime.environment)
 
     async def mark_running(self, process_id: uuid.UUID, container_name: str) -> None:
         async with self._factory.begin() as session:

@@ -463,6 +463,9 @@ class ExecutionSettings(BaseModel):
         pattern=r"^[0-9a-f]{64}$",
     )
     data_root: Path = Path("/srv/vuzol/data")
+    # Long jobs that outlive their agent (vuzol.execution.detached_runs), per machine.
+    detached_runs_per_node: int = Field(default=1, ge=1, le=16)
+    detached_run_poll_seconds: int = Field(default=15, ge=1, le=600)
 
     @field_validator(
         "rootless_docker_socket",

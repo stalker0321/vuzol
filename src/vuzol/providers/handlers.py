@@ -40,6 +40,7 @@ from vuzol.execution.data_outputs import (
     snapshot_outputs,
     step_receipt,
 )
+from vuzol.execution.detached_runs import outputs_held_by_run
 from vuzol.execution.efficiency import measure_efficiency
 from vuzol.execution.worktrees import WorktreeService
 from vuzol.interpretation.domain import TaskAction, TaskDraft
@@ -558,6 +559,9 @@ class ProviderStepHandler:
             project_id = await session.scalar(
                 select(Worktree.project_id).where(Worktree.run_id == request.run_id)
             )
+            if project_id and await outputs_held_by_run(session, project_id):
+                # Read-only for this step: whatever changes there is a detached run's work.
+                return None
         return self._data_root / project_id / "outputs" if project_id else None
 
     async def _outputs_receipt(
@@ -567,6 +571,9 @@ class ProviderStepHandler:
         before: OutputsSnapshot | None,
     ) -> dict[str, Any] | None:
         if root is None or before is None:
+            return None
+        # A detached run may have started between the end of the step and this comparison.
+        if await self._outputs_root(request) is None:
             return None
         after = await _snapshot_outputs(root, before)
         if after is None:

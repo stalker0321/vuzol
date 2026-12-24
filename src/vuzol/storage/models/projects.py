@@ -290,6 +290,96 @@ class ServerOpRequest(IdentityMixin, Base):
     )
 
 
+class DetachedRun(IdentityMixin, TimestampMixin, Base):
+    """A long job in its own container that no agent waits for.
+
+    ``state`` is what the owner and the lead see. ``outcome`` is the decided end of a run that
+    still has to be stopped, its data collected and its container removed, so that a restart
+    in between repeats only that.
+    """
+
+    __tablename__ = "detached_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('queued', 'running', 'completed', 'stalled', 'failed', 'cancelled')",
+            name="detached_run_state",
+        ),
+        CheckConstraint(
+            "outcome IS NULL OR outcome IN ('completed', 'stalled', 'failed', 'cancelled')",
+            name="detached_run_outcome",
+        ),
+        CheckConstraint(
+            "stall_timeout_seconds > 0 AND max_duration_seconds > 0", name="detached_run_limits"
+        ),
+        Index("ix_detached_runs_recent", "project_id", "created_at"),
+        # One writer of a project's /data/outputs at a time.
+        Index(
+            "uq_detached_runs_active_project",
+            "project_id",
+            unique=True,
+            postgresql_where=text("state IN ('queued', 'running')"),
+        ),
+    )
+
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    goal_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    owner_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    thread_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    command: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    node: Mapped[str] = mapped_column(String(31), nullable=False)
+    container_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    # Empty while the launch is being prepared; the launch is repeatable until it is set.
+    container_id: Mapped[str | None] = mapped_column(String(64))
+    code_commit: Mapped[str] = mapped_column(String(64), nullable=False)
+    resumed_from_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("detached_runs.id", ondelete="SET NULL")
+    )
+    # Only what the program itself declared in its progress file (or its predecessor's).
+    checkpoint_path: Mapped[str | None] = mapped_column(String(500))
+    progress_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    progress_digest: Mapped[str | None] = mapped_column(String(64))
+    progress_note: Mapped[str | None] = mapped_column(String(500))
+    state: Mapped[str] = mapped_column(String(10), nullable=False, default="queued")
+    outcome: Mapped[str | None] = mapped_column(String(10))
+    outcome_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    outputs_collected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stall_timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    done_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    # Where this run's own counting began: a resumed run continues from its predecessor.
+    base_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    total_count: Mapped[int | None] = mapped_column(BigInteger)
+    error_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    # Counters at the last milestone: an error spike is judged from here on.
+    error_base_done: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    error_base_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    last_progress_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_milestone_percent: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    card_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    card_revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    error_summary: Mapped[str | None] = mapped_column(Text)
+    result_summary: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class GoalDocument(IdentityMixin, Base):
     """A large document the owner attached to a goal: the lead sees an excerpt, workers all."""
 

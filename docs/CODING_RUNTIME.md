@@ -28,6 +28,38 @@ see [Second node](SECOND_NODE.md)): the worktree is copied there and back, and a
 run leaves the local worktree untouched. Codex profiles always run on this host, because their
 OAuth state must have a single refresh owner.
 
+## Detached runs
+
+A job of hours or days is not an agent step. The lead starts it with `start_detached_run`; the
+row in `detached_runs` and a container named `vuzol-detached-<id>` on the chosen machine's
+Docker carry it from there (`vuzol.execution.detached_runs`, `detached_containers`).
+
+- **Container**: the project's sandbox image, limits and hardening, no network. The code is a
+  read-only export of the integration branch's commit, `/data/inputs` is read-only and
+  `/data/outputs` writable. On a node the outputs are copied there first and back at the end,
+  within the node's `max_copy_back_bytes`.
+- **Program contract**: write `{"done": 1200, "total": 5000, "errors": 3, "checkpoint":
+  "state.json", "note": "..."}` to `$VUZOL_PROGRESS_FILE` by renaming a finished temporary
+  file; only `done` is required. Paths are relative to `/data/outputs`. Continue from
+  `$VUZOL_CHECKPOINT` when it is set. Exit 0 only on success. On a stop the program gets
+  SIGTERM and 30 seconds.
+- **Limits**: a run stalls when the content of the progress file does not change for
+  `stall_timeout_seconds`, and fails at `max_duration_seconds` however well it goes. Neither
+  is judged from an unreachable node except the total limit.
+- **Lead wakeups**: at 25, 50 and 75%, on an error spike (at least 20 new errors and 20% of the
+  work since the last milestone, once per milestone band) and at the end. Never on a poll.
+- **One writer**: a project has one active run. It waits until the project's coding sandboxes
+  are done, and while it runs they get `/data/outputs` read-only.
+- **Restarts**: the poller keeps nothing in memory that matters. A new executor finds active
+  rows, adopts their containers and repeats an interrupted ending. A deploy does not wait for
+  detached containers and starts no new ones while it is pending.
+- **Ending**: decide the outcome, stop, collect the outputs, remove the container, then leave
+  `running`. If a node stays away for 6 hours after that decision, the run ends and its card
+  names the volume the data was left in. The program is stopped when the node is back; its
+  container and volume stay until someone removes them.
+- **Resume**: a stalled, failed or cancelled run that declared a checkpoint and whose outputs
+  came home can be continued as a new linked run on the current code.
+
 ## Readiness
 
 Production readiness checks verify running processes, not handler definitions: worker,

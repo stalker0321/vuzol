@@ -26,6 +26,7 @@ def _setup(
     pending: bool,
     capture_error: str | None = None,
     finished: bool = False,
+    active_run: bool = False,
 ) -> SimpleNamespace:
     goal = ManagedGoal(
         id=uuid.uuid4(),
@@ -47,6 +48,9 @@ def _setup(
     )
     enqueue, question = AsyncMock(), AsyncMock()
     monkeypatch.setattr("vuzol.leadership.service._current_head", AsyncMock(return_value=HEAD))
+    monkeypatch.setattr(
+        "vuzol.leadership.service.goal_has_active_run", AsyncMock(return_value=active_run)
+    )
     monkeypatch.setattr(
         "vuzol.leadership.service.assess_completion",
         AsyncMock(return_value=CompletionAssessment(False, (), ("tests",))),
@@ -77,6 +81,19 @@ async def test_pending_evidence_enqueues_verification(monkeypatch: pytest.Monkey
     kwargs = h.enqueue.await_args.kwargs
     assert kwargs["idempotency_key"] == f"lead:verify:{h.goal.id}:2:{HEAD}"
     assert kwargs["goal_id"] == h.goal.id
+
+
+@pytest.mark.anyio
+async def test_active_detached_run_holds_completion_without_asking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _setup(monkeypatch, pending=True, active_run=True)
+    outcome = await h.service._propose_completion(h.ctx)
+    assert (outcome.status, outcome.reason) == (CommandStatus.WAITING, "detached_run_active")
+    # The run's end wakes the lead; the goal itself is neither parked nor finished.
+    assert h.goal.lifecycle == "active"
+    h.question.assert_not_awaited()
+    h.enqueue.assert_not_awaited()
 
 
 @pytest.mark.anyio

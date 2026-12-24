@@ -35,6 +35,9 @@ class LeadCommandName(StrEnum):
     PROPOSE_SERVER_OP = "propose_server_op"
     START_JOB = "start_job"
     CANCEL_JOB = "cancel_job"
+    START_DETACHED_RUN = "start_detached_run"
+    RESUME_DETACHED_RUN = "resume_detached_run"
+    CANCEL_DETACHED_RUN = "cancel_detached_run"
     ACCEPT_RESULT = "accept_result"
     AMEND_GOAL = "amend_goal"
     REQUEST_REVISION = "request_revision"
@@ -76,6 +79,13 @@ MEMORY_COMMANDS = (
 )
 MAX_MEMORY_COMMANDS = 3
 JOB_COMMANDS = frozenset({LeadCommandName.START_JOB, LeadCommandName.CANCEL_JOB})
+DETACHED_RUN_COMMANDS = frozenset(
+    {
+        LeadCommandName.START_DETACHED_RUN,
+        LeadCommandName.RESUME_DETACHED_RUN,
+        LeadCommandName.CANCEL_DETACHED_RUN,
+    }
+)
 # Owner 2026-11-09: a separate task waits its turn instead of being glued into the goal.
 QUEUE_COMMANDS = frozenset({LeadCommandName.QUEUE_TASK, LeadCommandName.DROP_QUEUED_TASK})
 
@@ -108,6 +118,9 @@ DELEGATED_ACTIONS = frozenset(
         LeadCommandName.CANCEL_TASK.value,
         LeadCommandName.START_JOB.value,
         LeadCommandName.CANCEL_JOB.value,
+        LeadCommandName.START_DETACHED_RUN.value,
+        LeadCommandName.RESUME_DETACHED_RUN.value,
+        LeadCommandName.CANCEL_DETACHED_RUN.value,
         LeadCommandName.ACCEPT_RESULT.value,
         LeadCommandName.REQUEST_REVISION.value,
         LeadCommandName.AMEND_GOAL.value,
@@ -125,6 +138,7 @@ DRAFT_ACTIONS = frozenset(c.value for c in READ_COMMANDS) | frozenset(
     {
         "start_job",
         "cancel_job",
+        "cancel_detached_run",
         "request_plan",
         "revise_plan",
         "amend_goal",

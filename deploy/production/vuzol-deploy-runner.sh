@@ -16,10 +16,12 @@ flock -n 9 || exit 0
 
 [ -f "$PENDING" ] || exit 0
 
+# A detached run (vuzol-detached-*) may last for days and outlives the executor: the restarted
+# one finds it again, so a deploy does not wait for it.
 for sock in "$RUNTIME/docker.sock" "$RUNTIME"/vuzol-node-*.sock; do
   [ -S "$sock" ] || continue
   if names=$(timeout 30 docker -H "unix://$sock" ps --format '{{.Names}}'); then
-    if printf '%s\n' "$names" | grep -v -x vuzol-browser | grep -q .; then
+    if printf '%s\n' "$names" | grep -v -E '^(vuzol-browser$|vuzol-detached-)' | grep -q .; then
       log "deploy waiting for active sandboxes"
       exit 0
     fi

@@ -33,6 +33,13 @@ This file records completed implementation changes, not plans or speculative ide
   queued, says when it continues and resumes by itself.
 - A finished server operation wakes the lead to read its output and propose the next step
   (prompt v27).
+- Detached runs: the lead can start a long job in its own container
+  (`start_detached_run`, `resume_detached_run`, `cancel_detached_run`; prompt v28) that
+  outlives agent turns, executor restarts and deploys. The program reports progress in a JSON
+  file; one self-updating card in the topic shows it with a stop button. A stall limit is
+  separate from the total limit, the lead wakes only on a milestone, an error spike or the
+  end, and an ended run continues from the checkpoint it declared. One active run per project;
+  other tasks see `/data/outputs` read-only meanwhile. Runs have no network access.
 - An unreadable review is redone once and then goes to the fallback reviewer; a repair after
   an empty repair still sees the review it must satisfy.
 

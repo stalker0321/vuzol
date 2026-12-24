@@ -34,6 +34,7 @@ async def enqueue_goal_wakeup(
     idempotency_key: str,
     package_id: uuid.UUID | None,
     kind: str,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     """Insert one wakeup unless this destination already has the key."""
 
@@ -45,7 +46,7 @@ async def enqueue_goal_wakeup(
     )
     if existing is not None:
         return
-    payload: dict[str, Any] = {"goal_id": str(goal_id), "wakeup_kind": kind}
+    payload: dict[str, Any] = {**(extra or {}), "goal_id": str(goal_id), "wakeup_kind": kind}
     if package_id is not None:
         payload["package_id"] = str(package_id)
     session.add(

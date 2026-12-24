@@ -15,10 +15,13 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from vuzol.config.settings import ExecutionNode
 from vuzol.discussion.domain import DomainError, PlanDraft
+from vuzol.execution.detached_runs import cancel_goal_runs, goal_has_active_run
 from vuzol.leadership.actor import Actor, ActorKind, ActorRejected
 from vuzol.leadership.commands import (
     DELEGATED_ACTIONS,
+    DETACHED_RUN_COMMANDS,
     DRAFT_ACTIONS,
     JOB_COMMANDS,
     MEMORY_COMMANDS,
@@ -106,6 +109,7 @@ _PAUSED_ADMITTED = (
         LeadCommandName.REVISE_PLAN,
         LeadCommandName.AMEND_GOAL,
         LeadCommandName.CANCEL_TASK,
+        LeadCommandName.CANCEL_DETACHED_RUN,
         LeadCommandName.SET_WORK_LIMITS,
         LeadCommandName.RESUME_GOAL,
         LeadCommandName.CANCEL_GOAL,
@@ -150,6 +154,7 @@ class LeadershipCommandService:
         default_branches: Mapping[str, str] | None = None,
         batch_executor: BatchExecutor | None = None,
         repository_paths: Mapping[str, Path] | None = None,
+        nodes: Sequence[ExecutionNode] = (),
     ) -> None:
         self._factory = session_factory
         self._enabled = enabled
@@ -159,6 +164,7 @@ class LeadershipCommandService:
         self._default_branches = dict(default_branches or {})
         self._batch_executor = batch_executor
         self._repository_paths = dict(repository_paths or {})
+        self._nodes = tuple(nodes)
 
     async def apply(
         self,
@@ -391,6 +397,8 @@ class LeadershipCommandService:
             return await _apply_queue(ctx)
         if name in JOB_COMMANDS:
             return await self._apply_job(ctx)
+        if name in DETACHED_RUN_COMMANDS:
+            return await self._apply_detached_run(ctx)
         if name is LeadCommandName.PROPOSE_SERVER_OP:
             return await _propose_server_op(ctx)
         if name is LeadCommandName.PARK_GOAL:
@@ -422,6 +430,34 @@ class LeadershipCommandService:
         return _Outcome(
             CommandStatus.APPLIED, None, {"job_id": str(job.id), "state": job.state}, goal
         )
+
+    async def _apply_detached_run(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.detached_runs import cancel_run, resume_run, start_run
+
+        goal, payload = ctx.goal, ctx.command.payload
+        if ctx.name is LeadCommandName.CANCEL_DETACHED_RUN:
+            run = await cancel_run(ctx.session, goal, payload, actor=ctx.actor.subject)
+        else:
+            if goal.constraints.get("pending_amendment"):
+                return _Outcome(CommandStatus.DENIED, "amendment_pending", {}, goal)
+            if (
+                goal.lifecycle == "waiting"
+                and (goal.wakeup_condition or {}).get("kind") == "owner"
+                and await _owner_request_denied(ctx) is not None
+            ):
+                # The owner is being asked something; only they may go on past it.
+                return _Outcome(CommandStatus.DENIED, "goal_waiting", {}, goal)
+            begin = start_run if ctx.name is LeadCommandName.START_DETACHED_RUN else resume_run
+            run = await begin(
+                ctx.session,
+                goal,
+                payload,
+                repository=self._repository_paths.get(goal.project_id),
+                nodes=self._nodes,
+            )
+        _bump(goal, ctx.actor)
+        body = {"detached_run_id": str(run.id), "state": run.state}
+        return _Outcome(CommandStatus.APPLIED, None, body, goal)
 
     async def _set_work_limits(self, ctx: _CommandContext) -> _Outcome:
         from vuzol.leadership.limits import parse_work_limits
@@ -701,6 +737,9 @@ class LeadershipCommandService:
 
     async def _propose_completion(self, ctx: _CommandContext) -> _Outcome:
         session, goal = ctx.session, ctx.goal
+        if await goal_has_active_run(session, goal.id):
+            # Not a refusal to bring to the owner: the end of the run wakes the lead.
+            return _Outcome(CommandStatus.WAITING, "detached_run_active", {}, goal)
         rework_from = goal.constraints.get("rework_from_head")
         if rework_from is not None and await _current_head(session, goal) == rework_from:
             # The owner asked for more on this exact result (final goal card).
@@ -2148,6 +2187,9 @@ async def _settle_children(
             .with_for_update()
         )
     ).all()
+    if stop:
+        # A pause or a park leaves a detached run going: it costs no turns and would lose work.
+        await cancel_goal_runs(session, goal.id, actor=actor.subject)
     paused_children = dict(goal.constraints.get("paused_children", {}))
     for package in packages:
         pausable = {

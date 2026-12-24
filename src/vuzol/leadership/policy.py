@@ -117,6 +117,10 @@ def authorize(
         "cancel_task": "cancel_goal",
         "accept_result": "apply_integration",
         "revise_plan": "request_plan",
+        # Grants issued before detached runs existed.
+        "start_detached_run": "start_batch",
+        "resume_detached_run": "start_batch",
+        "cancel_detached_run": "cancel_goal",
     }
     if action not in delegation_actions and action in equivalent:
         action = equivalent[action]

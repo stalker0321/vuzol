@@ -105,6 +105,7 @@ def build_project_lead_worker(
         repository_paths=repository_paths,
         verifier=selection,
         data_root=settings.execution.data_root,
+        nodes=settings.execution.nodes,
         job_runner=ResearchJobRunner(
             session_factory,
             owner=f"{owner}:jobs",

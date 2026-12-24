@@ -45,6 +45,13 @@ _REASONS = {
     "server_op_params_invalid": "для операции указаны недопустимые параметры",
     "server_op_reason_required": "не указано, зачем нужна операция, или пояснение слишком длинное",
     "server_op_pending": "такая операция уже одобрена и выполняется",
+    "detached_run_active": "в проекте уже идёт длинный прогон",
+    "detached_run_finished": "этот прогон уже закончился",
+    "detached_run_invalid": "для прогона указаны недопустимые параметры",
+    "detached_run_node_unknown": "такого узла нет",
+    "detached_run_not_found": "такого прогона нет в проекте",
+    "detached_run_not_resumable": "прогон нельзя продолжить: нет сохранённой точки",
+    "detached_run_topic_missing": "у цели нет темы, где показать ход прогона",
     "feature_disabled": "управление задачами через лида отключено",
 }
 

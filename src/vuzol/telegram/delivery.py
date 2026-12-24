@@ -15,6 +15,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, Tele
 from vuzol.config import TopicKind, TopicRegistry
 from vuzol.config.registries import ProfileRegistry, ProjectRegistry
 from vuzol.execution.artifacts import ArtifactError, ArtifactStore
+from vuzol.execution.detached_runs import CARD_ROLE
 from vuzol.execution.paths import PathViolation
 from vuzol.interpretation.discussion import (
     DISCUSSION_REPLY_DESTINATION,
@@ -34,6 +35,7 @@ from vuzol.storage.leasing import (
 from vuzol.storage.models import (
     Artifact,
     ConversationTurn,
+    DetachedRun,
     Interpretation,
     MaterializationLink,
     ProjectDiscussionSession,
@@ -151,6 +153,7 @@ class PreparedDelivery:
     document_content: bytes = field(default=b"", repr=False)
     document_filename: str = ""
     disable_notification: bool = False
+    detached_run_id: uuid.UUID | None = None
 
 
 class PermanentDeliveryError(RuntimeError):
@@ -342,6 +345,8 @@ async def _prepare_delivery(
         return await _prepare_notice(session, item)
     if role in {PROJECT_MODEL_PICKER_ROLE, PROJECT_MODEL_CONFIRM_ROLE}:
         return _prepare_project_model_message(item)
+    if role == CARD_ROLE:
+        return await _prepare_detached_run_card(session, item)
     if role == "secret_ingress":
         return _prepare_secret_ingress(item)
     if role == PROJECT_STATUS_DASHBOARD_ROLE:
@@ -1630,6 +1635,30 @@ def _prepare_project_model_message(item: TransactionalOutbox) -> PreparedDeliver
     )
 
 
+async def _prepare_detached_run_card(
+    session: AsyncSession, item: TransactionalOutbox
+) -> PreparedDelivery:
+    """One message per run: sent once, then edited."""
+    from vuzol.telegram.detached_runs import load_card
+
+    card = await load_card(session, item.linked_entity_id) if item.linked_entity_id else None
+    if card is None:
+        raise PermanentDeliveryError("detached_run_missing")
+    run, html, buttons = card
+    return PreparedDelivery(
+        DeliveryAction.SEND_MODEL_PICKER
+        if run.card_message_id is None
+        else DeliveryAction.EDIT_MESSAGE,
+        chat_id=run.chat_id,
+        thread_id=run.thread_id,
+        html=html,
+        message_id=run.card_message_id,
+        message_role=CARD_ROLE,
+        callback_buttons=buttons,
+        detached_run_id=run.id,
+    )
+
+
 async def _prepare_project_status_dashboard(
     session: AsyncSession,
     item: TransactionalOutbox,
@@ -1931,7 +1960,13 @@ class TelegramDeliveryService:
                 approval_id=prepared.approval_id,
                 callback_buttons=prepared.callback_buttons,
             )
-        except BadRequest:
+        except BadRequest as error:
+            if prepared.detached_run_id is not None and "to edit not found" in str(error).lower():
+                # The owner deleted the card of a run that may go on for days: post it again,
+                # its stop button included, instead of failing every later edit.
+                return await self._call_telegram(
+                    replace(prepared, action=DeliveryAction.SEND_MODEL_PICKER, message_id=None)
+                )
             if prepared.fallback_html is None:
                 raise
             await self._client.edit_message(
@@ -2051,6 +2086,10 @@ class TelegramDeliveryService:
                     link.work_package_id = prepared.work_package_id
                     link.plan_revision_id = prepared.plan_revision_id
                     link.control_status_generation = prepared.control_status_generation
+            elif prepared.detached_run_id is not None and confirmed_message_id is not None:
+                run = await session.get(DetachedRun, prepared.detached_run_id, with_for_update=True)
+                if run is not None:
+                    run.card_message_id = confirmed_message_id
             elif prepared.action == DeliveryAction.SEND_CLARIFICATION:
                 assert confirmed_message_id is not None
                 session.add(

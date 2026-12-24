@@ -1,0 +1,240 @@
+"""Lead commands for long jobs that run on their own (``vuzol.execution.detached_runs``)."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from vuzol.config.settings import ExecutionNode
+from vuzol.discussion.domain import DomainError
+from vuzol.execution.detached_runs import (
+    ACTIVE_STATES,
+    LOCAL_NODE,
+    container_name,
+    enqueue_card,
+    progress_path,
+    recent_runs,
+    request_cancel,
+    resumable,
+)
+from vuzol.execution.git import GitError
+from vuzol.leadership.overrides import resolve_node_selector
+from vuzol.leadership.persistence import ManagedGoal
+from vuzol.storage.models import DetachedRun
+
+COMMAND_CHARS = 8_000
+MAX_DURATION_SECONDS = 7 * 24 * 3600
+
+
+class _Payload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class StartDetachedRunPayload(_Payload):
+    # Shown to the owner on the run's card.
+    title: str = Field(min_length=1, max_length=120)
+    # Arguments, not a shell line: nothing here is interpreted before the program sees it.
+    command: list[str] = Field(min_length=1, max_length=64)
+    node: str = Field(default=LOCAL_NODE, min_length=1, max_length=60)
+    # Longer than the slowest single step between two progress writes.
+    stall_timeout_seconds: int = Field(default=1800, ge=60, le=24 * 3600)
+    max_duration_seconds: int = Field(default=24 * 3600, ge=60, le=MAX_DURATION_SECONDS)
+
+    @field_validator("title")
+    @classmethod
+    def one_line(cls, value: str) -> str:
+        value = " ".join(value.replace("\0", "").split())
+        if not value:
+            raise ValueError("title is empty")
+        return value
+
+    @field_validator("command")
+    @classmethod
+    def runnable(cls, value: list[str]) -> list[str]:
+        if not value[0].strip() or value[0].startswith("-"):
+            raise ValueError("command names no program")
+        if any("\0" in part for part in value) or sum(map(len, value)) > COMMAND_CHARS:
+            raise ValueError("command is not executable")
+        return value
+
+
+class DetachedRunPayload(_Payload):
+    run_id: str = Field(pattern=r"^[0-9a-f-]{36}$")
+
+
+async def start_run(
+    session: AsyncSession,
+    goal: ManagedGoal,
+    payload: dict[str, Any],
+    *,
+    repository: Path | None,
+    nodes: Sequence[ExecutionNode],
+) -> DetachedRun:
+    """Queue a new run of the integration branch's current code. The poller starts it."""
+    try:
+        request = StartDetachedRunPayload.model_validate(payload)
+    except ValidationError as error:
+        raise DomainError("detached_run_invalid") from error
+    try:
+        node = resolve_node_selector(request.node, nodes) or LOCAL_NODE
+    except ValueError as error:
+        raise DomainError("detached_run_node_unknown") from error
+    run = _new_run(
+        goal,
+        title=request.title,
+        command=request.command,
+        node=node,
+        commit=await _commit(repository, goal),
+        stall_timeout_seconds=request.stall_timeout_seconds,
+        max_duration_seconds=request.max_duration_seconds,
+    )
+    return await _queue(session, run)
+
+
+async def resume_run(
+    session: AsyncSession,
+    goal: ManagedGoal,
+    payload: dict[str, Any],
+    *,
+    repository: Path | None,
+    nodes: Sequence[ExecutionNode],
+) -> DetachedRun:
+    """Queue a continuation from the checkpoint the ended run declared itself.
+
+    It runs the current code: a run that failed on a bug continues with the fix.
+    """
+    previous = await _scoped_run(session, goal, payload)
+    if previous.state in ACTIVE_STATES:
+        raise DomainError("detached_run_active")
+    if not resumable(previous):
+        raise DomainError("detached_run_not_resumable")
+    if previous.node != LOCAL_NODE and previous.node not in {node.id for node in nodes}:
+        raise DomainError("detached_run_node_unknown")
+    run = _new_run(
+        goal,
+        title=previous.title,
+        command=previous.command,
+        node=previous.node,
+        commit=await _commit(repository, goal),
+        stall_timeout_seconds=previous.stall_timeout_seconds,
+        max_duration_seconds=previous.max_duration_seconds,
+    )
+    run.resumed_from_id = previous.id
+    run.checkpoint_path = previous.checkpoint_path
+    run.done_count = run.base_count = run.error_base_done = previous.done_count
+    run.total_count = previous.total_count
+    run.error_count = run.error_base_count = previous.error_count
+    run.last_milestone_percent = previous.last_milestone_percent
+    return await _queue(session, run)
+
+
+async def cancel_run(
+    session: AsyncSession, goal: ManagedGoal, payload: dict[str, Any], *, actor: str
+) -> DetachedRun:
+    run = await _scoped_run(session, goal, payload)
+    if run.state not in ACTIVE_STATES:
+        raise DomainError("detached_run_finished")
+    # Already being stopped is what the caller wants, not an error.
+    await request_cancel(session, run, actor=actor)
+    return run
+
+
+async def runs_context(
+    session: AsyncSession, project_id: str, nodes: Sequence[ExecutionNode]
+) -> dict[str, Any]:
+    """The project's runs for a lead turn, including those another goal left behind."""
+    return {
+        "nodes": [LOCAL_NODE, *(node.id for node in nodes)],
+        "runs": await recent_runs(session, project_id, limit=4),
+    }
+
+
+def _new_run(
+    goal: ManagedGoal,
+    *,
+    title: str,
+    command: list[str],
+    node: str,
+    commit: str,
+    stall_timeout_seconds: int,
+    max_duration_seconds: int,
+) -> DetachedRun:
+    if goal.source_chat_id is None or goal.source_thread_id is None:
+        # Without a topic there is no card, and so no way for the owner to stop it.
+        raise DomainError("detached_run_topic_missing")
+    run_id = uuid.uuid4()
+    return DetachedRun(
+        id=run_id,
+        project_id=goal.project_id,
+        goal_id=goal.id,
+        owner_user_id=goal.owner_user_id,
+        chat_id=goal.source_chat_id,
+        thread_id=goal.source_thread_id,
+        title=title,
+        command=list(command),
+        node=node,
+        container_name=container_name(run_id),
+        progress_path=progress_path(run_id),
+        code_commit=commit,
+        state="queued",
+        stall_timeout_seconds=stall_timeout_seconds,
+        max_duration_seconds=max_duration_seconds,
+        done_count=0,
+        base_count=0,
+        error_count=0,
+        error_base_done=0,
+        error_base_count=0,
+        last_milestone_percent=0,
+        card_revision=0,
+    )
+
+
+async def _commit(repository: Path | None, goal: ManagedGoal) -> str:
+    # The response contract imports this module's payloads, and planning imports the contract.
+    from vuzol.leadership.planning import source_commit
+
+    try:
+        return await source_commit(repository, goal)
+    except (GitError, OSError) as error:
+        raise DomainError("source_repository_unavailable") from error
+
+
+async def _queue(session: AsyncSession, run: DetachedRun) -> DetachedRun:
+    """The partial unique index is the guard: one active writer per project."""
+    try:
+        async with session.begin_nested():
+            session.add(run)
+            await session.flush()
+    except IntegrityError as error:
+        raise DomainError("detached_run_active") from error
+    await enqueue_card(session, run)
+    return run
+
+
+async def _scoped_run(
+    session: AsyncSession, goal: ManagedGoal, payload: dict[str, Any]
+) -> DetachedRun:
+    """A run of this project and owner; another goal of the project may have started it."""
+    try:
+        run_id = uuid.UUID(DetachedRunPayload.model_validate(payload).run_id)
+    except (ValidationError, ValueError) as error:
+        raise DomainError("detached_run_invalid") from error
+    run = await session.scalar(
+        select(DetachedRun)
+        .where(
+            DetachedRun.id == run_id,
+            DetachedRun.project_id == goal.project_id,
+            DetachedRun.owner_user_id == goal.owner_user_id,
+        )
+        .with_for_update()
+    )
+    if run is None:
+        raise DomainError("detached_run_not_found")
+    return run

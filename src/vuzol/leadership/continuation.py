@@ -5,6 +5,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vuzol.execution.detached_runs import goal_has_active_run
 from vuzol.leadership.persistence import ManagedGoal
 from vuzol.leadership.service import request_owner_recovery
 from vuzol.leadership.wakeups import continuation_wakeup_key, enqueue_goal_wakeup
@@ -17,6 +18,9 @@ async def continue_if_idle(
 ) -> None:
     """Caller holds the goal lock; ack and continuation commit or roll back together."""
     if goal.lifecycle != "active" or goal.wakeup_condition is not None:
+        return
+    if await goal_has_active_run(session, goal.id):
+        # Its milestones and its end bring the next turns; none are needed in between.
         return
     package = (
         await session.get(WorkPackage, goal.current_package_id) if goal.current_package_id else None

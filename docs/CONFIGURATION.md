@@ -58,7 +58,7 @@ process must agree on `project_lead.enabled`.
 | `inbox` | interpreter | `enabled`, `profile_id`, `fallback_profile_ids`, `brave_key_file`, `searxng_url`, `settle_seconds` |
 | `monitor` | interpreter | `enabled`, `chat_id`, `message_thread_id`, `profile_ids`, `interests`, `digest_hours`, `sources` ([Monitor](MONITOR.md)) |
 | `project_setup` | `vuzol-project-setup` (root) | `enabled`, `template_project_id` |
-| `execution` | executor | `provider_parallelism`, `model_call_parallelism`, `model_call_sandbox_profile`, `model_call_mcp_servers`, `worker_mcp_servers`, `nodes`, `proxy_image`, `rootless_docker_socket` |
+| `execution` | executor | `provider_parallelism`, `model_call_parallelism`, `model_call_sandbox_profile`, `model_call_mcp_servers`, `worker_mcp_servers`, `nodes`, `detached_runs_per_node`, `detached_run_poll_seconds`, `proxy_image`, `rootless_docker_socket` |
 | `chat` | interpreter | `/think` discussion mode: `enabled`, `profile_id`, `rich_messages`, `memory_enabled` |
 
 `execution.nodes` is a list of `{id, docker_socket, model_call_parallelism,

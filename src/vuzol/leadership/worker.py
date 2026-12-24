@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -14,6 +14,9 @@ from typing import Any, cast
 from sqlalchemy import ColumnElement, and_, func, literal, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from vuzol.config.settings import ExecutionNode
+from vuzol.execution.detached_runs import WAKEUP_KIND as DETACHED_RUN_WAKEUP
+from vuzol.execution.detached_runs import goal_has_active_run
 from vuzol.leadership.actor import server_agent_principal
 from vuzol.leadership.amendments import apply_pending_amendment
 from vuzol.leadership.batches import execute_batch
@@ -93,6 +96,8 @@ _PROGRESS_WAKEUPS = frozenset(
 # The owner pressed the button for this one: like an owner message it always gets a turn,
 # and like one it leaves the goal's wait and any open question as they are.
 _SERVER_OP_WAKEUP = "server_op_finished"
+# These report about something outside the goal's own steps and answer in its topic.
+_STANDALONE_WAKEUPS = frozenset({_SERVER_OP_WAKEUP, DETACHED_RUN_WAKEUP})
 # Requests that are finished once the command itself is applied.
 _DONE_IN_PLACE = frozenset(
     name.value for name in MEMORY_COMMANDS | {LeadCommandName.PROPOSE_SERVER_OP}
@@ -185,8 +190,10 @@ class ProjectLeadWorker:
         verifier: GoalVerification | None = None,
         job_runner: ResearchJobRunner | None = None,
         data_root: Path | None = None,
+        nodes: Sequence[ExecutionNode] = (),
     ) -> None:
         self._data_root = data_root
+        self._nodes = tuple(nodes)
         self._factory = session_factory
         self._owner = owner
         self._model = model
@@ -323,7 +330,7 @@ class ProjectLeadWorker:
                 "owner_message",
                 "owner_routing_answer",
                 "job_finished",
-                _SERVER_OP_WAKEUP,
+                *_STANDALONE_WAKEUPS,
                 *PLAN_EVENTS,
                 "planning_requested",
             }
@@ -392,8 +399,9 @@ class ProjectLeadWorker:
                     return None
             owner_event = item.payload.get("wakeup_kind") == "owner_message"
             job_event = item.payload.get("wakeup_kind") == "job_finished"
-            server_op_event = item.payload.get("wakeup_kind") == _SERVER_OP_WAKEUP
-            if job_event and goal.lifecycle == "paused":
+            standalone_event = item.payload.get("wakeup_kind") in _STANDALONE_WAKEUPS
+            detached_event = item.payload.get("wakeup_kind") == DETACHED_RUN_WAKEUP
+            if (job_event or detached_event) and goal.lifecycle == "paused":
                 await self._complete(uow.session, token)
                 return None
             if owner_event and goal.lifecycle in _TERMINAL_GOAL:
@@ -643,7 +651,7 @@ class ProjectLeadWorker:
                 goal.constraints.get("pending_amendment")
                 and not owner_event
                 and not job_event
-                and not server_op_event
+                and not standalone_event
             ):
                 if item.payload.get("wakeup_kind") == "plan_requested":
                     await publish_outcome(uow.session, goal, item.id, reason="amendment_pending")
@@ -653,7 +661,7 @@ class ProjectLeadWorker:
                 not owner_event
                 and not planning_event
                 and not job_event
-                and not server_op_event
+                and not standalone_event
                 and item.payload.get("wakeup_kind") != "owner_routing_answer"
                 and (
                     goal.lifecycle == "paused"
@@ -693,7 +701,7 @@ class ProjectLeadWorker:
                 and not owner_event
                 and not planning_event
                 and not job_event
-                and not server_op_event
+                and not standalone_event
             ):
                 from vuzol.leadership.persistence import has_owner_mandate
 
@@ -741,6 +749,7 @@ class ProjectLeadWorker:
             head = None if package is None else package.integration_head_commit
             from vuzol.discussion.domain import DomainError
             from vuzol.execution.git import GitError
+            from vuzol.leadership.detached_runs import runs_context
             from vuzol.leadership.jobs import list_jobs
             from vuzol.leadership.planning import source_commit
             from vuzol.leadership.server_ops import recent_server_ops
@@ -845,6 +854,7 @@ class ProjectLeadWorker:
                     "pending_amendment": goal.constraints.get("pending_amendment"),
                     "queued_amendment": goal.constraints.get("queued_amendment"),
                     "task_queue": await queue_view(uow.session, goal.project_id),
+                    "detached_runs": await runs_context(uow.session, goal.project_id, self._nodes),
                     **(
                         {"server_ops": await recent_server_ops(uow.session, goal.project_id)}
                         if goal.project_id == SERVER_OPS_PROJECT_ID
@@ -946,7 +956,7 @@ class ProjectLeadWorker:
                 )
             elif (
                 item is not None
-                and item.payload.get("wakeup_kind") == _SERVER_OP_WAKEUP
+                and item.payload.get("wakeup_kind") in _STANDALONE_WAKEUPS
                 and decision.reply.strip()
             ):
                 # No owner message to reply to: the answer goes to the goal's own topic.
@@ -1031,7 +1041,7 @@ class ProjectLeadWorker:
             item = await session.get(TransactionalOutbox, wakeup_id)
             kind = item.payload.get("wakeup_kind") if item is not None else None
             # Neither an unanswered result nor a refused command may replace the goal's wait.
-            owner_event = kind in {"owner_message", _SERVER_OP_WAKEUP}
+            owner_event = kind == "owner_message" or kind in _STANDALONE_WAKEUPS
             keep_wait = False
             if (
                 not commands
@@ -1058,7 +1068,7 @@ class ProjectLeadWorker:
                         .limit(1)
                     )
                     is not None
-                )
+                ) or await goal_has_active_run(session, goal_id)
         if not commands:
             if kind == _SERVER_OP_WAKEUP:
                 await self._close_done_in_place(project_id, goal_id, wakeup_id, claim=claim)
@@ -1661,6 +1671,7 @@ class ProjectLeadWorker:
             default_branches=self._default_branches,
             batch_executor=execute_batch,
             repository_paths=self._repository_paths,
+            nodes=self._nodes,
         )
 
     async def _release_outbox(self, token: OutboxLeaseToken) -> None:

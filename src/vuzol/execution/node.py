@@ -58,6 +58,7 @@ async def _docker(
     *args: str,
     stdin: bytes | None = None,
     timeout_seconds: int = STAGE_TIMEOUT_SECONDS,
+    with_stderr: bool = False,
 ) -> str:
     process = await asyncio.create_subprocess_exec(
         "docker",
@@ -66,7 +67,7 @@ async def _docker(
         *args,
         stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT if with_stderr else asyncio.subprocess.PIPE,
         env=_ENV,
     )
     try:
@@ -130,7 +131,14 @@ class NodeVolumes:
             arguments += ["--label", f"{key}={value}"]
         await _docker(self._node, *arguments, volume)
 
-    async def copy(self, source: Path, volume: str, image: str) -> str | None:
+    async def copy(
+        self,
+        source: Path,
+        volume: str,
+        image: str,
+        *,
+        timeout_seconds: int | None = None,
+    ) -> str | None:
         """Copy a local file or directory in; returns the subpath a file is mounted by."""
         read, pack, subpath = _packing(source)
         reader, writer = os.pipe()
@@ -173,7 +181,7 @@ class NodeVolumes:
             finally:
                 os.close(reader)
                 os.close(writer)
-            async with asyncio.timeout(STAGE_TIMEOUT_SECONDS):
+            async with asyncio.timeout(timeout_seconds or STAGE_TIMEOUT_SECONDS):
                 statuses = await asyncio.gather(packer.wait(), unpacker.wait())
         except BaseException as error:
 
@@ -201,6 +209,7 @@ class NodeVolumes:
         max_bytes: int,
         cancellation: CancellationContext,
         normalize_permissions: bool = False,
+        timeout_seconds: int | None = None,
     ) -> None:
         """Extract beside the source, then swap without an await between renames.
 
@@ -256,7 +265,7 @@ class NodeVolumes:
             )
             processes.append(unpacker)
             assert packer.stdout is not None and unpacker.stdin is not None
-            async with asyncio.timeout(COPY_BACK_TIMEOUT_SECONDS):
+            async with asyncio.timeout(timeout_seconds or COPY_BACK_TIMEOUT_SECONDS):
                 size = 0
                 while chunk := await packer.stdout.read(65536):
                     size += len(chunk)

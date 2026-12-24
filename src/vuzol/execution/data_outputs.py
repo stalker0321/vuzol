@@ -41,6 +41,16 @@ _SQLITE_MAGIC = b"SQLite format 3\0"
 _IGNORED_SUFFIXES = ("-shm", "-journal")
 
 
+def prepare_outputs_root(data_root: Path, project_id: str) -> Path:
+    """The project's /data/outputs on this host, created and writable for its sandboxes."""
+    outputs = data_root / project_id / "outputs"
+    outputs.mkdir(parents=True, exist_ok=True)
+    # The sandbox identity is unmapped on the host and the executor must not
+    # grant per-file ACLs here, so the leaf is open; its parent stays 0750.
+    outputs.chmod(0o777)
+    return outputs.resolve(strict=True)
+
+
 @dataclass(frozen=True, slots=True)
 class OutputFile:
     size: int

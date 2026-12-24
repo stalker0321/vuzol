@@ -13,6 +13,7 @@ from sqlalchemy import func, select, text, union_all
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vuzol.config.settings import HardLimits
+from vuzol.execution.detached_runs import recent_runs
 from vuzol.leadership.commands import LeadCommandName
 from vuzol.leadership.invocation_context import current_turn, invocation_current
 from vuzol.leadership.model import LeadModelUnavailable, LeadSnapshot
@@ -141,6 +142,7 @@ class SystemDiagnosticsArgs(_Object):
         "turns",
         "steps",
         "processes",
+        "detached_runs",
     ] = "overview"
     project_id: str | None = Field(default=None, max_length=100)
     limit: int = Field(default=15, ge=1, le=30)
@@ -173,9 +175,10 @@ class ToolBatch(_Object):
         "{name: git_inspect, args: {action: log|status|branches|diff|show, ref, path, "
         "limit: 1-50}}; diff compares ref with its parent. "
         "Project vuzol only: {name: read_system_diagnostics, args: {section: "
-        "overview|goals|tasks|inferences|outbox|limits|inbox|events|turns|steps|processes, "
+        "overview|goals|tasks|inferences|outbox|limits|inbox|events|turns|steps|processes|"
+        "detached_runs, "
         "project_id, limit: 1-30}}; project_id filters goals, tasks, inferences, events, "
-        "turns, steps and processes.",
+        "turns, steps, processes and detached_runs.",
     )
 
 
@@ -191,7 +194,7 @@ _TOOL_DESCRIPTIONS = {
     "git_inspect": "Read git log, status, branches, diff or show. diff compares ref with "
     "its parent.",
     "read_system_diagnostics": "Read Vuzol's own operational state. project_id filters "
-    "goals, tasks, inferences, events, turns, steps and processes.",
+    "goals, tasks, inferences, events, turns, steps, processes and detached_runs.",
 }
 
 
@@ -359,6 +362,8 @@ async def _system_diagnostics(session: AsyncSession, args: SystemDiagnosticsArgs
         value = {"steps": await _step_rows(session, args.limit, args.project_id)}
     elif args.section == "processes":
         value = {"processes": await _process_rows(session, args.limit, args.project_id)}
+    elif args.section == "detached_runs":
+        value = {"detached_runs": await _detached_run_rows(session, args.limit, args.project_id)}
     else:
         value = await _inbox_rows(session, args.limit)
     return {"section": args.section, **value}
@@ -697,6 +702,19 @@ async def _step_rows(
         }
         for row in result.all()
     ]
+
+
+async def _detached_run_rows(
+    session: AsyncSession, limit: int, project_id: str | None
+) -> list[dict[str, Any]]:
+    rows = await recent_runs(session, project_id, limit=limit)
+    for row in rows:
+        # What the program and its command line say may quote anything.
+        for key in ("note", "error"):
+            if key in row:
+                row[key] = row[key][:_PREVIEW_CHARS]
+        row["command"] = " ".join(row["command"])[:_PREVIEW_CHARS]
+    return rows
 
 
 async def _process_rows(

@@ -20,7 +20,7 @@ from telegram.ext import (
 )
 
 from vuzol.config import ScopedSecretResolver, Settings
-from vuzol.telegram import server_ops
+from vuzol.telegram import detached_runs, server_ops
 from vuzol.telegram.deploy import (
     CANCELLED_TEXT,
     QUEUED_TEXT,
@@ -125,6 +125,8 @@ def _callback_answer(result: IngressResult | None) -> tuple[str | None, bool]:
         "server_op_cancelled": server_ops.CANCELLED_TEXT,
         "server_op_decided": server_ops.DECIDED_TEXT,
         "server_op_unavailable": server_ops.UNAVAILABLE_TEXT,
+        "detached_run_stopping": detached_runs.STOPPING_TEXT,
+        "detached_run_ended": detached_runs.STOPPED_TEXT,
         "memory_undone": "Отменено",
         "memory_forgotten": "🗑 Забыл",
         "memory_already_undone": "Уже отменено",
@@ -715,6 +717,22 @@ def control_update(update: Update, bot_id: str) -> ControlUpdate | WorkPackageCo
             message_id=message_id,
             action_kind=action,
             server_op_id=server_op_id,
+        )
+    if parts[:3] == ["v3", "dr", "stop"] and len(parts) == 4:
+        try:
+            detached_run_id = uuid.UUID(hex=parts[3])
+        except ValueError:
+            return None
+        return ControlUpdate(
+            bot_id=bot_id,
+            update_id=update.update_id,
+            callback_query_id=query.id,
+            chat_id=query.message.chat.id,
+            user_id=user.id,
+            message_thread_id=message_thread_id,
+            message_id=message_id,
+            action_kind="detached_run_stop",
+            detached_run_id=detached_run_id,
         )
     if parts == ["v3", "st", "close"]:
         return ControlUpdate(

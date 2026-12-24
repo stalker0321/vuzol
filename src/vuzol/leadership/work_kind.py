@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
@@ -21,7 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.execution.data_outputs import step_receipt
-from vuzol.ops.server_ops import SERVER_OPS_PROJECT_ID
+from vuzol.ops.server_ops import can_propose_server_ops, server_op_in_scope
 from vuzol.storage.models import (
     DetachedRun,
     MaterializationLink,
@@ -92,11 +92,10 @@ async def task_work_kind(session: AsyncSession, task_id: uuid.UUID) -> WorkKind:
     )
 
 
-def available_work_kinds(project_id: str) -> tuple[WorkKind, ...]:
-    """Server operations exist only for the system project; elsewhere they cannot be proven."""
-    return tuple(
-        kind for kind in WorkKind if kind is not WorkKind.OPS or project_id == SERVER_OPS_PROJECT_ID
-    )
+def available_work_kinds(project_id: str, node_ids: Iterable[str] = ()) -> tuple[WorkKind, ...]:
+    """Without a server operation to propose, an ``ops`` item could never be proven."""
+    operable = can_propose_server_ops(project_id, node_ids)
+    return tuple(kind for kind in WorkKind if kind is not WorkKind.OPS or operable)
 
 
 def card_label(kind: WorkKind) -> str | None:
@@ -189,7 +188,13 @@ def assess_proof(
 
 def _assess_ops(server_ops: Sequence[ServerOpRequest]) -> WorkProof:
     finished = sorted(
-        (op for op in server_ops if op.state in {"succeeded", "failed"} and op.finished_at),
+        (
+            op
+            for op in server_ops
+            if op.state in {"succeeded", "failed"}
+            and op.finished_at
+            and server_op_in_scope(op.project_id, op.op_id)
+        ),
         key=lambda op: op.finished_at or datetime.min.replace(tzinfo=UTC),
         reverse=True,
     )

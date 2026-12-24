@@ -127,7 +127,10 @@ class TelegramControlService:
                 )
                 if not topic.enabled or not is_server_ops_topic(topic):
                     raise TelegramPolicyError("outside_scope")
-                return await apply_server_op_control(self._session_factory, update)
+                assert topic.project_id is not None
+                return await apply_server_op_control(
+                    self._session_factory, update, project_id=topic.project_id
+                )
             if update.action_kind in {
                 "detached_run_stop",
                 "compute_job_go",

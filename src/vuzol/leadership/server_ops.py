@@ -1,4 +1,4 @@
-"""Server operations the ``vuzol`` lead proposes; the owner's button decides each one."""
+"""Server operations a project lead proposes; the owner's button decides each one."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from vuzol.discussion.domain import DomainError
 from vuzol.leadership.persistence import ManagedGoal
 from vuzol.leadership.wakeups import enqueue_goal_wakeup
-from vuzol.ops.server_ops import SERVER_OPS_PROJECT_ID, ServerOpError, validate_server_op
+from vuzol.ops.server_ops import ServerOpError, server_op_in_scope, validate_server_op
 from vuzol.storage.models import ServerOpRequest
 from vuzol.storage.unit_of_work import UnitOfWork
 
@@ -28,15 +28,15 @@ async def propose_server_op(
 
     session = uow.session
     assert session is not None
-    # The policy already refuses other projects; the row must never exist for them.
-    if goal.project_id != SERVER_OPS_PROJECT_ID:
-        raise DomainError("system_project_only")
     if set(payload) - {"op_id", "params", "reason"}:
         raise DomainError("server_op_params_invalid")
     try:
         operation = validate_server_op(payload.get("op_id"), payload.get("params", {}))
     except ServerOpError as error:
         raise DomainError(error.code) from error
+    # An operation on the Vuzol server itself must never get a row for another project.
+    if not server_op_in_scope(goal.project_id, operation.op_id):
+        raise DomainError("system_project_only")
     raw_reason = payload.get("reason")
     reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
     if not reason or len(reason) > REASON_LIMIT:
@@ -148,14 +148,31 @@ async def recent_server_ops(session: AsyncSession, project_id: str) -> list[dict
         .order_by(ServerOpRequest.created_at.desc())
         .limit(_RECENT)
     )
-    return [
-        {
-            "id": str(row.id),
-            "op_id": row.op_id,
-            "params": row.params,
-            "state": row.state,
-            "created_at": row.created_at.isoformat(),
-            **({"output": row.output[-_OUTPUT_CHARS:]} if row.output else {}),
-        }
-        for row in rows
-    ]
+    return [_op_view(row) for row in rows]
+
+
+async def latest_node_ops(session: AsyncSession, project_id: str) -> dict[str, dict[str, Any]]:
+    """The project's last finished operation on each connected node."""
+    node = ServerOpRequest.params["node"].astext
+    rows = await session.scalars(
+        select(ServerOpRequest)
+        .where(
+            ServerOpRequest.project_id == project_id,
+            ServerOpRequest.finished_at.is_not(None),
+            node.is_not(None),
+        )
+        .distinct(node)
+        .order_by(node, ServerOpRequest.finished_at.desc())
+    )
+    return {row.params["node"]: _op_view(row) for row in rows}
+
+
+def _op_view(row: ServerOpRequest) -> dict[str, Any]:
+    return {
+        "id": str(row.id),
+        "op_id": row.op_id,
+        "params": row.params,
+        "state": row.state,
+        "created_at": row.created_at.isoformat(),
+        **({"output": row.output[-_OUTPUT_CHARS:]} if row.output else {}),
+    }

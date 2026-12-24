@@ -35,6 +35,7 @@ COMMON = {
     "read_result",
     "recall",
     "read_job",
+    "read_node_inventory",
     "list_files",
     "read_file",
     "search_code",

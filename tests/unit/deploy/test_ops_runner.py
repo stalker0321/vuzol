@@ -1,4 +1,5 @@
 """The host runner of approved server operations, run for real against stub commands."""
+# ruff: noqa: RUF001
 
 import json
 import os
@@ -29,15 +30,35 @@ if [ "$name" = docker ] && [ "$1" = exec ]; then
   exit 0
 fi
 printf '%s\n' "$name $*" >>"$STUBS/calls"
+if [ "$name" = sudo ]; then shift; exec "$@"; fi
+if [ "$name" = ssh ]; then
+  # The node: runs the command string the way sshd does, against the same stubs.
+  for command in "$@"; do :; done
+  [ -f "$STUBS/no-route" ] && { echo "connect: No route to host" >&2; exit 255; }
+  exec sh -c "$command"
+fi
 [ -f "$STUBS/fail-$name" ] && { echo "$name broke <&> badly"; exit 3; }
 case "$name $*" in
   "docker inspect"*) cat "$STUBS/inspect" 2>/dev/null || echo "running 0" ;;
   *" version "*) echo 29.3.0 ;;
   "vuzol-compose ps -a -q"*) echo abc123 ;;
+  "wg show"*) cat "$STUBS/wg-output" 2>/dev/null || echo "interface: wg0" ;;
+  "systemctl show"*LoadState" --value") cat "$STUBS/load" 2>/dev/null || echo loaded ;;
+  "systemctl show"*NRestarts" --value")
+    [ -f "$STUBS/crash-loop" ] && { wc -l <"$STUBS/calls"; exit 0; }
+    echo 0
+    ;;
+  "systemctl is-active"*) echo active ;;
   "systemctl list-units"*) echo "vuzol-node-tunnel@gcp.service loaded active running Tunnel" ;;
   *) echo "$name output" ;;
 esac
 """
+
+
+_COMMANDS = (
+    *("docker", "systemctl", "journalctl", "apt-get", "df", "du", "vuzol-compose"),
+    *("ssh", "sudo", "wg", "wg-quick", "ufw", "ss", "ip", "uptime", "free"),
+)
 
 
 class Host:
@@ -48,12 +69,18 @@ class Host:
         nodes = root / "nodes"
         for directory in (self.stubs, self.queue, nodes, root / "releases"):
             directory.mkdir()
-        for name in ("docker", "systemctl", "journalctl", "apt-get", "df", "du", "vuzol-compose"):
+        for name in _COMMANDS:
             stub = self.stubs / name
             stub.write_text(_STUB)
             stub.chmod(0o755)
         for node in ("gcp", "vps-ua"):
-            (nodes / f"{node}.env").write_text(f"VUZOL_NODE_LOCAL_SOCKET=/sock/{node}.sock\n")
+            (nodes / f"{node}.env").write_text(
+                f"VUZOL_NODE_SSH=tunnel@{node}.test\n"
+                f"VUZOL_NODE_LOCAL_SOCKET=/sock/{node}.sock\n"
+                f"VUZOL_NODE_OPS_SSH=ops@{node}.test\n"
+            )
+        (root / "node-ops").mkdir()
+        (root / "node-ops/id_ed25519").write_text("key\n")
         self.claim("claimed")
 
     def claim(self, answer: str) -> None:
@@ -78,6 +105,7 @@ class Host:
                 "VUZOL_OPS_QUEUE_DIR": str(self.queue),
                 "VUZOL_DEPLOY_LOCK": str(self.root / "lock"),
                 "VUZOL_NODES_DIR": str(self.root / "nodes"),
+                "VUZOL_NODE_OPS_DIR": str(self.root / "node-ops"),
                 "VUZOL_RELEASES_DIR": str(self.root / "releases"),
                 "VUZOL_COMPOSE": str(self.stubs / "vuzol-compose"),
                 "VUZOL_OPS_SETTLE_SECONDS": "0",
@@ -136,6 +164,42 @@ def host(tmp_path: Path) -> Host:
             ["systemctl restart vuzol-node-tunnel@vps-ua.service"],
         ),
         ("restart_compose_service", {"service": "personal"}, ["vuzol-compose restart personal"]),
+        (
+            "remote_node_status",
+            {"node": "gcp"},
+            ["ssh ", "uptime", "free -h", "df -h -l", "docker ps"],
+        ),
+        (
+            "remote_service_status",
+            {"node": "vps-ua", "service": "tailscaled"},
+            ["ssh ", "systemctl show tailscaled "],
+        ),
+        (
+            "remote_disk_cleanup",
+            {"node": "vps-ua"},
+            [
+                "ssh ",
+                "docker image prune -f",
+                "docker builder prune -f --max-used-space 500mb",
+                "journalctl --vacuum-size=100M",
+                "apt-get clean",
+            ],
+        ),
+        (
+            "remote_wireguard_status",
+            {"node": "vps-ua"},
+            ["ssh ", "wg show", "ip -4 addr show wg0", "ufw status"],
+        ),
+        (
+            "remote_firewall_preview",
+            {"node": "gcp"},
+            ["ssh ", "ss -H -tulnp", "ufw status verbose"],
+        ),
+        (
+            "remote_restart_service",
+            {"node": "vps-ua", "service": "wg-quick@wg0"},
+            ["wg-quick strip wg0", "systemctl restart wg-quick@wg0"],
+        ),
     ],
 )
 def test_approved_operation_runs_once_and_reports(
@@ -172,6 +236,13 @@ def test_restart_touches_only_the_named_target(host: Host) -> None:
         ("restart_tunnel", {"node": "vuzol-main"}),
         ("restart_tunnel", {"service": "personal"}),
         ("restart_compose_service", {"service": "postgres"}),
+        ("restart_tunnel", {"node": "gcp", "service": "personal"}),
+        ("remote_node_status", {}),
+        ("remote_node_status", {"node": "local"}),
+        ("remote_restart_service", {"node": "gcp"}),
+        ("remote_restart_service", {"node": "vps-ua", "service": "tailscaled"}),
+        ("remote_restart_service", {"node": "vps-ua", "service": "ssh"}),
+        ("remote_service_status", {"node": "vps-ua", "service": "postgres"}),
     ],
 )
 def test_host_refuses_what_its_own_allowlist_lacks(
@@ -190,7 +261,10 @@ def test_host_refuses_what_its_own_allowlist_lacks(
         ("restart_tunnel", {"node": "gcp; touch pwned"}),
         ("restart_tunnel", {"node": "$(touch pwned)"}),
         ("restart_tunnel", {"node": "gcp\n"}),
-        ("restart_tunnel", {"node": "gcp", "service": "personal"}),
+        ("remote_restart_service", {"node": "gcp", "service": "docker", "x": "y"}),
+        ("remote_restart_service", {"node": "gcp", "service": "docker; touch pwned"}),
+        ("remote_restart_service", {"node": "gcp", "service": "docker node=vps-ua"}),
+        ("remote_node_status", {"node": "-oProxyCommand=touch pwned"}),
         ("restart_tunnel", {"node": ["gcp"]}),
         ("restart_tunnel", ["gcp"]),
         (["disk_status"], {}),
@@ -312,3 +386,139 @@ def test_script_never_evaluates_request_text() -> None:
     code = [line for line in script.splitlines() if not line.lstrip().startswith("#")]
     assert not any("eval " in line or "sh -c" in line for line in code)
     assert "docker system prune" not in script and "volume" not in script
+
+
+# --- operations on a node -------------------------------------------------------------
+
+
+def test_node_commands_go_only_to_the_named_node_with_the_operations_key(host: Host) -> None:
+    host.request("remote_restart_service", {"node": "vps-ua", "service": "docker"})
+    host.run()
+    assert host.finished is not None and host.finished["state"] == "succeeded"
+    sessions = [line for line in host.calls if line.startswith("ssh ")]
+    # The restart, then two equal probes over connections of their own.
+    assert [line.rpartition("-- ")[2] for line in sessions] == [
+        "restart docker",
+        "probe docker",
+        "probe docker",
+    ]
+    for line in sessions:
+        assert " ops@vps-ua.test sudo -n sh -s -- " in line
+        assert f"-i {host.root}/node-ops/id_ed25519 " in line
+        assert "-F /dev/null " in line and "StrictHostKeyChecking=yes" in line
+    assert [line for line in host.calls if line.startswith("systemctl restart")] == [
+        "systemctl restart docker"
+    ]
+
+
+def test_root_login_needs_no_sudo(host: Host) -> None:
+    (host.root / "nodes/gcp.env").write_text("VUZOL_NODE_OPS_SSH=root@gcp.test\n")
+    host.request("remote_node_status", {"node": "gcp"})
+    host.run()
+    assert host.finished is not None and host.finished["state"] == "succeeded"
+    assert not any(line.startswith("sudo") for line in host.calls)
+
+
+@pytest.mark.parametrize(
+    "case", ["no_target", "no_key", "-oProxyCommand=id@gcp", "ops@gcp.test;id", "ops@-x"]
+)
+def test_node_without_usable_access_is_never_contacted(host: Host, case: str) -> None:
+    if case == "no_key":
+        (host.root / "node-ops/id_ed25519").unlink()
+    else:
+        # The tunnel's own login only forwards a socket and is no substitute.
+        line = "VUZOL_NODE_SSH=t@gcp\n" if case == "no_target" else f"VUZOL_NODE_OPS_SSH={case}\n"
+        (host.root / "nodes/gcp.env").write_text(line)
+    host.request("remote_node_status", {"node": "gcp"})
+    host.run()
+    assert host.calls == []
+    assert host.finished is not None and host.finished["state"] == "failed"
+    assert (
+        "VUZOL_NODE_OPS_SSH" in host.finished["output"] or "не настроен" in host.finished["output"]
+    )
+
+
+def test_unreachable_node_is_a_failure(host: Host) -> None:
+    host.mark("no-route")
+    host.request("remote_restart_service", {"node": "gcp", "service": "docker"})
+    host.run()
+    assert host.finished is not None and host.finished["state"] == "failed"
+    assert "Нет связи с узлом gcp" in host.finished["output"]
+    assert not any(line.startswith("systemctl") for line in host.calls)
+
+
+def test_broken_or_missing_service_is_not_restarted(host: Host) -> None:
+    host.mark("fail-wg-quick")
+    host.request("remote_restart_service", {"node": "vps-ua", "service": "wg-quick@wg0"})
+    host.run()
+    assert host.finished is not None and host.finished["state"] == "failed"
+    assert "не прошли проверку" in host.finished["output"]
+    # What the check printed may hold the private key.
+    assert "broke" not in host.finished["output"]
+
+    (host.stubs / "load").write_text("not-found\n")
+    host.request("remote_restart_service", {"node": "gcp", "service": "microsocks-tailscale"})
+    host.run()
+    assert host.finished["state"] == "failed"
+    assert not any("systemctl restart" in line for line in host.calls)
+
+
+def test_node_service_that_restarts_in_circles_is_a_failure(host: Host) -> None:
+    host.mark("crash-loop")
+    host.request("remote_restart_service", {"node": "gcp", "service": "microsocks-tailscale"})
+    host.run()
+    assert host.finished is not None and host.finished["state"] == "failed"
+    assert "не работает устойчиво" in host.finished["output"]
+
+
+def test_cleanup_goes_on_where_the_node_has_no_system_docker(host: Host) -> None:
+    host.mark("fail-docker")
+    host.request("remote_disk_cleanup", {"node": "vps-ua"})
+    host.run()
+    assert host.finished is not None and host.finished["state"] == "succeeded"
+    assert "шаг пропущен" in host.finished["output"]
+    assert "apt-get clean" in host.calls and "docker image prune -f" not in host.calls
+
+
+def test_keys_and_tokens_never_leave_the_runner(host: Host) -> None:
+    public, private, shared, stray = (letter * 42 + "A=" for letter in "PKSX")
+    secrets = {
+        private,
+        shared,
+        stray,
+        "hunter2hunter2",
+        "ghp_" + "a" * 36,
+        "123456789:" + "b" * 35,
+        "MIIEsecretbody",
+    }
+    (host.stubs / "wg-output").write_text(
+        f"interface: wg0\n  public key: {public}\n  private key: {private}\n\n"
+        f"peer: {public}\n  preshared key: {shared}\n  PrivateKey = {private}\n"
+        f"  allowed ips: 10.8.0.2/32\n{stray}\npassword=hunter2hunter2\n"
+        f"ghp_{'a' * 36}\nhttps://user:hunter2hunter2@host/\n123456789:{'b' * 35}\n"
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nMIIEsecretbody\n-----END OPENSSH PRIVATE KEY-----\n"
+    )
+    host.request("remote_wireguard_status", {"node": "vps-ua"})
+    host.run()
+    assert host.finished is not None and host.finished["state"] == "succeeded"
+    for field in ("output", "html"):
+        assert not [secret for secret in secrets if secret in host.finished[field]]
+        # Peers stay distinguishable, and the rest stays readable.
+        assert f"peer: {'P' * 8}…" in host.finished[field] and public not in host.finished[field]
+        assert "allowed ips: 10.8.0.2/32" in host.finished[field]
+
+
+def test_a_secret_cut_by_the_size_limit_does_not_lose_its_label(host: Host) -> None:
+    # The 64 KiB tail begins inside the password.
+    tail = "\n" * 63000 + "end\n"
+    head = "password=" + "Z" * 4000
+    (host.stubs / "wg-output").write_text(f"{head}\n{tail}")
+    host.request("remote_wireguard_status", {"node": "vps-ua"})
+    host.run()
+    assert host.finished is not None and host.finished["state"] == "succeeded"
+    assert "end" in host.finished["output"] and "ZZZZ" not in host.finished["output"]
+
+
+def test_other_projects_reach_only_remote_operations_in_the_claim() -> None:
+    script = RUNNER.read_text()
+    assert "AND (project_id = 'vuzol' OR starts_with(op_id, 'remote_'))" in script

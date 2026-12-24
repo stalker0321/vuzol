@@ -268,6 +268,7 @@ async def test_snapshot_budget_matches_lifetime_ledger(ledger, monkeypatch):
     monkeypatch.setattr("vuzol.leadership.detached_runs.runs_context", AsyncMock(return_value={}))
     monkeypatch.setattr("vuzol.leadership.task_queue.queue_view", AsyncMock(return_value=[]))
     monkeypatch.setattr("vuzol.leadership.tasks.task_context", AsyncMock(return_value={}))
+    monkeypatch.setattr("vuzol.leadership.server_ops.recent_server_ops", AsyncMock(return_value=[]))
     worker = ProjectLeadWorker(
         ledger.factory, owner="owner", model=AsyncMock(), enabled=lambda: True
     )

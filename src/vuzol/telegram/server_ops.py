@@ -1,4 +1,4 @@
-"""Confirmation card and buttons of one server operation the ``vuzol`` lead proposed."""
+"""Confirmation card and buttons of one server operation a project lead proposed."""
 
 import asyncio
 import hashlib
@@ -9,11 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vuzol.config.models import TopicConfig, TopicKind
 from vuzol.ops.server_ops import (
-    SERVER_OPS_PROJECT_ID,
     ApprovedServerOp,
+    OpRisk,
     ServerOp,
     ServerOpError,
     enqueue_approved_op,
+    server_op_in_scope,
     validate_server_op,
 )
 from vuzol.storage.models import ServerOpRequest
@@ -30,15 +31,24 @@ UNAVAILABLE_TEXT = "Очередь операций недоступна: про
 _Buttons = tuple[tuple[tuple[str, str], ...], ...]
 
 
+_RISK_LABELS: dict[OpRisk, str] = {
+    "read_only": "👁 только чтение",
+    "mutating": "⚠️ меняет состояние сервера",
+}
+
+
 def is_server_ops_topic(topic: TopicConfig) -> bool:
-    return topic.kind is TopicKind.PROJECT and topic.project_id == SERVER_OPS_PROJECT_ID
+    return topic.kind is TopicKind.PROJECT and topic.project_id is not None
 
 
 def proposal_html(operation: ServerOp, reason: str) -> str:
-    # The summary comes from the catalog; only the reason is the model's own text.
+    # Everything but the reason comes from the catalog; the reason is the model's own text.
     return (
         f"🛠 <b>{telegram_html(operation.title)}</b>\n\n"
-        f"<b>Что будет сделано:</b> {telegram_html(operation.summary)}\n\n"
+        f"<b>Что будет сделано:</b> {telegram_html(operation.preview)}\n\n"
+        f"<b>Риск:</b> {_RISK_LABELS[operation.risk]}\n"
+        f"<b>Проверка:</b> {telegram_html(operation.verification_probe)}\n"
+        f"<b>Откат:</b> {telegram_html(operation.rollback_hint)}\n\n"
         f"<b>Зачем, по словам лида:</b> {telegram_html(reason)}"
     )
 
@@ -92,9 +102,12 @@ async def enqueue_proposal_card(
 
 
 async def apply_server_op_control(
-    session_factory: async_sessionmaker[AsyncSession], update: ControlUpdate
+    session_factory: async_sessionmaker[AsyncSession], update: ControlUpdate, *, project_id: str
 ) -> IngressResult:
-    """Approve or cancel one proposal. The caller has authorized the user and the topic."""
+    """Approve or cancel one proposal of the topic's project.
+
+    The caller has authorized the user and the topic.
+    """
 
     async with UnitOfWork(session_factory) as uow:
         assert uow.session is not None
@@ -106,7 +119,7 @@ async def apply_server_op_control(
         )
         if not created:
             return IngressResult(status=IngressStatus.DUPLICATE)
-        result = await _decide(uow, update)
+        result = await _decide(uow, update, project_id)
         await uow.inbox.mark_processed(
             inbox_id, entity_type="server_op_request", entity_id=update.server_op_id
         )
@@ -117,13 +130,14 @@ async def apply_server_op_control(
     return result
 
 
-async def _decide(uow: UnitOfWork, update: ControlUpdate) -> IngressResult:
+async def _decide(uow: UnitOfWork, update: ControlUpdate, project_id: str) -> IngressResult:
     assert uow.session is not None
     # The row lock serializes two presses: the second one sees the first decision.
     request = await uow.session.get(ServerOpRequest, update.server_op_id, with_for_update=True)
     if (
         request is None
-        or request.project_id != SERVER_OPS_PROJECT_ID
+        or request.project_id != project_id
+        or not server_op_in_scope(project_id, request.op_id)
         or (request.chat_id, request.thread_id) != (update.chat_id, update.message_thread_id)
         or request.owner_user_id != update.user_id
     ):

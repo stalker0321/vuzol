@@ -27,7 +27,8 @@ they live in Docker, and the restarted executor picks them up again.
 
 ## Server operations from Telegram
 
-The `vuzol` lead can only propose an operation from the allowlist in `vuzol.ops.server_ops`.
+A project lead can only propose an operation from the allowlist in `vuzol.ops.server_ops`:
+the `vuzol` lead all of them, every other lead only the `remote_*` ones, which run on a node.
 When the owner presses «Выполнить», ingress marks the `server_op_requests` row approved and
 writes `/var/lib/vuzol/ops/<id>.json` (`0700`, mounted into ingress alone).
 `vuzol-ops-runner.timer` runs `vuzol-ops-runner.sh` as root every 15 seconds. It has its own
@@ -37,6 +38,29 @@ operation cut off midway is reported as failed and never repeated. Storing the r
 wakes the project lead (`server_op_finished`), which reads the output and may propose the next
 operation; that one needs its own button press. To add an operation or a
 target, change both allowlists; a test compares them. Logs: `journalctl -u vuzol-ops-runner`.
+
+The project's scope is checked when the operation is proposed, when the button is pressed and
+again in the runner's claim. Keys and tokens are hidden before a result is stored or sent.
+
+### Access for operations on a node
+
+The tunnel key of a node only forwards its Docker socket, so `remote_*` operations need an
+access of their own. Until it exists they end with «Доступ для операций на узле … не настроен».
+Once per node, as root on this host:
+
+```console
+ssh-keygen -t ed25519 -N '' -C vuzol-node-ops -f /etc/vuzol/node-ops/id_ed25519   # first node only
+ssh-keyscan -t ed25519 <host> >> /etc/vuzol/node-ops/known_hosts                 # compare the fingerprint
+echo 'VUZOL_NODE_OPS_SSH=root@<host>' >> /etc/vuzol/nodes/<id>.env
+```
+
+On the node, add the public key to that user's `authorized_keys` with
+`restrict,from="<address of this host>"` in front. A user other than root needs passwordless
+`sudo`. This key can run anything on the node, so it stays in the `0700` directory that only
+root reads; no container and no other service gets it. The runner sends a fixed script and never
+text from a request. A restart checks the service's configuration first, does not touch
+`tailscaled` or `ufw`, and counts as done only after two equal healthy answers over new
+connections.
 
 ## Rules
 

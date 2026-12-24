@@ -260,7 +260,7 @@ class ProjectTaskQueueItem(IdentityMixin, Base):
 
 
 class ServerOpRequest(IdentityMixin, Base):
-    """An allowlisted server operation the system project's lead asked the owner to run."""
+    """An allowlisted server operation a project lead asked the owner to run."""
 
     __tablename__ = "server_op_requests"
     __table_args__ = (

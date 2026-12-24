@@ -14,6 +14,7 @@ from typing import Any, cast
 from sqlalchemy import ColumnElement, and_, func, literal, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from vuzol.config.registries import ProfileRegistry
 from vuzol.config.settings import ComputeSettings, ExecutionNode
 from vuzol.execution.detached_runs import WAKEUP_KIND as DETACHED_RUN_WAKEUP
 from vuzol.execution.detached_runs import goal_has_active_run
@@ -42,6 +43,7 @@ from vuzol.leadership.model import (
     freeze_decision,
     normalize_usage,
 )
+from vuzol.leadership.node_inventory import INVENTORY_KEY, node_inventory
 from vuzol.leadership.persistence import (
     POLICY_REVISION,
     GoalDelegation,
@@ -60,7 +62,6 @@ from vuzol.leadership.wakeups import (
     enqueue_goal_wakeup,
 )
 from vuzol.leadership.watchdog import watch_waiting_goal
-from vuzol.ops.server_ops import SERVER_OPS_PROJECT_ID
 from vuzol.providers.budgets import goal_cost_totals
 from vuzol.providers.quota_cooldown import DEFAULT_QUOTA_COOLDOWN, known_quota_reset
 from vuzol.storage.errors import LeaseLost
@@ -194,7 +195,9 @@ class ProjectLeadWorker:
         data_root: Path | None = None,
         nodes: Sequence[ExecutionNode] = (),
         compute: ComputeSettings | None = None,
+        profiles: ProfileRegistry | None = None,
     ) -> None:
+        self._profiles = profiles
         self._data_root = data_root
         self._nodes = tuple(nodes)
         self._compute = compute
@@ -740,6 +743,10 @@ class ProjectLeadWorker:
     async def _snapshot(
         self, goal_id: uuid.UUID, *, wakeup_id: uuid.UUID | None = None
     ) -> LeadSnapshot:
+        # Before the transaction: a dead tunnel takes seconds to answer.
+        inventory = await node_inventory(
+            self._nodes, self._profiles.items() if self._profiles is not None else ()
+        )
         async with UnitOfWork(self._factory) as uow:
             assert uow.session is not None
             goal = await uow.session.get(ManagedGoal, goal_id)
@@ -861,11 +868,8 @@ class ProjectLeadWorker:
                     "detached_runs": await runs_context(
                         uow.session, goal.project_id, self._nodes, self._compute
                     ),
-                    **(
-                        {"server_ops": await recent_server_ops(uow.session, goal.project_id)}
-                        if goal.project_id == SERVER_OPS_PROJECT_ID
-                        else {}
-                    ),
+                    INVENTORY_KEY: inventory,
+                    "server_ops": await recent_server_ops(uow.session, goal.project_id),
                     **(
                         {
                             _SERVER_OP_WAKEUP: {

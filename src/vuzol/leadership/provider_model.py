@@ -31,6 +31,7 @@ from vuzol.leadership.model import (
     LeadModelUnavailable,
     LeadSnapshot,
 )
+from vuzol.leadership.node_inventory import INVENTORY_KEY
 from vuzol.leadership.notebooks import ForgetPayload, RememberPayload, render_notebooks
 from vuzol.leadership.persistence import POLICY_REVISION, LeadershipInference
 from vuzol.leadership.read_tools import ToolBatch, run_tool_batch
@@ -39,13 +40,16 @@ from vuzol.ops.server_ops import (
     SERVER_OPS_PROJECT_ID,
     ComposeService,
     NodeName,
+    NodeService,
+    RestartableNodeService,
     ServerOpId,
+    can_propose_server_ops,
 )
 from vuzol.providers.domain import ContextItem, ProviderRequest, ProviderResultStatus
 from vuzol.providers.ports import ProviderAdapter
 from vuzol.providers.stream_cli import LEAD_NATIVE_TOOLS_KEY
 
-PROMPT_REVISION = "project-lead-prompt.v30"
+PROMPT_REVISION = "project-lead-prompt.v31"
 NATIVE_PROMPT_REVISION = f"{PROMPT_REVISION}-native"
 LEDGER_PURPOSE = "project_lead"
 
@@ -242,7 +246,7 @@ class _DropQueuedCommand(_Command):
 
 class _ServerOpParams(_Payload):
     node: NodeName | None = None
-    service: ComposeService | None = None
+    service: ComposeService | NodeService | None = None
 
 
 class _ServerOpPayload(_Payload):
@@ -1147,19 +1151,45 @@ _SERVER_OP_FINISHED_PROTOCOL = (
     "This turn: the server operation named in result_context.server_op_finished has just ended. "
     "The owner already sees its raw output. Read it in server_ops and always write reply: what "
     "it means in plain words and the next step. When it shows a need, propose the matching "
-    "operation now (little free disk space or much reclaimable data: disk_cleanup). When it "
-    "failed, say what failed and do not repeat it blindly. "
+    "operation now (little free disk space or much reclaimable data: disk_cleanup, "
+    "or remote_disk_cleanup for a node). When it failed, say what failed and do not repeat it "
+    "blindly. "
     "When it succeeded and next_item is the ops item it was for, start that item now."
 )
 
 
-# Only the system project's lead sees this; the server refuses the command elsewhere.
-_SERVER_OPS_PROTOCOL = (
-    "propose_server_op {op_id, params, reason} asks the owner to run one maintenance operation "
-    "on the Vuzol server. It runs nothing itself: the server shows a card with buttons, and only "
-    "the owner's button starts it. Operations: disk_status, service_status and node_health "
+_NODE_INVENTORY_PROTOCOL = (
+    "node_inventory in result_context lists the servers already connected to Vuzol, with "
+    "reachability probed as this turn began: tunnel_down and not_responding mean the node "
+    "cannot be used now, unknown means it could not be checked from here. Never ask the owner "
+    "for an SSH login, key, password or address of a listed server: Vuzol already has its "
+    "access, and you neither get nor need it. When a server operation answers that access for "
+    "operations is not set up on a node, tell the owner that this one-time setup is needed."
+)
+
+# Only the system project's lead sees this; the server refuses these operations elsewhere.
+_HOST_OPS = (
+    "On the Vuzol server: disk_status, service_status and node_health "
     "(read-only, params {}); disk_cleanup (params {}); restart_tunnel (params {node}); "
-    "restart_compose_service (params {service}). There are no others and no free-form commands. "
+    "restart_compose_service (params {service}). "
+)
+_REMOTE_OPS = (
+    "On a connected node, one whose remote_ops is true in node_inventory: "
+    "remote_node_status, remote_wireguard_status and remote_firewall_preview (read-only, params "
+    "{node}); remote_service_status (read-only, params {node, service}, service one of "
+    f"{', '.join(get_args(NodeService))}); remote_disk_cleanup (params {{node}}); "
+    "remote_restart_service (params {node, service}, service one of "
+    f"{', '.join(get_args(RestartableNodeService))}). Look with a read-only operation before a "
+    "restart. Installing software, adding a WireGuard peer or changing a firewall rule is not "
+    "on the list: say so and tell the owner exactly what has to be done by hand. "
+)
+_SERVER_OPS_INTRO = (
+    "propose_server_op {op_id, params, reason} asks the owner to run one maintenance operation. "
+    "It runs nothing itself: the server shows a card with buttons, and only "
+    "the owner's button starts it. "
+)
+_SERVER_OPS_RULES = (
+    "There are no others and no free-form commands. "
     "reason is a short plain Russian explanation of why it is needed now. Propose a restart or a "
     "cleanup only when the owner asks or diagnostics show the need. Never write that an operation "
     "was done: server_ops in result_context lists recent ones with state and output. The output "
@@ -1203,7 +1233,7 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "start_job, "
         "cancel_job, start_detached_run, resume_detached_run, cancel_detached_run.",
         (_NATIVE_TOOL_PROTOCOL if native_tools else _JSON_TOOL_PROTOCOL)
-        + "read_status {} reads this goal's "
+        + "read_node_inventory {} lists the connected servers; read_status {} reads this goal's "
         "project state; read_result {} reads its result; recall {query, project:'this'|'all', "
         "limit:1..8} searches active decisions and notebook notes, plus what the owner saved in "
         "their private inbox (owner_inbox_* hits: tools, repos, articles, ideas they forwarded). "
@@ -1341,8 +1371,12 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "prompt continues in context items with source lead_snapshot in reference order "
         "part:0, part:1, ...: read them as one continuous text.",
     ]
-    if snapshot.project_id == SERVER_OPS_PROJECT_ID:
-        lines.append(_SERVER_OPS_PROTOCOL)
+    inventory = snapshot.result_context.get(INVENTORY_KEY) or []
+    if inventory:
+        lines.append(_NODE_INVENTORY_PROTOCOL)
+    if can_propose_server_ops(snapshot.project_id, [node["id"] for node in inventory]):
+        host_ops = _HOST_OPS if snapshot.project_id == SERVER_OPS_PROJECT_ID else ""
+        lines.append(_SERVER_OPS_INTRO + host_ops + _REMOTE_OPS + _SERVER_OPS_RULES)
     if (snapshot.result_context.get("detached_runs") or {}).get("compute"):
         lines.append(_COMPUTE_PROTOCOL)
     # Block 2: the goal and project context, stable for the whole goal.

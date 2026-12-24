@@ -2,8 +2,10 @@
 # Host side of the server operations the owner approves in Telegram, run by
 # vuzol-ops-runner.timer as root.
 #
-# A request names an operation and at most one allowlisted target. The commands are the
-# ones written below: nothing from a request is ever evaluated or used as a command.
+# A request names an operation and its allowlisted targets. The commands are the ones
+# written below: nothing from a request is ever evaluated or used as a command.
+# The remote_* operations send the script below to a node over SSH, with a key that only
+# root can read; the executor's tunnel key only forwards a socket and cannot run commands.
 # A request runs only when both its file (written by the ingress container) and its
 # database row (state "approved") agree, and it runs at most once.
 set -eu
@@ -12,6 +14,7 @@ QUEUE=${VUZOL_OPS_QUEUE_DIR:-/var/lib/vuzol/ops}
 LOCK=${VUZOL_DEPLOY_LOCK:-/run/vuzol-deploy.lock}
 NODES_DIR=${VUZOL_NODES_DIR:-/etc/vuzol/nodes}
 RELEASES=${VUZOL_RELEASES_DIR:-/opt/vuzol/releases}
+NODE_OPS_DIR=${VUZOL_NODE_OPS_DIR:-/etc/vuzol/node-ops}
 COMPOSE=${VUZOL_COMPOSE:-/usr/local/bin/vuzol-compose}
 SETTLE=${VUZOL_OPS_SETTLE_SECONDS:-10}
 
@@ -26,7 +29,7 @@ flock -n 9 || exit 0
 
 [ -d "$QUEUE" ] || exit 0
 
-# Prints "<id> <operation> [<param>=<value>]" per request, oldest first. The directory
+# Prints "<id> <operation> [<param>=<value> ...]" per request, oldest first. The directory
 # belongs to a container user: no symlinks, no special files, bounded size, plain names.
 requests=$(python3 -I - "$QUEUE" <<'PY'
 import json
@@ -50,14 +53,14 @@ def parse(path, name):
     if not re.fullmatch(r"[a-z_]{1,50}", data["op_id"]):
         raise ValueError("bad operation")
     params = data["params"]
-    if not isinstance(params, dict) or len(params) > 1:
+    if not isinstance(params, dict) or len(params) > 2:
         raise ValueError("bad params")
-    argument = ""
-    for key, value in params.items():
-        if not re.fullmatch(r"[a-z]{1,20}", key) or not re.fullmatch(r"[a-z0-9-]{1,50}", value):
+    words = [name, data["op_id"]]
+    for key, value in sorted(params.items()):
+        if not re.fullmatch(r"[a-z]{1,20}", key) or not re.fullmatch(r"[a-z0-9@-]{1,50}", value):
             raise ValueError("bad params")
-        argument = f"{key}={value}"
-    return info.st_mtime, f"{name} {data['op_id']} {argument}".rstrip()
+        words.append(f"{key}={value}")
+    return info.st_mtime, " ".join(words)
 
 
 found = []
@@ -89,13 +92,17 @@ sql() {
 }
 
 # approved -> running, exactly once. Prints "claimed" or the state that prevented it.
+# Only the vuzol project may touch this server; the others only connected nodes.
 claim() {
   sql -v id="$1" -v op="$2" -v arg="$3" <<'SQL'
 WITH claimed AS (
   UPDATE server_op_requests SET state = 'running'
   WHERE id = (:'id')::uuid AND state = 'approved' AND op_id = :'op'
-    AND params = CASE WHEN :'arg' = '' THEN '{}'::jsonb
-      ELSE jsonb_build_object(split_part(:'arg', '=', 1), split_part(:'arg', '=', 2)) END
+    AND (project_id = 'vuzol' OR starts_with(op_id, 'remote_'))
+    AND params = (
+      SELECT coalesce(jsonb_object_agg(split_part(word, '=', 1), split_part(word, '=', 2)), '{}')
+      FROM unnest(string_to_array(:'arg', ' ')) AS word
+    )
   RETURNING 1
 )
 SELECT CASE WHEN EXISTS (SELECT 1 FROM claimed) THEN 'claimed'
@@ -154,7 +161,8 @@ FROM done;
 SQL
 }
 
-# Bounds $WORK/raw: the plain tail for the database, the same tail as HTML for Telegram.
+# Hides keys and tokens in $WORK/raw and bounds it: the plain tail for the database, the
+# same tail as HTML for Telegram.
 render() {
   python3 -I - "$WORK" <<'PY'
 import html
@@ -162,13 +170,38 @@ import re
 import sys
 from pathlib import Path
 
+
+def redact(text):
+    hidden = "[скрыто]"
+    text = re.sub(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
+        hidden, text, flags=re.DOTALL,
+    )
+    named = r"(?:private|pre-?shared|secret|api|access)[ _-]?key|password|passwd|secret|token"
+    text = re.sub(rf"(?i)((?:{named})\"?\s*[:=]\s*)\S.*", rf"\1{hidden}", text)
+    # WireGuard's public, private and preshared keys look the same: only a labelled public
+    # key keeps its first characters, to tell the peers apart.
+    key = r"[A-Za-z0-9+/]{43}="
+    text = re.sub(rf"(?m)^(\s*(?:peer|public key): [A-Za-z0-9+/]{{8}})[A-Za-z0-9+/]{{35}}=", r"\1…", text)
+    text = re.sub(key, hidden, text)
+    text = re.sub(
+        r"\b(?:gh[pousr]_|github_pat_|glpat-|hf_|sk-|tskey-|xox[a-z]-)[A-Za-z0-9_-]{8,}", hidden, text
+    )
+    text = re.sub(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}", hidden, text)
+    return re.sub(r"(://[^\s/:@]*:)[^\s/@]+@", rf"\1{hidden}@", text)
+
+
 work = Path(sys.argv[1])
 with (work / "raw").open("rb") as handle:
     size = handle.seek(0, 2)
     handle.seek(max(0, size - 65536))
     text = handle.read().decode("utf-8", errors="replace")
 text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text).replace("\r", "\n")
-text = "".join(c for c in text if c in "\n\t" or c.isprintable()).strip()
+text = "".join(c for c in text if c in "\n\t" or c.isprintable())
+if size > 65536:
+    # The first line lost its beginning, and with it the label that marks a secret.
+    text = text.partition("\n")[2]
+text = redact(text).strip()
 limit = 3000
 cut = text[-limit:]
 while len(html.escape(cut)) > 3500:
@@ -285,6 +318,196 @@ restart_compose_service() {
   FAILED=1
 }
 
+# What runs on a node, as root: one action below, chosen by run_op. It never prints a unit's
+# journal or command line, as both may hold secrets.
+node_script() {
+  cat <<'NODE'
+set -u
+PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin
+LC_ALL=C.UTF-8
+WG_HIDE_KEYS=always
+export PATH LC_ALL WG_HIDE_KEYS
+FAILED=0
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+show() {
+  echo "▸ $1"
+  shift
+  if ! have "$1"; then
+    echo "$1 на узле не установлен"
+    return
+  fi
+  timeout 300 "$@" </dev/null 2>&1 || { echo "ошибка: код $?"; FAILED=1; }
+}
+
+docker_answers() { have docker && timeout 20 docker version >/dev/null 2>&1 </dev/null; }
+
+units() {
+  echo "▸ $1"
+  if names=$(systemctl list-units --type=service --state="$2" \
+    --plain --no-legend --no-pager </dev/null 2>&1); then
+    printf '%s\n' "${names:-нет}" | awk '{print $1}'
+  else
+    echo "ошибка: systemctl не ответил"
+    FAILED=1
+  fi
+}
+
+node_status() {
+  units "Работающие службы" running
+  units "Упавшие службы" failed
+  show "Время работы и нагрузка" uptime
+  show "Память" free -h
+  show "Диск" df -h -l -x tmpfs -x devtmpfs -x overlay -x squashfs
+  echo "▸ Системный Docker"
+  if docker_answers; then
+    timeout 60 docker ps --format '{{.Names}} {{.Status}}' </dev/null 2>&1 || FAILED=1
+  else
+    echo "не установлен или не отвечает"
+  fi
+}
+
+service_status() {
+  show "Служба $1" systemctl show "$1" --no-pager --property=LoadState,UnitFileState \
+    --property=ActiveState,SubState,Result,NRestarts,ActiveEnterTimestamp
+}
+
+cleanup() {
+  show "Свободно до очистки" df -h --output=avail,pcent /
+  if docker_answers; then
+    show "Образы Docker без тега" docker image prune -f
+    show "Кэш сборки" docker builder prune -f --max-used-space 500mb
+  else
+    echo "▸ Docker"
+    echo "системный Docker не установлен или не отвечает, шаг пропущен"
+  fi
+  show "Журналы" journalctl --vacuum-size=100M
+  show "Кэш пакетов apt" apt-get clean
+  show "Свободно после очистки" df -h --output=avail,pcent /
+}
+
+wireguard() {
+  show "WireGuard" wg show
+  echo "▸ Адрес wg0"
+  ip -4 addr show wg0 </dev/null 2>/dev/null || echo "интерфейса wg0 нет"
+  show "Межсетевой экран" ufw status
+}
+
+firewall() {
+  show "Открытые порты" ss -H -tulnp
+  show "Правила ufw" ufw status verbose
+}
+
+# A broken configuration must not take down a service that still works.
+config_is_valid() {
+  case "$1" in
+    # Its output holds the private key.
+    wg-quick@wg0) wg-quick strip wg0 >/dev/null 2>&1 </dev/null ;;
+    docker) [ ! -f /etc/docker/daemon.json ] || dockerd --validate >/dev/null 2>&1 </dev/null ;;
+  esac
+}
+
+restart() {
+  if [ "$(systemctl show "$1" --property=LoadState --value)" != loaded ]; then
+    echo "Службы $1 на узле нет, ничего не сделано"
+    FAILED=1
+    return
+  fi
+  if ! config_is_valid "$1"; then
+    echo "Настройки $1 не прошли проверку, перезапуск не выполнялся"
+    FAILED=1
+    return
+  fi
+  echo "До перезапуска: $(systemctl is-active "$1")"
+  show "Перезапуск $1" systemctl restart "$1"
+}
+
+# One line that stays the same while the service is healthy.
+probe() {
+  systemctl is-active --quiet "$1" || FAILED=1
+  case "$1" in
+    wg-quick@wg0) wg show wg0 >/dev/null 2>&1 </dev/null || FAILED=1 ;;
+    docker) docker_answers || FAILED=1 ;;
+  esac
+  echo "$1: $(systemctl is-active "$1"), перезапусков $(systemctl show "$1" --property=NRestarts --value)"
+}
+
+# On the last line, so that a script cut off on its way here does nothing.
+main() {
+  case "$1" in
+    status) node_status ;;
+    service) service_status "$2" ;;
+    cleanup) cleanup ;;
+    wireguard) wireguard ;;
+    firewall) firewall ;;
+    restart) restart "$2" ;;
+    probe) probe "$2" ;;
+    *) FAILED=1 ;;
+  esac
+  exit "$FAILED"
+}
+main "$@"
+NODE
+}
+
+# node_ssh <node> <action> [<service>]: every word comes from run_op, never from a request.
+node_ssh() {
+  target=$(sed -n 's/^VUZOL_NODE_OPS_SSH=//p' "$NODES_DIR/$1.env" 2>/dev/null | tail -n 1)
+  if [ -z "$target" ] || [ ! -f "$NODE_OPS_DIR/id_ed25519" ]; then
+    echo "Доступ для операций на узле $1 не настроен: см. deploy/production/README.md"
+    return 1
+  fi
+  if ! printf '%s\n' "$target" |
+    grep -Eqx '[a-z_][a-z0-9_-]{0,31}@[A-Za-z0-9][A-Za-z0-9.:-]{0,252}'; then
+    echo "VUZOL_NODE_OPS_SSH узла $1 записан неверно"
+    return 1
+  fi
+  case "$target" in
+    root@*) become="" ;;
+    *) become="sudo -n " ;;
+  esac
+  node_script | timeout 900 ssh -T -F /dev/null -i "$NODE_OPS_DIR/id_ed25519" \
+    -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$NODE_OPS_DIR/known_hosts" -o ClearAllForwardings=yes \
+    -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    "$target" "${become}sh -s -- $2${3:+ $3}"
+}
+
+remote() {
+  code=0
+  node_ssh "$@" || code=$?
+  [ "$code" = 0 ] && return
+  # ssh's own code for a connection that failed or was lost.
+  [ "$code" = 255 ] && echo "Нет связи с узлом $1 по SSH"
+  FAILED=1
+}
+
+remote_restart() {
+  remote "$1" restart "$2"
+  [ "$FAILED" = 0 ] || return 0
+  echo "▸ Проверка после перезапуска"
+  before=""
+  # Each probe is a new connection: it also shows that the node is still reachable. Two equal
+  # answers in a row rule out a service that restarts in circles.
+  for _attempt in 1 2 3 4; do
+    sleep "$SETTLE"
+    if after=$(node_ssh "$1" probe "$2" 2>&1); then
+      if [ "$after" = "$before" ]; then
+        echo "$after"
+        echo "Служба работает"
+        return
+      fi
+      before=$after
+    else
+      before=""
+    fi
+  done
+  echo "$after"
+  echo "Служба не работает устойчиво. Настройки не менялись, нужен осмотр на узле"
+  FAILED=1
+}
+
 # The host's own allowlist: a request matches one of these lines exactly or is refused.
 run_op() {
   case "$1 $2" in
@@ -301,6 +524,30 @@ run_op() {
     "restart_compose_service service=telegram-ingress") restart_compose_service telegram-ingress ;;
     "restart_compose_service service=telegram-delivery") restart_compose_service telegram-delivery ;;
     "restart_compose_service service=memory-writer") restart_compose_service memory-writer ;;
+    "remote_node_status node=gcp") remote gcp status ;;
+    "remote_node_status node=vps-ua") remote vps-ua status ;;
+    "remote_service_status node=gcp service=wg-quick@wg0") remote gcp service wg-quick@wg0 ;;
+    "remote_service_status node=gcp service=docker") remote gcp service docker ;;
+    "remote_service_status node=gcp service=microsocks-tailscale") remote gcp service microsocks-tailscale ;;
+    "remote_service_status node=gcp service=tailscaled") remote gcp service tailscaled ;;
+    "remote_service_status node=gcp service=ufw") remote gcp service ufw ;;
+    "remote_service_status node=vps-ua service=wg-quick@wg0") remote vps-ua service wg-quick@wg0 ;;
+    "remote_service_status node=vps-ua service=docker") remote vps-ua service docker ;;
+    "remote_service_status node=vps-ua service=microsocks-tailscale") remote vps-ua service microsocks-tailscale ;;
+    "remote_service_status node=vps-ua service=tailscaled") remote vps-ua service tailscaled ;;
+    "remote_service_status node=vps-ua service=ufw") remote vps-ua service ufw ;;
+    "remote_disk_cleanup node=gcp") remote gcp cleanup ;;
+    "remote_disk_cleanup node=vps-ua") remote vps-ua cleanup ;;
+    "remote_wireguard_status node=gcp") remote gcp wireguard ;;
+    "remote_wireguard_status node=vps-ua") remote vps-ua wireguard ;;
+    "remote_firewall_preview node=gcp") remote gcp firewall ;;
+    "remote_firewall_preview node=vps-ua") remote vps-ua firewall ;;
+    "remote_restart_service node=gcp service=wg-quick@wg0") remote_restart gcp wg-quick@wg0 ;;
+    "remote_restart_service node=gcp service=docker") remote_restart gcp docker ;;
+    "remote_restart_service node=gcp service=microsocks-tailscale") remote_restart gcp microsocks-tailscale ;;
+    "remote_restart_service node=vps-ua service=wg-quick@wg0") remote_restart vps-ua wg-quick@wg0 ;;
+    "remote_restart_service node=vps-ua service=docker") remote_restart vps-ua docker ;;
+    "remote_restart_service node=vps-ua service=microsocks-tailscale") remote_restart vps-ua microsocks-tailscale ;;
     *)
       echo "Операция не входит в список разрешённых на сервере"
       FAILED=1

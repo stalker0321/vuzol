@@ -56,6 +56,14 @@ This file records completed implementation changes, not plans or speculative ide
   cap, and carries a timeout of its own that the cap can pay for. Files come home with their
   sha256. Hugging Face cannot restrict a job's network, so a profile's hosts are declared, not
   enforced, inside a job; the server must accept that explicitly (`accept_unenforced_egress`).
+- Every project lead sees the connected servers (`node_inventory`, `read_node_inventory`; prompt
+  v31, planner prompt v11) with reachability and worker profiles, and no access details.
+- Server operations on a node (`remote_*`): node, service, WireGuard and firewall status, disk
+  cleanup, and a restart with a configuration check before and a health probe after. Any project
+  may propose them, and `ops` plan items work there too; operations on the Vuzol server stay with
+  the `vuzol` project. The card names the risk, the check and the rollback. They need a separate
+  SSH key on the host ([setup](../deploy/production/README.md)). Keys and tokens are removed
+  from every operation's output.
 - An unreadable review is redone once and then goes to the fallback reviewer; a repair after
   an empty repair still sees the review it must satisfy.
 

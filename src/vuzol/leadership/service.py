@@ -61,7 +61,6 @@ from vuzol.leadership.policy import (
     integration_branch_rejection,
 )
 from vuzol.leadership.wakeups import enabled_wakeup_key, enqueue_goal_wakeup, resume_wakeup_key
-from vuzol.ops.server_ops import SERVER_OPS_PROJECT_ID
 from vuzol.storage.models import Event, Step, Task, WorkPackage
 from vuzol.storage.types import WorkPackageStatus
 from vuzol.storage.unit_of_work import UnitOfWork
@@ -1915,11 +1914,7 @@ def _view(name: LeadCommandName, goal: ManagedGoal, delegation: GoalDelegation) 
             "actions": sorted(
                 set(delegation.allowed_actions)
                 | {c.value for c in MEMORY_COMMANDS | JOB_COMMANDS}
-                | (
-                    {LeadCommandName.PROPOSE_SERVER_OP.value}
-                    if goal.project_id == SERVER_OPS_PROJECT_ID
-                    else set()
-                )
+                | {LeadCommandName.PROPOSE_SERVER_OP.value}
             ),
             "integration_branch": goal.integration_branch,
             "environments": list(delegation.environments),

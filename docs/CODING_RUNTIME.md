@@ -109,8 +109,9 @@ observations as `work_proof` in the validation result.
   nothing or an untouched output is no proof.
 - A detached run or a server operation counts when it belongs to the goal, finished after the
   current plan was created and has not proven an applied item already.
-- An `ops` item has no worker step. It exists only in the `vuzol` project, and `start_task` is
-  refused with `ops_proof_missing` until the operation succeeded. `data` and `experiment` items
+- An `ops` item has no worker step. It exists in the `vuzol` project and, where a node that
+  server operations can name is connected, in every other project, for which only `remote_*`
+  operations count. `start_task` is refused with `ops_proof_missing` until the operation succeeded. `data` and `experiment` items
   wait while the goal's detached run is active.
 
 ## Readiness

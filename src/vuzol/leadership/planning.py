@@ -5,11 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
 from pydantic import Field, SecretStr, ValidationError
 from sqlalchemy import select
@@ -47,7 +47,7 @@ from vuzol.leadership.provider_model import (
 )
 from vuzol.leadership.quota_wait import QUOTA_REASON, park_planner_for_quota
 from vuzol.leadership.work_kind import WorkKindName, available_work_kinds
-from vuzol.ops.server_ops import ServerOpId
+from vuzol.ops.server_ops import server_op_ids
 from vuzol.providers.budgets import purpose_for_step_type
 from vuzol.providers.domain import ContextItem, ProviderRequest, ProviderResultStatus
 from vuzol.providers.ports import ProviderAdapter
@@ -66,7 +66,7 @@ from vuzol.storage.types import (
 )
 from vuzol.storage.unit_of_work import UnitOfWork
 
-PROMPT_REVISION = "project-planner.v10"
+PROMPT_REVISION = "project-planner.v11"
 PLAN_EVENTS = {"plan_requested", "plan_ready", "plan_failed", "planning_requested"}
 
 
@@ -264,6 +264,10 @@ async def generate_plan(
         context.turn_id, f"planner:fallback:{profile.id}" if fallback_round else "planner"
     )
     retry_at: datetime | None = None
+    work_kinds = [
+        kind.value
+        for kind in available_work_kinds(snapshot.project_id, [node.id for node in nodes or ()])
+    ]
     try:
         async with factory() as session:
             prior = await session.get(LeadershipInference, invocation_id)
@@ -303,7 +307,8 @@ async def generate_plan(
                     "constraints": goal.constraints,
                     "request": event["request"],
                     "results": snapshot.result_context,
-                    "work_kinds": [kind.value for kind in available_work_kinds(goal.project_id)],
+                    "work_kinds": work_kinds,
+                    "server_ops": server_op_ids(goal.project_id),
                     "project_notebook": snapshot.project_notebook,
                     "global_notebook": snapshot.global_notebook,
                     **({"execution_targets": execution_targets} if execution_targets else {}),
@@ -335,9 +340,7 @@ async def generate_plan(
             nodes=nodes,
             profiles=profiles,
         )
-        _check_work_kinds(
-            parsed["plan"]["items"][len(data["immutable_prefix"]) :], snapshot.project_id
-        )
+        _check_work_kinds(parsed["plan"]["items"][len(data["immutable_prefix"]) :], work_kinds)
         await _enforce_override_gate(
             parsed["plan"]["items"][len(data["immutable_prefix"]) :],
             request_text=str(data.get("request_now") or ""),
@@ -431,9 +434,8 @@ def parse_plan_response(
     return parsed
 
 
-def _check_work_kinds(items: list[dict[str, Any]], project_id: str) -> None:
+def _check_work_kinds(items: list[dict[str, Any]], allowed: Collection[str]) -> None:
     """A kind the project cannot prove would block its item for good."""
-    allowed = {kind.value for kind in available_work_kinds(project_id)}
     for item in items:
         if item["work_kind"] not in allowed:
             raise DomainError(
@@ -613,10 +615,10 @@ async def _request(
 
 
 _OPS_KIND = (
-    "ops: exactly one maintenance operation from the server's fixed list "
-    f"({', '.join(get_args(ServerOpId))}), which the owner starts with a button; proven by the "
+    "ops: exactly one maintenance operation from the fixed list in server_ops (remote_* run on "
+    "a connected node), which the owner starts with a button; proven by the "
     "server's record of it, and one operation proves one item; no files change, and "
-    "allowed_scope names the server. "
+    "allowed_scope names the server or node. Work that no listed operation does is not ops. "
 )
 
 

@@ -64,6 +64,8 @@ process must agree on `project_lead.enabled`.
 `execution.nodes` is a list of `{id, docker_socket, model_call_parallelism,
 provider_parallelism, max_copy_back_bytes}`; each node's socket is forwarded by
 `vuzol-node-tunnel@<id>` from `/etc/vuzol/nodes/<id>.env` ([Second node](SECOND_NODE.md)).
+`VUZOL_NODE_OPS_SSH` in the same file is the separate login for
+[server operations](../deploy/production/README.md) on that node.
 `execution.compute` turns on external billed jobs and is read by the executor only:
 `{hf_namespace, hf_bucket, hf_token_reference, secrets, allowed_hardware, max_spend_usd,
 max_artifact_bytes, accept_unenforced_egress}`. `hf_namespace` pays; `hf_bucket` is an existing

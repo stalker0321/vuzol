@@ -88,6 +88,8 @@ def run_host(tmp_path, postgres_dsn, monkeypatch):
                 "VUZOL_OPS_QUEUE_DIR": str(queue),
                 "VUZOL_DEPLOY_LOCK": str(tmp_path / "lock"),
                 "VUZOL_OPS_SETTLE_SECONDS": "0",
+                "VUZOL_NODES_DIR": str(tmp_path / "nodes"),
+                "VUZOL_NODE_OPS_DIR": str(tmp_path / "node-ops"),
             },
             check=True,
             timeout=60,
@@ -226,6 +228,44 @@ async def test_other_projects_and_unlisted_operations_store_nothing(postgres_dsn
         assert (denied.status, denied.reason) == ("denied", "system_project_only")
         async with factory() as session:
             assert await session.scalar(select(func.count()).select_from(ServerOpRequest)) == 0
+
+
+async def test_a_remote_operation_of_another_project_reaches_the_node_once(
+    postgres_dsn, run_host, tmp_path
+):
+    from vuzol.leadership.server_ops import latest_node_ops
+    from vuzol.ops.server_ops import ApprovedServerOp, enqueue_approved_op
+
+    async with _factory(postgres_dsn) as factory:
+        goal_id = await _enable(factory, await _session(factory))
+        params = {"node": "vps-ua", "service": "wg-quick@wg0"}
+        proposal = {"op_id": "remote_service_status", "params": params, "reason": "Проверка"}
+        result = await command(factory, goal_id, "propose_server_op", proposal)
+        assert result.status == "applied"
+        async with factory.begin() as session:
+            row = await session.scalar(select(ServerOpRequest))
+            row.state, row.project_id = "approved", "ua-vpn"
+        await asyncio.to_thread(
+            enqueue_approved_op, ApprovedServerOp(id=row.id, op_id=row.op_id, params=row.params)
+        )
+        assert await asyncio.to_thread(run_host) == []
+        async with factory() as session:
+            done = await session.get(ServerOpRequest, row.id)
+            # Claimed with both parameters; this host has no access to the node.
+            assert done.state == "failed" and "не настроен" in done.output
+            assert (await latest_node_ops(session, "ua-vpn"))["vps-ua"]["id"] == str(row.id)
+            assert await latest_node_ops(session, "pharos") == {}
+
+        # A host operation under another project is refused by the claim itself.
+        async with factory.begin() as session:
+            forged = await session.get(ServerOpRequest, row.id)
+            forged.state, forged.op_id, forged.params = "approved", "disk_status", {}
+        await asyncio.to_thread(
+            enqueue_approved_op, ApprovedServerOp(id=row.id, op_id="disk_status", params={})
+        )
+        assert await asyncio.to_thread(run_host) == []
+        async with factory() as session:
+            assert (await session.get(ServerOpRequest, row.id)).state == "approved"
 
 
 class _OpsLead:

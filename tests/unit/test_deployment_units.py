@@ -260,5 +260,11 @@ def test_ops_runner_is_installed_like_the_deploy_runner() -> None:
     assert 'TIMERS="$TIMERS vuzol-ops-runner.timer"' in script
     # The queue is closed to every other account, the executor's included.
     assert "install -d -o 1000 -g root -m 0700 /var/lib/vuzol/ops\n" in script
+    # So is the key that runs commands on the nodes; only root reads it.
+    assert "install -d -o root -g root -m 0700 /etc/vuzol/node-ops\n" in script
+    assert "/etc/vuzol/node-ops" in runner
+    compose = (REPO_ROOT / "deploy/production/compose.yaml").read_text()
+    assert "node-ops" not in compose
+    assert not any("node-ops" in unit.read_text() for unit in UNITS.glob("*.service"))
     # One lock: an operation never overlaps a deploy.
     assert "/run/vuzol-deploy.lock" in script and "/run/vuzol-deploy.lock" in runner

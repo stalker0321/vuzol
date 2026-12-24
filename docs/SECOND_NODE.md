@@ -19,6 +19,8 @@ keeps the retired substrate.
 Set a node's `provider_parallelism` above its default of `0` to add coding lanes;
 `model_call_parallelism` separately controls model calls. Both share profile limits.
 Coding lanes claim only `execute_code` with a resolved pi profile while the socket exists.
+Every lead sees the nodes in `node_inventory` (and `read_node_inventory`): name, label,
+reachability of Docker through the tunnel, worker profiles; never an address, socket or key.
 Codex OAuth state has one refresh owner and stays local, as do other writable provider states.
 Read-only dependency caches stage into volumes; only the task worktree may be writable.
 After normal exit (including nonzero), copy-back extracts beside the local worktree,

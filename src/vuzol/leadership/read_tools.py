@@ -17,6 +17,7 @@ from vuzol.execution.detached_runs import recent_runs
 from vuzol.leadership.commands import LeadCommandName
 from vuzol.leadership.invocation_context import current_turn, invocation_current
 from vuzol.leadership.model import LeadModelUnavailable, LeadSnapshot
+from vuzol.leadership.node_inventory import INVENTORY_KEY
 from vuzol.leadership.persistence import (
     GoalDelegation,
     LeadershipInference,
@@ -153,8 +154,15 @@ class SystemDiagnosticsCall(_Object):
     args: SystemDiagnosticsArgs
 
 
+class NodeInventoryCall(_Object):
+    name: Literal["read_node_inventory"]
+    args: _Object
+
+
 RepositoryCall = ListFilesCall | ReadFileCall | SearchCodeCall | GitInspectCall
-ToolCall = ReadCall | RecallCall | ReadJobCall | SystemDiagnosticsCall | RepositoryCall
+ToolCall = (
+    ReadCall | RecallCall | ReadJobCall | NodeInventoryCall | SystemDiagnosticsCall | RepositoryCall
+)
 
 
 class ToolBatch(_Object):
@@ -166,6 +174,7 @@ class ToolBatch(_Object):
         "{name: recall, args: {query: text (1-200 chars), project: this|all, limit: 1-8}}. "
         "project defaults to this; limit defaults to 8. "
         "{name: read_job, args: {job_id: UUID}} reads this goal's untrusted job report. "
+        "{name: read_node_inventory, args: {}} lists the connected servers. "
         "Repository reads (all args optional unless marked required; ref defaults to the "
         "current checkout): "
         "{name: list_files, args: {path, ref, limit: 1-500}}; "
@@ -188,6 +197,8 @@ _TOOL_DESCRIPTIONS = {
     "recall": "Search active decisions, notebook notes and the owner's private inbox. "
     "project 'all' searches only the owner's projects.",
     "read_job": "Read the bounded, untrusted report of one of this goal's jobs.",
+    "read_node_inventory": "List the servers connected to Vuzol: role, reachability, worker "
+    "profiles, and this project's latest server operation on each.",
     "list_files": "List tracked repository files. ref defaults to the current checkout.",
     "read_file": "Read numbered lines of one repository file.",
     "search_code": "Search the repository for literal text.",
@@ -243,12 +254,23 @@ async def execute_read(
 async def _read_database(
     session: AsyncSession,
     snapshot: LeadSnapshot,
-    call: ReadCall | RecallCall | ReadJobCall | SystemDiagnosticsCall,
+    call: ReadCall | RecallCall | ReadJobCall | NodeInventoryCall | SystemDiagnosticsCall,
 ) -> dict[str, Any]:
     if isinstance(call, SystemDiagnosticsCall):
         if snapshot.project_id != _SYSTEM_PROJECT_ID:
             return {"error": "system_diagnostics_forbidden"}
         return await _system_diagnostics(session, call.args)
+    if isinstance(call, NodeInventoryCall):
+        from vuzol.leadership.server_ops import latest_node_ops
+
+        latest = await latest_node_ops(session, snapshot.project_id)
+        # Probed when this turn began.
+        return {
+            "nodes": [
+                {**node, **({"last_server_op": latest[node["id"]]} if node["id"] in latest else {})}
+                for node in snapshot.result_context.get(INVENTORY_KEY, [])
+            ]
+        }
     if isinstance(call, ReadJobCall):
         from vuzol.discussion.domain import DomainError
         from vuzol.leadership.jobs import read_job

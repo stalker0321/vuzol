@@ -67,6 +67,8 @@ if [ -f "$REL/deploy/production/vuzol-ops-runner.sh" ]; then
 fi
 # Approved server operations: only ingress writes them and only the root runner reads them.
 install -d -o 1000 -g root -m 0700 /var/lib/vuzol/ops
+# The key and known_hosts of remote server operations; the operator puts them here (README).
+install -d -o root -g root -m 0700 /etc/vuzol/node-ops
 
 install -m 0644 "$REL"/deploy/production/systemd/*.service "$REL"/deploy/production/systemd/*.timer \
   /etc/systemd/system/

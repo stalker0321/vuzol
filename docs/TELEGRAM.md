@@ -244,9 +244,12 @@ workflow and return their textual result in the task card.
 
 ### Server operations
 
-Only in the `vuzol` project topic, the lead can propose one maintenance operation: disk
+In the `vuzol` project topic, the lead can propose one maintenance operation: disk
 status or cleanup, service status, node health, or a restart of one node tunnel or one
-container. The card shows what the operation does and the lead's reason. «✅ Выполнить» and
+container. In every project topic it can propose one on a connected node: node, service,
+WireGuard or firewall status, disk cleanup, or a restart of WireGuard, Docker or the
+`microsocks-tailscale` proxy. The card shows what will run and where, whether it changes
+anything, how success is checked, what a rollback takes, and the lead's reason. «✅ Выполнить» and
 «❌ Отмена» work only for the goal's owner; the first press decides. The result arrives as a
 separate message in the topic. See [the host side](../deploy/production/README.md).
 

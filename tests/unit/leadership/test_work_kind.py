@@ -38,6 +38,7 @@ from vuzol.leadership.work_kind import (
     result_proof,
     worker_note,
 )
+from vuzol.ops.server_ops import RemoteOpId, server_op_ids
 from vuzol.storage.models import DetachedRun, ServerOpRequest
 from vuzol.storage.types import EstimatedComplexity, RiskLevel, WorkKind
 
@@ -87,6 +88,7 @@ def _run(**changes):
 def _op(state="succeeded", minutes=0, **changes):
     fields = {
         "id": uuid.uuid4(),
+        "project_id": "vuzol",
         "op_id": "disk_cleanup",
         "params": {},
         "title": "Очистка диска",
@@ -172,6 +174,19 @@ def test_operation_is_judged_by_its_latest_outcome():
     assert not assess_proof(WorkKind.DATA, server_ops=[_op()]).satisfied
 
 
+def test_only_an_operation_on_a_node_proves_work_of_another_project():
+    remote = _op(
+        project_id="ua-vpn",
+        op_id="remote_restart_service",
+        params={"node": "vps-ua", "service": "wg-quick@wg0"},
+    )
+    proof = assess_proof(WorkKind.OPS, server_ops=[remote])
+    assert proof.satisfied and proof.observations[0]["params"]["node"] == "vps-ua"
+    remote.state = "failed"
+    assert not assess_proof(WorkKind.OPS, server_ops=[remote]).satisfied
+    assert not assess_proof(WorkKind.OPS, server_ops=[_op(project_id="ua-vpn")]).satisfied
+
+
 def test_code_is_not_proven_here():
     receipt = _receipt(_file("metrics.json"))
     assert not assess_proof(WorkKind.CODE, receipt=receipt, runs=[_run()]).satisfied
@@ -251,22 +266,26 @@ def test_planner_may_omit_the_kind_but_not_invent_one():
 
 def test_operations_are_planned_only_where_they_can_run():
     items = [_item(work_kind="ops")]
-    _check_work_kinds(items, "vuzol")
+    _check_work_kinds(items, available_work_kinds("vuzol"))
+    _check_work_kinds(items, available_work_kinds("ua-vpn", ["vps-ua"]))
     with pytest.raises(DomainError, match="first: work_kind ops is not available"):
-        _check_work_kinds(items, "demo")
-    assert WorkKind.OPS not in available_work_kinds("demo")
+        _check_work_kinds(items, available_work_kinds("demo"))
+    # A connected node that no runbook names proves nothing either.
+    assert WorkKind.OPS not in available_work_kinds("demo", ["workstation"])
 
 
 def test_prompts_explain_the_kinds_a_project_has():
-    def planner(project_id):
-        kinds = [kind.value for kind in available_work_kinds(project_id)]
+    def planner(project_id, *nodes):
+        kinds = [kind.value for kind in available_work_kinds(project_id, nodes)]
         data = {"work_kinds": kinds}
         limits = HardLimits()
         plan_profile = lead_profile()
         return planner_request(uuid.uuid4(), data, (), plan_profile, limits, 60).original_input
 
     assert "experiment: training" in planner("demo") and "ops: exactly" not in planner("demo")
-    assert "disk_cleanup" in planner("vuzol")
+    assert "ops: exactly" in planner("vuzol") and "ops: exactly" in planner("demo", "gcp")
+    assert "disk_cleanup" in server_op_ids("vuzol")
+    assert set(server_op_ids("demo")) == set(get_args(RemoteOpId))
     lead = {name: _prompt(replace(snapshot(), project_id=name)) for name in ("demo", "vuzol")}
     assert all("start_blocked detached_run_active" in text for text in lead.values())
     assert "ops_proof_missing" in lead["vuzol"] and "ops_proof_missing" not in lead["demo"]

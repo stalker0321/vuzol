@@ -439,3 +439,44 @@ async def test_validate_git_finalization_failure(tmp_path: Path) -> None:
     handler._load = AsyncMock(return_value=(worktree, _project(tmp_path), worktree_path))  # type: ignore[method-assign]
     outcome = await handler.execute(_request(worktree), CancellationContext())
     assert outcome.category == "validation_git_finalization"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("delivered", [True, False, None], ids=["data", "old data", "nothing"])
+async def test_a_repair_without_a_diff_stands_only_on_data_it_delivered(
+    tmp_path: Path, delivered: bool | None
+) -> None:
+    """Finished datasets used to be refused until a README was edited."""
+    worktree_path = tmp_path / "wt"
+    worktree_path.mkdir()
+    git = MagicMock()
+    for name in ("require_clean_source", "require_no_remotes", "require_clean_worktree"):
+        setattr(git, name, AsyncMock())
+    git.create_commit = AsyncMock()
+    git.inspect = AsyncMock(return_value=_inspection(files=(), diff=b""))
+    worktree = _worktree(worktree_path, base_commit="a" * 40, result_commit="a" * 40)
+    receipt: dict[str, object] = {
+        "schema_version": "outputs-receipt.v1",
+        "changed": delivered,
+        "files": [],
+    }
+    worker = {"outputs_receipt": receipt, "text": "Built it."} if delivered is not None else {}
+    session = MagicMock(
+        scalar=AsyncMock(side_effect=[worker, SimpleNamespace(result=worker), worker])
+    )
+    handler = _handler(git=git, worktree_root=tmp_path, session=session)
+    handler._load = AsyncMock(return_value=(worktree, _project(tmp_path), worktree_path))  # type: ignore[method-assign]
+    handler._persist = AsyncMock()  # type: ignore[method-assign]
+    request = _request(worktree)
+    request.payload["amend_repaired_result"] = True
+
+    outcome = await handler.execute(request, CancellationContext())
+
+    git.create_commit.assert_not_awaited()
+    if delivered:
+        assert outcome.kind is OutcomeKind.SUCCEEDED
+        assert outcome.result["no_change"] is True
+        assert outcome.result["structured_output"]["outputs"] == receipt
+    else:
+        assert outcome.kind is OutcomeKind.BLOCKED
+        assert outcome.category == "validation_empty_change"

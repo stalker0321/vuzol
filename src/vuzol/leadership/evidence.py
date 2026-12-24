@@ -15,6 +15,7 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vuzol.execution.data_outputs import fit_receipt, step_receipt
 from vuzol.leadership.persistence import GoalDelegation, ManagedGoal, ManagedGoalEvidence
 from vuzol.leadership.rules import delegation_is_expired
 from vuzol.storage.models import (
@@ -26,7 +27,13 @@ from vuzol.storage.models import (
     WorkPackage,
     Worktree,
 )
-from vuzol.storage.types import IdempotencyClass, StepStatus, TaskStatus, WorkPackageStatus
+from vuzol.storage.types import (
+    IdempotencyClass,
+    StepStatus,
+    TaskStatus,
+    WorkPackageStatus,
+    WorktreeDeliveryState,
+)
 
 GOAL_HEAD_CHECKER = "goal_review_v2"
 PENDING_CHECKER = "goal_snapshot_v2"
@@ -46,6 +53,7 @@ ARCHIVE_MAX_BYTES = 1_000_000
 FILE_CHARS = 12_000
 FILES_BUDGET = 20_000
 CHANGES_PROMPT_CHARS = 8_000
+OUTPUTS_PROMPT_CHARS = 6_000
 OMITTED_KEY = "(omitted files)"
 BINARY_PLACEHOLDER = "[binary]"
 _OMITTED_LISTED = 100
@@ -155,14 +163,18 @@ def _digest(files: Mapping[str, str]) -> str:
 
 
 def observation_digest(
-    files: Mapping[str, str], validation: object = None, changes: str | None = None
+    files: Mapping[str, str],
+    validation: object = None,
+    changes: str | None = None,
+    outputs: object = None,
 ) -> str:
     # Old captured commits have no runtime evidence; retain their original binding.
-    if validation is None:
+    if validation is None and outputs is None:
         return _digest(files)
     payload = json.dumps(
         {"files": files, "runtime_validation": validation}
-        | ({"changes": changes} if changes is not None else {}),
+        | ({"changes": changes} if changes is not None else {})
+        | ({"outputs": outputs} if outputs is not None else {}),
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -241,6 +253,54 @@ async def runtime_validation(
     return receipts
 
 
+async def goal_outputs(session: AsyncSession, goal_id: uuid.UUID) -> list[dict[str, object]] | None:
+    """What the goal's applied tasks delivered to /data/outputs, newest first.
+
+    Only system receipts of runs whose result was approved and applied count, and a file is
+    shown as its latest run left it.
+    """
+    results = await session.execute(
+        select(Step.id, Step.result)
+        .join(Run, Run.id == Step.run_id)
+        .join(Worktree, Worktree.run_id == Run.id)
+        .join(MaterializationLink, MaterializationLink.task_id == Run.task_id)
+        .join(WorkPackage, WorkPackage.id == MaterializationLink.work_package_id)
+        .where(
+            WorkPackage.managed_goal_id == goal_id,
+            Step.step_type == "execute_code",
+            Step.status == StepStatus.COMPLETED,
+            Worktree.delivery_state == WorktreeDeliveryState.APPLIED,
+        )
+        .order_by(Run.created_at.desc(), Step.ordinal.desc())
+    )
+    entries: list[dict[str, object]] = []
+    shown: set[str] = set()
+    remaining = OUTPUTS_PROMPT_CHARS
+    for step_id, result in results:
+        receipt = step_receipt(result)
+        if receipt is None or receipt["changed"] is not True:
+            continue
+        files = [
+            entry
+            for entry in receipt["files"]
+            if entry["change"] != "unchanged" and entry["path"] not in shown
+        ]
+        entry = fit_receipt(
+            {
+                "evidence_path": f"runtime/outputs/{step_id}",
+                **{key: receipt[key] for key in ("added", "modified", "removed", "total_files")},
+                "files": files,
+            },
+            remaining,
+        )
+        shown.update(str(item["path"]) for item in files)
+        remaining -= len(json.dumps(entry))
+        if remaining < 0:
+            break
+        entries.append(entry)
+    return entries or None
+
+
 async def record_head_evidence(
     session: AsyncSession,
     *,
@@ -269,21 +329,53 @@ async def record_head_evidence(
     validation = await runtime_validation(
         session, package=package, result_commit=result_commit, scope_revision=goal.scope_revision
     )
-    digest = observation_digest(files, validation, changes)
+    # Sessions do not autoflush, and the caller has only just marked this worktree applied.
+    await session.flush()
+    outputs = await goal_outputs(session, goal.id)
+    digest = observation_digest(files, validation, changes, outputs)
     for item in goal.criteria:
         if not isinstance(item, dict) or not item.get("id"):
             continue
         criterion_id = str(item["id"])
         description = str(item.get("description") or "")
         existing = await session.scalar(
-            select(ManagedGoalEvidence.id).where(
+            select(ManagedGoalEvidence).where(
                 ManagedGoalEvidence.goal_id == goal.id,
                 ManagedGoalEvidence.criterion_id == criterion_id,
                 ManagedGoalEvidence.scope_revision == goal.scope_revision,
                 ManagedGoalEvidence.result_commit == result_commit,
             )
         )
+        observation = {
+            "checker": PENDING_CHECKER,
+            "request": goal.original_request,
+            "scope": goal.scope_text,
+            "description": description,
+            "files": files,
+            "runtime_validation": validation,
+            "changes": changes,
+            "capture_error": capture_error,
+            "repository_path": repository_path,
+            **({"outputs": outputs} if outputs is not None else {}),
+        }
         if existing is not None:
+            if existing.observation.get("outputs") == outputs:
+                continue
+            # New data on an unchanged commit is new evidence: the old verdict did not see it.
+            existing.observation = {
+                **observation,
+                "previous_verdict": existing.observation.get("verdict"),
+            }
+            existing.description = description
+            existing.artifact_digest = digest
+            existing.satisfied = False
+            existing.checker = PENDING_CHECKER
+            if goal.constraints.get("rework_from_head") == result_commit:
+                goal.constraints = {
+                    key: value
+                    for key, value in goal.constraints.items()
+                    if key != "rework_from_head"
+                }
             continue
         session.add(
             ManagedGoalEvidence(
@@ -293,17 +385,7 @@ async def record_head_evidence(
                 scope_revision=goal.scope_revision,
                 result_commit=result_commit,
                 artifact_digest=digest,
-                observation={
-                    "checker": PENDING_CHECKER,
-                    "request": goal.original_request,
-                    "scope": goal.scope_text,
-                    "description": description,
-                    "files": files,
-                    "runtime_validation": validation,
-                    "changes": changes,
-                    "capture_error": capture_error,
-                    "repository_path": repository_path,
-                },
+                observation=observation,
                 satisfied=False,
                 checker=PENDING_CHECKER,
             )
@@ -378,7 +460,11 @@ async def _current_head(
         or await package_has_unknown_effects(session, package.id)
     ):
         return None
-    if package.integration_head_commit == package.integration_base_commit:
+    if (
+        package.integration_head_commit == package.integration_base_commit
+        and await goal_outputs(session, goal.id) is None
+    ):
+        # Nothing was delivered, neither to the repository nor to /data/outputs.
         return None
     if check_live_head:
         from vuzol.execution.git import GitError, LocalGit
@@ -402,7 +488,9 @@ async def _current_head(
             live = await LocalGit().read_ref(Path(repository_path), goal.integration_branch)
         except (GitError, OSError):
             return None
-        if live != package.integration_head_commit:
+        # A goal that only delivered data never needed its branch: the base stands for it.
+        untouched = package.integration_head_commit == package.integration_base_commit
+        if live != package.integration_head_commit and not (live is None and untouched):
             return None
     return package.integration_head_commit
 

@@ -82,7 +82,7 @@ async def park_planner_for_quota(
         key=f"lead:planner-quota:{request.id}",
         text=(
             f"⏳ {planner} закончился лимит, план пока не собран. "
-            f"Лимит обновится {_owner_time(retry_at, now)}, тогда продолжу сам."
+            f"Лимит обновится {owner_time(retry_at, now)}, тогда продолжу сам."
         ),
         projection_role=f"lw:{goal.id.hex}",
         revision=1,
@@ -143,7 +143,7 @@ async def resume_planning(
     return True
 
 
-def _owner_time(moment: datetime, now: datetime) -> str:
+def owner_time(moment: datetime, now: datetime) -> str:
     local = moment.astimezone(OWNER_ZONE)
     if local.date() == now.astimezone(OWNER_ZONE).date():
         return f"в {local:%H:%M}"

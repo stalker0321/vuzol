@@ -30,7 +30,9 @@ writes `/var/lib/vuzol/ops/<id>.json` (`0700`, mounted into ingress alone).
 `vuzol-ops-runner.timer` runs `vuzol-ops-runner.sh` as root every 15 seconds. It has its own
 copy of the allowlist and runs a request only if the file and the approved row agree, at most
 once. It takes the deploy lock, so an operation waits for a deploy and the other way round. An
-operation cut off midway is reported as failed and never repeated. To add an operation or a
+operation cut off midway is reported as failed and never repeated. Storing the result also
+wakes the project lead (`server_op_finished`), which reads the output and may propose the next
+operation; that one needs its own button press. To add an operation or a
 target, change both allowlists; a test compares them. Logs: `journalctl -u vuzol-ops-runner`.
 
 ## Rules

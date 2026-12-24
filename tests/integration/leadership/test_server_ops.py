@@ -18,9 +18,12 @@ from tests.integration.leadership.test_managed_goal_flow import (
     _factory,
     _runtime,
     _session,
+    _worker,
 )
 from tests.integration.leadership.test_task_control import command
 
+from vuzol.leadership.model import LeadCommandDraft, LeadDecision
+from vuzol.leadership.persistence import ManagedGoal
 from vuzol.leadership.server_ops import recent_server_ops
 from vuzol.storage.models import ServerOpRequest, TransactionalOutbox
 from vuzol.telegram.controls import TelegramControlService
@@ -94,6 +97,11 @@ def run_host(tmp_path, postgres_dsn, monkeypatch):
     return run
 
 
+_WAKEUPS = select(TransactionalOutbox).where(
+    TransactionalOutbox.payload["wakeup_kind"].as_string() == "server_op_finished"
+)
+
+
 def _press(row, action, update_id):
     return ControlUpdate(
         bot_id="main",
@@ -151,6 +159,18 @@ async def test_proposal_confirmation_and_result(postgres_dsn, runtime, run_host)
         assert payloads["finished"]["html"].startswith("✅ <b>Проверка диска</b>")
         assert "df &#x27;quoted&#x27; &lt;output&gt;" in payloads["result"]["html"]
         assert payloads["result"]["message_thread_id"] == THREAD
+        # The result wakes the lead once, in the same transaction.
+        async with factory() as session:
+            (wakeup,) = await session.scalars(_WAKEUPS)
+            assert (wakeup.destination, wakeup.operation_type) == ("project_lead", "lead_wakeup")
+            assert wakeup.linked_entity_id == goal_id
+            assert wakeup.payload == {
+                "goal_id": str(goal_id),
+                "wakeup_kind": "server_op_finished",
+                "server_op_id": str(row.id),
+                "op_id": "disk_status",
+                "op_status": "succeeded",
+            }
 
 
 async def test_file_without_a_committed_approval_never_runs(postgres_dsn, runtime, run_host):
@@ -177,7 +197,7 @@ async def test_file_without_a_committed_approval_never_runs(postgres_dsn, runtim
 
 
 async def test_other_projects_and_unlisted_operations_store_nothing(postgres_dsn):
-    from vuzol.leadership.persistence import GoalDelegation, ManagedGoal
+    from vuzol.leadership.persistence import GoalDelegation
 
     async with _factory(postgres_dsn) as factory:
         goal_id = await _enable(factory, await _session(factory))
@@ -206,3 +226,138 @@ async def test_other_projects_and_unlisted_operations_store_nothing(postgres_dsn
         assert (denied.status, denied.reason) == ("denied", "system_project_only")
         async with factory() as session:
             assert await session.scalar(select(func.count()).select_from(ServerOpRequest)) == 0
+
+
+class _OpsLead:
+    """Asks for the disk status first, then follows up on what the runner printed."""
+
+    def __init__(self, *follow_up):
+        self.follow_up = follow_up
+        self.seen = []
+
+    async def decide(self, snapshot):
+        finished = snapshot.result_context.get("server_op_finished")
+        if finished is None:
+            draft = {"op_id": "disk_status", "params": {}, "reason": "Проверить диск"}
+            return LeadDecision(commands=(LeadCommandDraft("propose_server_op", draft),))
+        self.seen.append((finished, snapshot.result_context["server_ops"][0]))
+        return LeadDecision(commands=self.follow_up, reply="Места мало, предлагаю очистку.")
+
+
+async def _draft_goal(factory):
+    goal_id = await _enable(factory, await _session(factory))
+    async with factory.begin() as session:
+        goal = await session.get(ManagedGoal, goal_id)
+        goal.lifecycle = "draft"
+    return goal_id
+
+
+async def _lifecycle(factory, goal_id):
+    async with factory() as session:
+        return (await session.get(ManagedGoal, goal_id)).lifecycle
+
+
+@pytest.mark.parametrize("lifecycle", ["draft", "waiting", "paused"])
+async def test_finished_operation_wakes_the_lead_to_follow_up(
+    postgres_dsn, runtime, run_host, lifecycle
+):
+    cleanup = {"op_id": "disk_cleanup", "params": {}, "reason": "Диск почти полон"}
+    async with _factory(postgres_dsn) as factory:
+        goal_id = await _draft_goal(factory)
+        model = _OpsLead(LeadCommandDraft("propose_server_op", cleanup))
+        worker = _worker(factory, model)
+        assert await worker.process_one()
+        # The request is not done while its operation is open.
+        assert await _lifecycle(factory, goal_id) == "draft"
+        async with factory.begin() as session:
+            row = await session.scalar(select(ServerOpRequest))
+            goal = await session.get(ManagedGoal, goal_id)
+            goal.lifecycle = lifecycle
+            goal.waiting_reason = "owner" if lifecycle == "waiting" else None
+        pressed = await TelegramControlService(runtime, factory).accept(
+            _press(row, "server_op_go", 1)
+        )
+        assert pressed.status is IngressStatus.HANDLED
+        await asyncio.to_thread(run_host)
+
+        for _ in range(5):
+            if not await worker.process_one():
+                break
+        ((finished, shown),) = model.seen
+        assert finished == {
+            "server_op_id": str(row.id),
+            "op_id": "disk_status",
+            "op_status": "succeeded",
+        }
+        assert shown["id"] == str(row.id) and "df 'quoted' <output>" in shown["output"]
+        async with factory() as session:
+            goal = await session.get(ManagedGoal, goal_id)
+            # Reading a result neither ends the owner's pause nor answers an open question.
+            assert goal.lifecycle == lifecycle
+            requests = list(
+                await session.scalars(select(ServerOpRequest).order_by(ServerOpRequest.created_at))
+            )
+            assert [(item.op_id, item.state) for item in requests] == [
+                ("disk_status", "succeeded"),
+                ("disk_cleanup", "proposed"),
+            ]
+            replies = list(
+                await session.scalars(
+                    select(TransactionalOutbox.payload).where(
+                        TransactionalOutbox.idempotency_key.like("lead:reply:%")
+                    )
+                )
+            )
+            (reply,) = [item for item in replies if "предлагаю очистку" in str(item)]
+            assert (reply["chat_id"], reply["message_thread_id"]) == (CHAT, THREAD)
+
+
+async def test_a_draft_closes_once_nothing_is_left_to_follow_up(postgres_dsn, runtime, run_host):
+    async with _factory(postgres_dsn) as factory:
+        goal_id = await _draft_goal(factory)
+        worker = _worker(factory, _OpsLead())
+        assert await worker.process_one()
+        async with factory() as session:
+            row = await session.scalar(select(ServerOpRequest))
+        await TelegramControlService(runtime, factory).accept(_press(row, "server_op_go", 1))
+        await asyncio.to_thread(run_host)
+        for _ in range(5):
+            if not await worker.process_one():
+                break
+        assert await _lifecycle(factory, goal_id) == "cancelled"
+
+
+async def test_a_refused_operation_closes_its_draft_without_a_wakeup(postgres_dsn, runtime):
+    async with _factory(postgres_dsn) as factory:
+        goal_id = await _draft_goal(factory)
+        assert await _worker(factory, _OpsLead()).process_one()
+        async with factory() as session:
+            row = await session.scalar(select(ServerOpRequest))
+        await TelegramControlService(runtime, factory).accept(_press(row, "server_op_cancel", 1))
+        assert await _lifecycle(factory, goal_id) == "cancelled"
+        async with factory() as session:
+            assert list(await session.scalars(_WAKEUPS)) == []
+
+
+async def test_a_failed_operation_wakes_the_goal_that_is_live_now(postgres_dsn, run_host, tmp_path):
+    from vuzol.ops.server_ops import ApprovedServerOp, enqueue_approved_op
+
+    async with _factory(postgres_dsn) as factory:
+        old = await _enable(factory, await _session(factory))
+        proposal = {"op_id": "disk_status", "params": {}, "reason": "Проверка"}
+        await command(factory, old, "propose_server_op", proposal)
+        async with factory.begin() as session:
+            row = await session.scalar(select(ServerOpRequest))
+            row.state = "approved"
+            (await session.get(ManagedGoal, old)).lifecycle = "completed"
+        new = await _enable(factory, await _session(factory, THREAD + 1))
+        (tmp_path / "stubs" / "df").write_text("#!/bin/sh\necho broken\nexit 3\n")
+        await asyncio.to_thread(
+            enqueue_approved_op, ApprovedServerOp(id=row.id, op_id=row.op_id, params=row.params)
+        )
+        await asyncio.to_thread(run_host)
+        async with factory() as session:
+            (wakeup,) = await session.scalars(_WAKEUPS)
+            assert wakeup.linked_entity_id == new
+            assert wakeup.payload["op_status"] == "failed"
+            assert (await session.get(ServerOpRequest, row.id)).state == "failed"

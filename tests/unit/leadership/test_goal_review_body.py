@@ -70,3 +70,12 @@ def test_a_pass_cites_shown_evidence_and_may_name_omitted_files(cited, admissibl
 def test_a_diff_clipped_out_of_the_prompt_is_not_evidence():
     late = "x" * 9_000 + "\n" + _DIFF
     assert not citations_admissible(["src/03_shortlist.py"], _SHOWN, _VALIDATION, late)
+
+
+def test_delivered_data_is_shown_and_can_be_cited():
+    outputs = [{"evidence_path": "runtime/outputs/s1", "files": [{"path": "cases.sqlite"}]}]
+    body = review_body(goal(1), "a" * 40, {"README.md": "x"}, None, None, outputs)
+    assert body["runtime_outputs"] == outputs
+    assert citations_admissible(["runtime/outputs/s1"], _SHOWN, None, None, outputs)
+    assert not citations_admissible(["runtime/outputs/other"], _SHOWN, None, None, outputs)
+    assert not citations_admissible(["runtime/outputs/s1"], _SHOWN, None, None)

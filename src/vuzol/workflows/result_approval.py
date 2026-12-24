@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vuzol.execution.data_outputs import outputs_summary
 from vuzol.storage.models import (
     Approval,
     Event,
@@ -401,8 +402,14 @@ def _validation_evidence(steps_by_ordinal: dict[int, Step], worktree: Worktree) 
     no_change = manifest.get("no_change") is True
     raw_reason = manifest.get("no_change_reason")
     reason = raw_reason[:2_000] if isinstance(raw_reason, str) else ""
+    outputs = outputs_summary(manifest.get("outputs"))
     if no_change:
-        summary = "Изменений не потребовалось."
+        summary = (
+            "Файлы проекта не менялись. Обновлены данные в /data/outputs: "
+            f"новых файлов {outputs['added']}, изменённых {outputs['modified']}."
+            if outputs is not None
+            else "Изменений не потребовалось."
+        )
         if reason:
             summary += f" Объяснение исполнителя: {reason}"
     elif summary is None:

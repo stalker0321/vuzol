@@ -11,7 +11,10 @@ EXPLICITLY_RETRYABLE_FAILURES = frozenset(
         "capability_provisioning_failed",
         "cancelled",
         "dependency_provisioning_failed",
+        "executor_blocked",
         "independent_review_required",
+        # Routing stopped before any call; the profile may be usable again by now.
+        "no_compatible_profile",
         "admission_only_consent_required",
         "money_cap_reached",
         "money_cap_uncertified",

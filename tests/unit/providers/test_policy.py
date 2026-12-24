@@ -183,3 +183,20 @@ def test_usage_accounting_uses_configured_rates_and_quota() -> None:
     )
     assert supplied.cost_units == Decimal("9")
     assert supplied.quota_units == Decimal("8")
+
+
+def test_an_exhausted_quota_is_waited_for_not_called_unhealthy() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 12, 21, tzinfo=UTC)
+    state = EffectiveProfileState(
+        healthy=False,
+        quota_state=QuotaState.EXHAUSTED,
+        unhealthy_until=now + timedelta(minutes=30),
+    )
+    configured = (profile("profile"),)
+    refused = select_profile(routing_request(), configured, {"profile": state}, now=now)
+    assert refused.evaluations[0].reasons == (ExclusionReason.QUOTA,)
+    later = now + timedelta(minutes=31)
+    back = select_profile(routing_request(), configured, {"profile": state}, now=later)
+    assert back.selected_profile_id == "profile"

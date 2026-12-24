@@ -43,7 +43,7 @@ from vuzol.providers.domain import ContextItem, ProviderRequest, ProviderResultS
 from vuzol.providers.ports import ProviderAdapter
 from vuzol.providers.stream_cli import LEAD_NATIVE_TOOLS_KEY
 
-PROMPT_REVISION = "project-lead-prompt.v26"
+PROMPT_REVISION = "project-lead-prompt.v27"
 NATIVE_PROMPT_REVISION = f"{PROMPT_REVISION}-native"
 LEDGER_PURPOSE = "project_lead"
 
@@ -765,6 +765,7 @@ def _task_summary(task: dict[str, Any]) -> dict[str, Any]:
             "summary",
             "failure_reason",
             "no_change",
+            "outputs_changed",
             "result_commit",
         ),
     )
@@ -776,7 +777,18 @@ def _task_summary(task: dict[str, Any]) -> dict[str, Any]:
 
 
 def _step_summary(step: dict[str, Any]) -> dict[str, Any]:
-    summary = _pick(step, ("step_id", "task_id", "type", "status", "run_status", "no_change"))
+    summary = _pick(
+        step,
+        (
+            "step_id",
+            "task_id",
+            "type",
+            "status",
+            "run_status",
+            "no_change",
+            "outputs_changed",
+        ),
+    )
     if step.get("summary"):
         summary["summary"] = _clip(step["summary"])
     if step.get("implementation_summary"):
@@ -1043,6 +1055,16 @@ _NATIVE_TOOL_PROTOCOL = (
 )
 
 
+# Added only to the turn that a finished operation woke.
+_SERVER_OP_FINISHED_PROTOCOL = (
+    "This turn: the server operation named in result_context.server_op_finished has just ended. "
+    "The owner already sees its raw output. Read it in server_ops and always write reply: what "
+    "it means in plain words and the next step. When it shows a need, propose the matching "
+    "operation now (little free disk space or much reclaimable data: disk_cleanup). When it "
+    "failed, say what failed and do not repeat it blindly."
+)
+
+
 # Only the system project's lead sees this; the server refuses the command elsewhere.
 _SERVER_OPS_PROTOCOL = (
     "propose_server_op {op_id, params, reason} asks the owner to run one maintenance operation "
@@ -1266,6 +1288,8 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
     if snapshot.owner_event is not None:
         lines.append("owner_event: " + json.dumps(snapshot.owner_event, ensure_ascii=False))
     lines.append("result_context: " + json.dumps(volatile, ensure_ascii=False))
+    if snapshot.result_context.get("server_op_finished"):
+        lines.append(_SERVER_OP_FINISHED_PROTOCOL)
     return "\n".join(lines)
 
 

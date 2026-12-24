@@ -59,7 +59,7 @@ from vuzol.storage.models import (
 from vuzol.storage.types import USER_TERMINAL_TASK_STATUSES, DeliveryStatus, WorkPackageStatus
 from vuzol.storage.unit_of_work import UnitOfWork
 
-PROMPT_REVISION = "project-planner.v8"
+PROMPT_REVISION = "project-planner.v9"
 PLAN_EVENTS = {"plan_requested", "plan_ready", "plan_failed", "planning_requested"}
 
 
@@ -606,7 +606,9 @@ def planner_request(
         "characters, scope and checks concise. Flag blockers and risks explicitly in summary "
         "(for example a stub function) and suggested_risk; do not hide them in technical fields. "
         "Plan the whole goal in this revision: the owner approves it once, so do not leave "
-        "known steps for later revisions. Every item must change project files: do not create "
+        "known steps for later revisions. Every item must change project files or deliver data "
+        "to /data/outputs; an item whose deliverable is data (run a collection, build a "
+        "dataset) needs no repository edit and must not be given a dummy one. Do not create "
         "items that only check, review or verify; put such checks into trusted_checks and "
         "completion_criteria of the item whose change they check. The whole goal is verified "
         "automatically after the last item. Check in the repository now any fact the goal "

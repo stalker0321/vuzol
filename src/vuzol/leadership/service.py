@@ -717,6 +717,11 @@ class LeadershipCommandService:
                 note = _SNAPSHOT_UNREADABLE
             elif pending:
                 key = f"lead:verify:{goal.id}:{goal.scope_revision}:{head}"
+                if pending[0].get("outputs") is not None:
+                    from vuzol.workflows.result_approval import envelope_hash
+
+                    # One commit can be judged again once its data changed.
+                    key = f"{key}:{envelope_hash({'outputs': pending[0]['outputs']})[:16]}"
                 if await _wakeup_finished(session, key):
                     # It already ran and left the head unjudged: ask, do not re-run it.
                     note = _VERIFICATION_NO_VERDICT
@@ -1502,6 +1507,7 @@ _FAILURES = {
     "provider_unavailable": "модель была недоступна во время {step}",
     "provider_request_invalid": "модель отклонила запрос во время {step}",
     "budget_exhausted": "закончился бюджет пункта во время {step}",
+    "executor_blocked": "исполнитель сообщил, что не может выполнить задачу",
     "no_compatible_profile": "нет подходящей модели для {step}",
     "approved_result_not_applied": "одобренный результат не удалось применить",
     "reviewer_output_invalid": "модель-ревьюер несколько раз ответила в неверном формате",

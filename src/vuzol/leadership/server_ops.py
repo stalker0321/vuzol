@@ -6,7 +6,7 @@ import uuid
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vuzol.discussion.domain import DomainError
 from vuzol.leadership.persistence import ManagedGoal
@@ -78,6 +78,56 @@ async def propose_server_op(
     return request
 
 
+async def has_open_server_op(session: AsyncSession, goal_id: uuid.UUID) -> bool:
+    """An operation this goal asked for is still waiting for the owner or the server."""
+    return (
+        await session.scalar(
+            select(ServerOpRequest.id)
+            .where(
+                ServerOpRequest.goal_id == goal_id,
+                ServerOpRequest.state.in_(("proposed", "approved", "running")),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+async def close_answered_draft(
+    factory: async_sessionmaker[AsyncSession], request_id: uuid.UUID
+) -> None:
+    """The owner refused the only thing a draft goal asked for: nothing is left to wait for.
+
+    An open draft would take in the next, unrelated request.
+    """
+    from vuzol.leadership.actor import server_agent_principal
+    from vuzol.leadership.commands import LeadCommand
+    from vuzol.leadership.service import LeadershipCommandService
+
+    async with factory() as session:
+        request = await session.get(ServerOpRequest, request_id)
+        goal = await session.get(ManagedGoal, request.goal_id) if request is not None else None
+        if (
+            goal is None
+            or goal.lifecycle != "draft"
+            or goal.current_package_id is not None
+            or await has_open_server_op(session, goal.id)
+        ):
+            return
+        command = LeadCommand(
+            name="cancel_goal",
+            project_id=goal.project_id,
+            goal_id=goal.id,
+            expected_version=goal.version,
+            idempotency_key=f"lead:server-op-cancelled:{request_id}",
+            payload={},
+            reason="done_in_place",
+        )
+    await LeadershipCommandService(factory, enabled=True).apply_agent(
+        server_agent_principal(command.project_id), "worker", command
+    )
+
+
 async def recent_server_ops(session: AsyncSession, project_id: str) -> list[dict[str, Any]]:
     """The latest operations with their results, so the lead can act on what it asked for."""
     rows = await session.scalars(
@@ -88,6 +138,7 @@ async def recent_server_ops(session: AsyncSession, project_id: str) -> list[dict
     )
     return [
         {
+            "id": str(row.id),
             "op_id": row.op_id,
             "params": row.params,
             "state": row.state,

@@ -1,11 +1,13 @@
 """Step 06 handler adapter for safe model-only provider calls."""
 
+import asyncio
 import hashlib
 import json
 import uuid
 from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -32,6 +34,12 @@ from vuzol.execution.access import (
 )
 from vuzol.execution.artifacts import ArtifactStore
 from vuzol.execution.commit_messages import DatabaseCommitMessageResolver
+from vuzol.execution.data_outputs import (
+    OutputsSnapshot,
+    build_receipt,
+    snapshot_outputs,
+    step_receipt,
+)
 from vuzol.execution.efficiency import measure_efficiency
 from vuzol.execution.worktrees import WorktreeService
 from vuzol.interpretation.domain import TaskAction, TaskDraft
@@ -101,7 +109,9 @@ _SANDBOX_ENVIRONMENT_NOTE = (
     "datasets, large generated exports and reports) MUST be written to /data/outputs. It "
     "persists across tasks and nodes, including remote nodes such as gcp. The gitignored "
     "data/ directory in /workspace is temporary and is lost with the container; never rely "
-    "on it for persistent data.\n"
+    "on it for persistent data. Vuzol records what you add or change there, so a task whose "
+    "deliverable is data needs no repository edit to prove it; end a data task by writing a "
+    "short summary.json or manifest.json next to the data (counts, coverage, known gaps).\n"
     "- The sandbox has no open internet access: never run pip install (or any other "
     "package install) during execution. Use the Python standard library or already "
     "installed packages, or declare external packages in requirements.txt or "
@@ -113,6 +123,51 @@ _SANDBOX_ENVIRONMENT_CONTEXT = ContextItem(
     content=_SANDBOX_ENVIRONMENT_NOTE,
     content_hash=hashlib.sha256(_SANDBOX_ENVIRONMENT_NOTE.encode("utf-8")).hexdigest(),
 )
+
+
+# The last line of a code worker that could not do its task. Without it a worker that gave up
+# still "succeeded", and whatever scratch file it left went on to checks and approval.
+_EXECUTOR_BLOCKED_MARKER = "VUZOL_BLOCKED:"
+_EXECUTOR_BLOCKED_INSTRUCTION = (
+    "If the task cannot be completed, do not leave placeholder or scratch files as a result: "
+    f"end your final answer with one line '{_EXECUTOR_BLOCKED_MARKER} <exact reason>'. "
+    "Never write this line when the task is done."
+)
+
+
+def executor_blocker(text: str | None) -> str | None:
+    """The reason on the final marker line; the marker anywhere else is ordinary text."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    last = lines[-1].strip("`*_ ")
+    if not last.startswith(_EXECUTOR_BLOCKED_MARKER):
+        return None
+    return last.removeprefix(_EXECUTOR_BLOCKED_MARKER).strip(" *`") or "no reason given"
+
+
+def _refused_before_generation(failure: ProviderFailure) -> bool:
+    """An account refusal that reports no tokens generated none."""
+    usage = failure.usage
+    if failure.category is ProviderErrorCategory.AUTHENTICATION:
+        return usage is None
+    return failure.category is ProviderErrorCategory.QUOTA_EXHAUSTED and (
+        usage is None
+        or (usage.input_tokens is None and usage.output_tokens is None and usage.cost_units is None)
+    )
+
+
+async def _snapshot_outputs(
+    root: Path, previous: OutputsSnapshot | None = None
+) -> OutputsSnapshot | None:
+    """Evidence only: an unreadable directory leaves no receipt and never fails the work."""
+    try:
+        return await asyncio.to_thread(snapshot_outputs, root, previous)
+    except OSError as error:
+        get_logger(__name__).warning(
+            "provider.outputs_snapshot_failed", extra={"error_type": type(error).__name__}
+        )
+        return None
 
 
 class ProviderStepHandler:
@@ -130,6 +185,7 @@ class ProviderStepHandler:
         research_retriever: str = "approved-http",
         dependency_provisioning_enabled: bool = False,
         worker_mcp_servers: Mapping[str, str] | None = None,
+        data_root: Path | None = None,
     ) -> None:
         self._factory = factory
         self._registries = registries
@@ -144,6 +200,7 @@ class ProviderStepHandler:
         self._research_retriever = research_retriever
         self._dependency_provisioning_enabled = dependency_provisioning_enabled
         self._worker_mcp_servers = dict(worker_mcp_servers or {})
+        self._data_root = data_root
         self._commit_messages = DatabaseCommitMessageResolver(factory)
 
     def _accounting(
@@ -312,6 +369,8 @@ class ProviderStepHandler:
         access: WorktreeAccessLease | None,
     ) -> StepOutcome:
         provider_request, _profile_id, reservation_id, configuration_revision = built
+        outputs_root = await self._outputs_root(request)
+        outputs_before = await _snapshot_outputs(outputs_root) if outputs_root is not None else None
         try:
             result = await adapter.execute(provider_request, profile, cancellation)
             if provider_request.output_schema_version == "discussion-text-reply.v2":
@@ -341,13 +400,9 @@ class ProviderStepHandler:
                 )
             try:
                 async with self._factory.begin() as session:
-                    if (
-                        failure.category is ProviderErrorCategory.AUTHENTICATION
-                        and failure.usage is None
-                    ):
-                        # Authentication rejection happens before generation. Charging the
-                        # full reservation fabricates usage and can prevent a retry on a
-                        # newly selected provider.
+                    if _refused_before_generation(failure):
+                        # Charging the full reservation fabricates usage and can prevent a
+                        # retry on a newly selected provider or after the quota is back.
                         await release_reservation(
                             session, reservation_id=reservation_id, token=request.lease
                         )
@@ -375,10 +430,7 @@ class ProviderStepHandler:
                         failure=failure,
                     )
             except LeaseLost:
-                if (
-                    failure.category is ProviderErrorCategory.AUTHENTICATION
-                    and failure.usage is None
-                ):
+                if _refused_before_generation(failure):
                     await self._record_late_release(request, reservation_id=reservation_id)
                 else:
                     await self._record_late_receipt(
@@ -394,6 +446,9 @@ class ProviderStepHandler:
                         outcome=failure.category.value,
                     )
             await self._retain_active_worktree(request)
+            # The next attempt starts from these files: without the receipt its own
+            # comparison would call the finished part of the work "no change".
+            partial = await self._outputs_receipt(request, outputs_root, outputs_before)
             return StepOutcome(
                 kind=(
                     OutcomeKind.BLOCKED
@@ -404,7 +459,11 @@ class ProviderStepHandler:
                         else OutcomeKind.PERMANENT_FAILURE
                     )
                 ),
-                result={},
+                result=(
+                    {"outputs_receipt": partial}
+                    if partial is not None and partial["changed"]
+                    else {}
+                ),
                 category=failure.category.value,
                 summary=failure.safe_summary,
                 unknown_effects=False,
@@ -474,10 +533,52 @@ class ProviderStepHandler:
             "output_schema_version": provider_request.output_schema_version,
             "finish_reason": result.finish_reason,
         }
+        receipt = await self._outputs_receipt(request, outputs_root, outputs_before)
+        if receipt is not None:
+            outcome_result["outputs_receipt"] = receipt
         efficiency = self._measure_efficiency(request, profile, result)
         if efficiency is not None:
             outcome_result["efficiency"] = efficiency
+        blocker = executor_blocker(result.text) if request.step_type == "execute_code" else None
+        if blocker is not None:
+            return StepOutcome(
+                kind=OutcomeKind.BLOCKED,
+                result={"outputs_receipt": receipt} if receipt and receipt["changed"] else {},
+                category="executor_blocked",
+                summary=blocker[:500],
+                unknown_effects=False,
+            )
         return StepOutcome.succeeded(outcome_result)
+
+    async def _outputs_root(self, request: StepExecutionRequest) -> Path | None:
+        """The host side of this step's /data/outputs mount."""
+        if self._data_root is None or request.step_type != "execute_code":
+            return None
+        async with self._factory() as session:
+            project_id = await session.scalar(
+                select(Worktree.project_id).where(Worktree.run_id == request.run_id)
+            )
+        return self._data_root / project_id / "outputs" if project_id else None
+
+    async def _outputs_receipt(
+        self,
+        request: StepExecutionRequest,
+        root: Path | None,
+        before: OutputsSnapshot | None,
+    ) -> dict[str, Any] | None:
+        if root is None or before is None:
+            return None
+        after = await _snapshot_outputs(root, before)
+        if after is None:
+            return None
+        return await asyncio.to_thread(
+            build_receipt,
+            root,
+            before,
+            after,
+            earlier=step_receipt(request.payload),
+            redaction_patterns=self._redaction_patterns,
+        )
 
     def _measure_efficiency(
         self,
@@ -1256,6 +1357,8 @@ class ProviderStepHandler:
                         "Cite repository paths/lines or retrieved URLs, distinguish evidence "
                         "from assumptions, and address every requested outcome. Do not edit files."
                     )
+                if step.step_type == "execute_code":
+                    instruction = f"{instruction} {_EXECUTOR_BLOCKED_INSTRUCTION}"
                 context = (
                     *context,
                     ContextItem(
@@ -1397,7 +1500,8 @@ def repair_context_item(step: Step) -> ContextItem | None:
                 "task scope, cite sources and disclose limitations. Do not edit repository files."
                 if step.step_type == "execute_agent"
                 else "Repair the existing worktree so the local validation/review findings pass. "
-                "Keep the original task scope; do not replace or bypass trusted gates."
+                "Keep the original task scope; do not replace or bypass trusted gates. "
+                + _EXECUTOR_BLOCKED_INSTRUCTION
             ),
             "evidence": allowed,
         },

@@ -169,10 +169,16 @@ def _exclusions(
     ):
         reasons.append(ExclusionReason.LAUNCH_MODE)
     if not state.healthy and (state.unhealthy_until is None or state.unhealthy_until > now):
-        reasons.append(ExclusionReason.UNHEALTHY)
+        # An exhausted quota is its own reason: "unhealthy" on top of it hid that the
+        # profile only has to be waited for.
+        reasons.append(
+            ExclusionReason.QUOTA
+            if state.quota_state is QuotaState.EXHAUSTED
+            else ExclusionReason.UNHEALTHY
+        )
     if state.rate_limit_until is not None and state.rate_limit_until > now:
         reasons.append(ExclusionReason.RATE_LIMITED)
-    if state.quota_state is QuotaState.EXHAUSTED:
+    if state.healthy and state.quota_state is QuotaState.EXHAUSTED:
         reasons.append(ExclusionReason.QUOTA)
     if profile.context_limit is not None and request.estimated_input_tokens > profile.context_limit:
         reasons.append(ExclusionReason.CONTEXT_LIMIT)

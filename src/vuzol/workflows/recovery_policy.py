@@ -34,6 +34,12 @@ BACKPRESSURE_CATEGORIES = frozenset(
     }
 )
 
+# Waits for a provider quota end at its reset, hours later, so they have their own cap and
+# do not count against the recovery deadline. Not a RecoveryPolicy field: persisted policies
+# of running tasks predate it.
+QUOTA_CATEGORY = "quota_exhausted"
+QUOTA_WAIT_CAP = 12
+
 REPAIRABLE_CATEGORY_PREFIXES = ("validation_", "review_")
 REPAIRABLE_STEP_TYPES = frozenset({"validate", "review"})
 
@@ -77,6 +83,14 @@ def recovery_policy_from_settings(settings: object) -> RecoveryPolicy:
         backpressure_wait_cap=int(getattr(settings, "max_backpressure_waits", 5)),
         recovery_deadline_seconds=int(getattr(settings, "recovery_deadline_seconds", 3_600)),
     )
+
+
+def quota_wait_count(payload: object, budget_epoch: int) -> int:
+    """Quota refusals of this step since the last explicit retry."""
+    raw = payload.get("quota_waits") if isinstance(payload, Mapping) else None
+    if not isinstance(raw, Mapping) or raw.get("epoch") != budget_epoch:
+        return 0
+    return int(raw.get("count", 0))
 
 
 def is_backpressure(category: str | None) -> bool:
@@ -132,6 +146,7 @@ class RecoveryState:
     repair_count: int = 0
     task_repair_count: int = 0
     backpressure_count: int = 0
+    quota_wait_count: int = 0
     deadline_exceeded: bool = False
 
     @property
@@ -152,6 +167,10 @@ def decide_recovery(
 
     if state.unknown_effects:
         return RecoveryAction.ATTENTION
+    if state.category == QUOTA_CATEGORY:
+        if state.quota_wait_count >= QUOTA_WAIT_CAP:
+            return RecoveryAction.ATTENTION
+        return RecoveryAction.WAIT
     if state.deadline_exceeded:
         return RecoveryAction.ATTENTION
     if is_backpressure(state.category):
@@ -184,6 +203,7 @@ def recovery_attempt_summary(state: RecoveryState, action: RecoveryAction) -> di
         "repair_count": state.repair_count,
         "task_repair_count": state.task_repair_count,
         "backpressure_count": state.backpressure_count,
+        "quota_wait_count": state.quota_wait_count,
         "category": normalize_failure_category(state.category),
         "step_type": state.step_type,
     }

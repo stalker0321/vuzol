@@ -21,6 +21,18 @@ This file records completed implementation changes, not plans or speculative ide
 - Owner alerts name what broke and what to do. A stopped task reaches the lead first, an
   earlier attempt at the same item is never announced again, and planner limits that resume
   by themselves raise no alert.
+- Data in `/data/outputs` is a result of its own. The executor records what each run added or
+  changed there (names, sizes, hashes, row counts, short excerpts of summary and manifest
+  files); item review, approval and goal review see that receipt, and a goal that delivered
+  only data can finish without a repository edit. A repair with neither file changes nor new
+  data is still refused (planner prompt v9).
+- After an independent reviewer has rejected a run, only an independent review can pass it. A
+  worker that cannot do its task ends with `VUZOL_BLOCKED: <reason>` and stops the task.
+- An exhausted provider quota excludes a profile until its reset, or for 30 minutes to 4 hours
+  when the reset is unknown, instead of until the next configuration change. The task stays
+  queued, says when it continues and resumes by itself.
+- A finished server operation wakes the lead to read its output and propose the next step
+  (prompt v27).
 - An unreadable review is redone once and then goes to the fallback reviewer; a repair after
   an empty repair still sees the review it must satisfy.
 

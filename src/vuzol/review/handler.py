@@ -36,7 +36,7 @@ from vuzol.review.policy import (
     resolve_review_plan,
 )
 from vuzol.review.signals import scan_suspicious_patterns
-from vuzol.storage.models import Run, Step, Task, Worktree
+from vuzol.storage.models import ReviewOutcomeHistory, Run, Step, Task, Worktree
 from vuzol.storage.records import LeaseToken
 from vuzol.storage.types import RiskLevel, StepStatus, WorktreeDeliveryState
 from vuzol.workflows.domain import OutcomeKind, StepOutcome
@@ -304,22 +304,28 @@ class ResultReviewHandler:
                     for index, item in enumerate(batch, start=1)
                 )
 
+        claims: list[tuple[str, str, str]] = []
         if structured.get("no_change") is True:
             reason = structured.get("no_change_reason")
-            claim = json.dumps(
-                {
-                    "no_change": True,
-                    "no_change_reason": reason[:2_000] if isinstance(reason, str) else "",
-                },
-                ensure_ascii=True,
-            )
+            claim = {
+                "no_change": True,
+                "no_change_reason": reason[:2_000] if isinstance(reason, str) else "",
+            }
+            claims.append(("no_change_result", "validation", json.dumps(claim, ensure_ascii=True)))
+        outputs = structured.get("outputs")
+        if isinstance(outputs, dict):
+            claims.append(("outputs_receipt", "outputs", json.dumps(outputs, ensure_ascii=True)))
+        if claims:
             batch = (
                 *work_context,
-                ContextItem(
-                    source="no_change_result",
-                    reference=f"validation:{request.run_id}",
-                    content=claim,
-                    content_hash=hashlib.sha256(claim.encode()).hexdigest(),
+                *(
+                    ContextItem(
+                        source=source,
+                        reference=f"{reference}:{request.run_id}",
+                        content=content,
+                        content_hash=hashlib.sha256(content.encode()).hexdigest(),
+                    )
+                    for source, reference, content in claims
                 ),
             )
             work_context = tuple(
@@ -360,11 +366,14 @@ class ResultReviewHandler:
                 summary=f"Mechanical review blocked: {blockers[0].classification}.",
             )
 
-        requires_independent_level = _requires_independent_for(risk, inspection.changed_files)
-        if report or requires_independent_level:
+        requires_independent = report or _requires_independent_for(risk, inspection.changed_files)
+        if not requires_independent:
+            async with self._factory() as session:
+                requires_independent = await _independently_rejected(session, request.run_id)
+        if requires_independent:
             if self._independent is None:
                 raise IndependentReviewError(
-                    "high or privileged risk requires an independent model reviewer, "
+                    "this result requires an independent model reviewer, "
                     "but none is configured on this worker"
                 )
             verdict = await self._independent.review(
@@ -589,6 +598,32 @@ def runtime_risk(current: RiskLevel, inspection: GitInspection) -> RiskLevel:
     elif len(inspection.changed_files) > 5 or len(inspection.diff) > 4_000:
         measured = RiskLevel.MEDIUM
     return max((current, measured), key=lambda value: _RISK_ORDER[value])
+
+
+async def _independently_rejected(session: AsyncSession, run_id: uuid.UUID) -> bool:
+    """An independent reviewer already refused a result of this run.
+
+    Live (task 15930062): the repairs of a rejected result left one scratch file.
+    That small diff alone needed no model review, so a mechanical pass replaced the
+    rejection and the failed work became an approval request.
+    """
+    return (
+        await session.scalar(
+            select(ReviewOutcomeHistory.id)
+            .where(
+                ReviewOutcomeHistory.run_id == run_id,
+                ReviewOutcomeHistory.review_kind == "independent",
+                ReviewOutcomeHistory.verdict.not_in(
+                    (
+                        ReviewVerdictKind.PASSED.value,
+                        ReviewVerdictKind.PASSED_WITH_WARNINGS.value,
+                    )
+                ),
+            )
+            .limit(1)
+        )
+        is not None
+    )
 
 
 def _requires_independent_for(risk: RiskLevel, changed_files: tuple[str, ...]) -> bool:

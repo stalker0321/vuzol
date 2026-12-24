@@ -103,7 +103,7 @@ SELECT CASE WHEN EXISTS (SELECT 1 FROM claimed) THEN 'claimed'
 SQL
 }
 
-# Stores the result, closes the card and posts the output, all or nothing.
+# Stores the result, closes the card, posts the output and wakes the lead, all or nothing.
 finish() {
   sql -v id="$1" -v state="$2" -v icon="$3" -v verdict="$4" \
     -v output="$(cat "$WORK/plain")" -v html="$(cat "$WORK/html")" <<'SQL'
@@ -111,7 +111,23 @@ WITH done AS (
   UPDATE server_op_requests
   SET state = :'state', output = :'output', finished_at = now()
   WHERE id = (:'id')::uuid AND state = 'running'
-  RETURNING id, chat_id, thread_id, card_message_id, title
+  RETURNING id, project_id, goal_id, op_id, chat_id, thread_id, card_message_id, title
+), live AS (
+  -- A project has at most one live goal. The one that asked may have ended meanwhile;
+  -- its successor then follows up.
+  SELECT goal.id AS goal_id, done.id AS request_id, done.op_id
+  FROM done JOIN managed_goals AS goal ON goal.project_id = done.project_id
+  WHERE goal.lifecycle IN ('draft', 'active', 'waiting', 'paused')
+), wakeup AS (
+  INSERT INTO transactional_outbox
+    (id, destination, operation_type, linked_entity_type, linked_entity_id,
+     idempotency_key, payload, status, attempt_count, last_error_ambiguous, lease_generation)
+  SELECT gen_random_uuid(), 'project_lead', 'lead_wakeup', 'managed_goal', goal_id,
+    'lead:server-op:' || request_id,
+    jsonb_build_object('goal_id', goal_id, 'wakeup_kind', 'server_op_finished',
+      'server_op_id', request_id, 'op_id', op_id, 'op_status', :'state'),
+    'pending', 0, false, 0
+  FROM live
 ), card AS (
   INSERT INTO transactional_outbox
     (id, destination, operation_type, linked_entity_type, linked_entity_id,

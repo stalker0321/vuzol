@@ -755,7 +755,7 @@ def _review_fixture(tmp_path):
     )
     session = MagicMock(
         get=AsyncMock(side_effect=[step, run, task]),
-        scalar=AsyncMock(side_effect=[validate, worktree]),
+        scalar=AsyncMock(side_effect=[validate, worktree, None]),
     )
     git = MagicMock(
         require_clean_worktree=AsyncMock(),
@@ -1056,3 +1056,57 @@ def test_mechanical_findings_keep_warning_severity_and_evidence_location():
     assert finding.classification == "arbitrary_skip"
     assert finding.line == 1 and finding.path is None
     assert "not ready" in finding.summary
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("verdict_kind", ["changes_required", "pass", "missing"])
+async def test_a_rejected_run_never_passes_on_a_mechanical_check(tmp_path, verdict_kind):
+    """Task 15930062: one leftover scratch file turned a rejection into an approval request."""
+    from vuzol.review.domain import ReviewVerdict
+
+    setup = _review_fixture(tmp_path)
+    setup.session.scalar.side_effect = [setup.validate, setup.worktree, uuid.uuid4()]
+    if verdict_kind != "missing":
+        inspection = await setup.handler._git.inspect()
+        setup.handler._independent = MagicMock(
+            review=AsyncMock(
+                return_value=ReviewVerdict(
+                    verdict=ReviewVerdictKind(verdict_kind),
+                    review_kind="independent",
+                    risk="low",
+                    base_commit=setup.worktree.base_commit,
+                    result_commit=inspection.head,
+                    diff_hash=inspection.diff_hash,
+                    changed_files=inspection.changed_files,
+                    findings=(),
+                    summary="Judged again",
+                )
+            )
+        )
+    outcome = await setup.handler.execute(setup.request, CancellationContext())
+    if verdict_kind == "missing":
+        assert (outcome.kind, outcome.category) == (
+            OutcomeKind.BLOCKED,
+            "independent_review_required",
+        )
+        return
+    setup.handler._independent.review.assert_awaited_once()
+    assert outcome.result["review_kind"] == "independent"
+    assert (outcome.kind is OutcomeKind.SUCCEEDED) is (verdict_kind == "pass")
+
+
+@pytest.mark.anyio
+async def test_the_outputs_receipt_reaches_the_independent_reviewer(tmp_path):
+    from vuzol.review.independent import IndependentReviewError
+
+    setup = _review_fixture(tmp_path)
+    setup.task.risk = RiskLevel.HIGH
+    receipt = {"schema_version": "outputs-receipt.v1", "changed": True, "files": []}
+    setup.validate.result["structured_output"].update(outputs=receipt, no_change=True)
+    reviewer = MagicMock(review=AsyncMock(side_effect=IndependentReviewError("stop here")))
+    setup.handler._independent = reviewer
+    await setup.handler.execute(setup.request, CancellationContext())
+    claim, item = reviewer.review.await_args.kwargs["work_context"]
+    assert (claim.source, item.source) == ("no_change_result", "outputs_receipt")
+    assert item.reference.endswith(":part-2-of-2")
+    assert json.loads(item.content) == receipt

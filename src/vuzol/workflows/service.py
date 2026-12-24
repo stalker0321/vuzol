@@ -44,6 +44,7 @@ from vuzol.workflows.locking import lock_task_run_step
 from vuzol.workflows.recovery_policy import (
     DEFAULT_RECOVERY_POLICY,
     FINGERPRINT_SCHEMA,
+    QUOTA_CATEGORY,
     RecoveryAction,
     RecoveryPolicy,
     RecoveryState,
@@ -51,6 +52,7 @@ from vuzol.workflows.recovery_policy import (
     decide_recovery,
     failure_fingerprint,
     fingerprint_components,
+    quota_wait_count,
     recovery_attempt_summary,
 )
 from vuzol.workflows.result_approval import envelope_hash
@@ -276,6 +278,11 @@ async def commit_step_outcome(
     if run.status is RunStatus.PAUSED:
         # A paused run cannot authorize a late outcome, even for old persisted leases.
         raise LeaseLost(f"parent run is paused: {run.id}")
+    if outcome.kind is not OutcomeKind.SUCCEEDED and outcome.result:
+        partial = outcome.result.get("outputs_receipt")
+        if partial is not None:
+            # Files a failed attempt already delivered stay part of this step's work.
+            step.payload = {**step.payload, "outputs_receipt": partial}
     if outcome.kind is OutcomeKind.SUCCEEDED:
         await transition_step(session, step, StepStatus.COMPLETED, actor_type="worker")
         step.result = outcome.result
@@ -309,7 +316,16 @@ async def commit_step_outcome(
                 step.attempt_count -= 1
             step.payload = {
                 **step.payload,
-                "backpressure_count": state.backpressure_count + 1,
+                **(
+                    {
+                        "quota_waits": {
+                            "epoch": _locked_task.budget_epoch,
+                            "count": state.quota_wait_count + 1,
+                        }
+                    }
+                    if outcome.category == QUOTA_CATEGORY
+                    else {"backpressure_count": state.backpressure_count + 1}
+                ),
             }
         elif action is RecoveryAction.RETRY:
             await transition_step(session, step, StepStatus.QUEUED, actor_type="worker")
@@ -1077,6 +1093,7 @@ async def _build_recovery_state(
         repair_count=int(payload.get("repair_count", 0)),
         task_repair_count=task_repair_count,
         backpressure_count=int(payload.get("backpressure_count", 0)),
+        quota_wait_count=quota_wait_count(payload, task.budget_epoch if task is not None else 0),
         deadline_exceeded=_recovery_deadline_exceeded(run, step, policy),
     )
     return state, components

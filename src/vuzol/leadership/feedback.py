@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vuzol.execution.data_outputs import outputs_summary
 from vuzol.leadership.evidence import GOAL_HEAD_CHECKER, _current_head
 from vuzol.leadership.persistence import ManagedGoal, ManagedGoalEvidence
 from vuzol.storage.models import MaterializationLink, PlanRevision, Run, Step, WorkPackage
@@ -19,13 +20,17 @@ MAX_ROWS = 8
 def no_change_claim(structured: dict[str, Any]) -> dict[str, Any]:
     """Project the bounded executor claim without presenting it as verified fact."""
 
+    delivered = outputs_summary(structured.get("outputs"))
+    # Recorded by the system, unlike the executor's own explanation below.
+    outputs = {"outputs_changed": delivered} if delivered is not None else {}
     if structured.get("no_change") is not True:
-        return {}
+        return outputs
     reason = structured.get("no_change_reason")
     return {
         "no_change": True,
         "no_change_reason": reason[:2_000] if isinstance(reason, str) else "",
         "no_change_reason_untrusted": True,
+        **outputs,
     }
 
 

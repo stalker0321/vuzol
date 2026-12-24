@@ -95,8 +95,10 @@ evaluated in order; the default is fail-closed `attention`:
 | Condition | Action |
 |---|---|
 | `unknown_effects` | `attention` (never retry) |
+| `quota_exhausted` and fewer than 12 quota waits since the last explicit retry | `wait` until the quota is back (own cap, no deadline) |
+| `quota_exhausted` and the quota wait cap reached | `attention` |
 | recovery deadline exceeded (`run.started_at` + policy) | `attention` |
-| backpressure category (`disk_pressure`, `rate_limited`, `quota_exhausted`, `provider_unavailable`) and waits remain | `wait` (requeue later, refund attempt) |
+| backpressure category (`disk_pressure`, `rate_limited`, `provider_unavailable`) and waits remain | `wait` (requeue later, refund attempt) |
 | backpressure category and wait cap reached | `attention` |
 | repairable `validate`/`review` failure whose fingerprint is already in history | `attention` (identical / A→B→A) |
 | repairable and per-step repair cap reached | `attention` |

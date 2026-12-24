@@ -304,6 +304,7 @@ async def test_resolve_route_pins_honors_worker_override_and_remote_pi_fallback(
         attempt=1,
         estimated_input=1000,
         requested_output=1000,
+        states={},
     )
     assert isinstance(pins, _RoutePinResolution)
     assert pins.trusted_profile_id == "agy-a-neon"
@@ -332,6 +333,7 @@ async def test_resolve_route_pins_honors_worker_override_and_remote_pi_fallback(
         attempt=1,
         estimated_input=1000,
         requested_output=1000,
+        states={},
     )
     assert isinstance(pins_remote, _RoutePinResolution)
     assert pins_remote.trusted_profile_id == "pi-opencode-go-a"

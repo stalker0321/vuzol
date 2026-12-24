@@ -149,3 +149,25 @@ def test_attempt_summary_is_operator_visible() -> None:
 def test_default_policy_is_bounded() -> None:
     assert DEFAULT_RECOVERY_POLICY.step_repair_cap == 3
     assert DEFAULT_RECOVERY_POLICY.task_repair_cap >= DEFAULT_RECOVERY_POLICY.step_repair_cap
+
+
+def test_quota_waits_past_the_deadline_under_its_own_cap() -> None:
+    from vuzol.workflows.recovery_policy import (
+        QUOTA_WAIT_CAP,
+        decide_recovery,
+        quota_wait_count,
+    )
+
+    refused = {"category": "quota_exhausted", "step_type": "execute_code"}
+    waiting = _repairable(
+        **refused, deadline_exceeded=True, backpressure_count=99, quota_wait_count=1
+    )
+    assert decide_recovery(waiting) is RecoveryAction.WAIT
+    spent = _repairable(**refused, quota_wait_count=QUOTA_WAIT_CAP)
+    assert decide_recovery(spent) is RecoveryAction.ATTENTION
+    unknown = _repairable(**refused, unknown_effects=True)
+    assert decide_recovery(unknown) is RecoveryAction.ATTENTION
+    # An explicit retry starts a new epoch and a new count.
+    payload = {"quota_waits": {"epoch": 2, "count": 5}}
+    assert (quota_wait_count(payload, 2), quota_wait_count(payload, 3)) == (5, 0)
+    assert quota_wait_count({}, 0) == 0

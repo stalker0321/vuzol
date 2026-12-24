@@ -110,6 +110,10 @@ async def apply_server_op_control(
         await uow.inbox.mark_processed(
             inbox_id, entity_type="server_op_request", entity_id=update.server_op_id
         )
+    if result.reason == "server_op_cancelled" and update.server_op_id is not None:
+        from vuzol.leadership.server_ops import close_answered_draft
+
+        await close_answered_draft(session_factory, update.server_op_id)
     return result
 
 

@@ -1,6 +1,7 @@
 """Transactional provider routing, budget reservation, and fenced step claim."""
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -58,7 +59,7 @@ from vuzol.providers.budgets import (
 )
 from vuzol.providers.catalog import CONVERSATION_TASK_TYPE
 from vuzol.providers.control import ceiling_is_admission_only
-from vuzol.providers.domain import EffectiveProfileState
+from vuzol.providers.domain import EffectiveProfileState, ProviderErrorCategory, QuotaState
 from vuzol.providers.fallback_policy import should_fallback_provider
 from vuzol.providers.health import effective_health
 from vuzol.providers.policy import (
@@ -78,6 +79,7 @@ from vuzol.telegram.projections import (
     enqueue_project_status_dashboard,
     enqueue_terminal_task_projections,
 )
+from vuzol.workflows.recovery_policy import quota_wait_count
 from vuzol.workflows.transitions import transition_run, transition_step, transition_task
 
 PROVIDER_STEP_ROLES: dict[str, ProviderRole] = {
@@ -240,6 +242,7 @@ async def claim_routed_step(
             attempt=attempt,
             estimated_input=estimated_input,
             requested_output=requested_output,
+            states=states,
         )
         if isinstance(pins, _RouteRejection):
             await _apply_rejection(
@@ -263,11 +266,17 @@ async def claim_routed_step(
             requested_output=requested_output,
             pins=pins,
         )
+        now = datetime.now(UTC)
         policy_request = substitute_account(
             policy_request,
             profiles,
             states,
-            unusable_accounts=await unusable_accounts(session, profiles, datetime.now(UTC)),
+            unusable_accounts=await unusable_accounts(session, profiles, now)
+            | {
+                profile.account_id
+                for profile in profiles
+                if profile.account_id is not None and _waits_for_quota(states.get(profile.id))
+            },
         )
         pin_family_ids = policy_request.restrict_to_profile_ids
         decision = select_profile(policy_request, profiles, states)
@@ -281,6 +290,19 @@ async def claim_routed_step(
         )
         if not ordered and _temporarily_unavailable(decision):
             continue
+        # A chat turn answers now, so only task work waits for the quota to come back.
+        if not ordered and task.task_type != "discussion_agent_internal":
+            waiting = _quota_wait(decision, states, now)
+            if waiting is not None:
+                if profile_ids is None:
+                    await _wait_for_quota(
+                        session,
+                        step=step,
+                        task=task,
+                        model=registries.profiles.get(waiting[1]).model,
+                        until=waiting[0],
+                    )
+                continue
         attempt_result = await _reserve_first_eligible_profile(
             session,
             settings=settings,
@@ -423,7 +445,8 @@ async def _attempt_counts(session: AsyncSession, step: Step, task: Task) -> tupl
         )
         or 0
     )
-    return decision_count, provider_call_count
+    # A quota refusal is waited out under its own cap; it must not use up the model calls.
+    return decision_count, provider_call_count - quota_wait_count(step.payload, task.budget_epoch)
 
 
 async def _apply_rejection(
@@ -519,6 +542,7 @@ def _resolve_retry_fallback(
     step: Step,
     *,
     attempt: int,
+    states: Mapping[str, EffectiveProfileState],
 ) -> tuple[str | None, tuple[str, ...]] | _RouteRejection:
     retry_failed_profile_id = step.payload.get("retry_failed_profile_id")
     failed_profile_id = (
@@ -537,6 +561,12 @@ def _resolve_retry_fallback(
         else None
     )
     if failed_profile_id is None:
+        return None, ()
+    failure = step.payload.get("retry_failed_category") or step.failure_category
+    if failure == ProviderErrorCategory.QUOTA_EXHAUSTED.value and not _waits_for_quota(
+        states.get(failed_profile_id)
+    ):
+        # The quota came back: the profile is as good as before the refusal.
         return None, ()
     try:
         allowed_fallbacks = registries.profiles.get(failed_profile_id).fallback_profile_ids
@@ -602,8 +632,9 @@ async def _resolve_route_pins(
     attempt: int,
     estimated_input: int,
     requested_output: int,
+    states: Mapping[str, EffectiveProfileState],
 ) -> _RoutePinResolution | _RouteRejection:
-    retry_resolution = _resolve_retry_fallback(registries, step, attempt=attempt)
+    retry_resolution = _resolve_retry_fallback(registries, step, attempt=attempt, states=states)
     if isinstance(retry_resolution, _RouteRejection):
         return retry_resolution
     failed_profile_id, allowed_fallbacks = retry_resolution
@@ -1029,12 +1060,21 @@ async def _block_unreserved_route(
         )
     else:
         exhausted = bool(ordered) or _quota_exhausted(decision)
+        refused = not ordered and any(
+            ExclusionReason.QUOTA in evaluation.reasons for evaluation in decision.evaluations
+        )
         await _block_route(
             session,
             step=step,
             run=run,
             task=task,
-            category="budget_exhausted" if exhausted else "no_compatible_profile",
+            category=(
+                "no_compatible_profile"
+                if not exhausted
+                else "quota_exhausted"
+                if refused
+                else "budget_exhausted"
+            ),
             quota=exhausted,
         )
 
@@ -1065,6 +1105,12 @@ async def _lease_claimed_step(
         "provider_attempt": attempt,
         "budget_reservation_id": str(reservation.id),
     }
+    if next_payload.pop("quota_wait_until", None) is not None:
+        # Waiting for the provider is not recovery time: the deadline starts again here.
+        run.selected_route = {
+            **run.selected_route,
+            "recovery_epoch_started_at": datetime.now(UTC).isoformat(),
+        }
     if pins.chat_profile_id is not None:
         # Carry the immutable identity through the host sandbox boundary as
         # well, using its existing profile revision fence (not live /model).
@@ -1319,6 +1365,52 @@ def _temporarily_unavailable(decision: PolicyDecision) -> bool:
     return any(
         evaluation.reasons and set(evaluation.reasons).issubset(transient)
         for evaluation in decision.evaluations
+    )
+
+
+def _waits_for_quota(state: EffectiveProfileState | None) -> bool:
+    return state is not None and state.quota_state is QuotaState.EXHAUSTED
+
+
+def _quota_wait(
+    decision: PolicyDecision, states: Mapping[str, EffectiveProfileState], now: datetime
+) -> tuple[datetime, str] | None:
+    """The first profile that only needs its quota back, and when that happens."""
+    passing = {
+        ExclusionReason.QUOTA,
+        ExclusionReason.PRIOR_FAILURE,
+        ExclusionReason.CONCURRENCY,
+        ExclusionReason.RATE_LIMITED,
+    }
+    resets = [
+        (until, evaluation.profile_id)
+        for evaluation in decision.evaluations
+        if ExclusionReason.QUOTA in evaluation.reasons
+        and passing.issuperset(evaluation.reasons)
+        and (until := states[evaluation.profile_id].unhealthy_until) is not None
+        and until > now
+    ]
+    return min(resets) if resets else None
+
+
+async def _wait_for_quota(
+    session: AsyncSession, *, step: Step, task: Task, model: str, until: datetime
+) -> None:
+    """Keep the step queued until the quota is back; no attempt, decision or budget is used."""
+    from vuzol.leadership.quota_wait import owner_time
+    from vuzol.telegram.projections import enqueue_chat_notice
+
+    step.available_at = until
+    step.payload = {**step.payload, "quota_wait_until": until.isoformat()}
+    await enqueue_chat_notice(
+        session,
+        chat_id=task.source_chat_id,
+        thread_id=task.source_thread_id,
+        key=f"task:quota-wait:{step.id}:{until:%Y%m%d%H%M}",
+        text=(
+            f"⏳ У модели {model} закончился лимит, задача ждёт. "  # noqa: RUF001
+            f"Продолжу сам {owner_time(until, datetime.now(UTC))}."
+        ),
     )
 
 

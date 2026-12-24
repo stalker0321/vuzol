@@ -112,9 +112,9 @@ def model_failure_text(
         pieces.append(f"Повторил {retries} {'раз' if retries == 1 else 'раза'}.")
     reset_moment = _parse_retry_at(retry_at)
     if reset_moment is not None:
-        from vuzol.leadership.quota_wait import _owner_time
+        from vuzol.leadership.quota_wait import owner_time
 
-        pieces.append(f"Сброс лимита {_owner_time(reset_moment, datetime.now(UTC))}.")
+        pieces.append(f"Сброс лимита {owner_time(reset_moment, datetime.now(UTC))}.")
     pieces.append("Напиши «продолжай», чтобы попробовать снова.")
     return " ".join(pieces)
 

@@ -1105,6 +1105,44 @@ async def test_no_change_review_calls_model_with_untrusted_executor_claim(accept
     assert bundle["diff"] == ""
     assert bundle["requested_outcomes"] == task.task_draft["requested_outcomes"]
     assert bundle["constraints"] == task.task_draft["constraints"]
+    assert "outputs_receipt" not in bundle["instruction"]
+
+
+@pytest.mark.anyio
+async def test_reviewer_judges_delivered_data_by_the_system_receipt():
+    registries, adapters = _registries_and_adapter(_pass_result())
+    receipt = json.dumps({"schema_version": "outputs-receipt.v1", "changed": True, "files": []})
+    context = (
+        ContextItem(
+            source="outputs_receipt",
+            reference="outputs:run:part-1-of-1",
+            content=receipt,
+            content_hash=hashlib.sha256(receipt.encode()).hexdigest(),
+        ),
+    )
+    inspection = GitInspection(head="a" * 40, branch="task", changed_files=(), diff=b"")
+    await _reviewer(registries, adapters).review(
+        task=_task(),
+        risk=RiskLevel.LOW,
+        inspection=inspection,
+        base_commit=inspection.head,
+        result_commit=inspection.head,
+        diff_hash=inspection.diff_hash,
+        gates=[{"exit_code": 0}],
+        mechanical_findings=(),
+        request_ids=(uuid.uuid4(), uuid.uuid4(), uuid.uuid4()),
+        timeout_seconds=60,
+        cancellation=CancellationContext(),
+        lease=_lease(),
+        work_context=context,
+    )
+    request = adapters.get.return_value.execute.await_args.args[0]
+    assert receipt in [item.content for item in request.context]
+    chunks = [i.content for i in request.context if "review_bundle_chunk" in i.source]
+    bundle = json.loads("".join(chunks))
+    assert bundle["outputs_changed"] is True
+    assert "never ask for a repository edit just to have a diff" in bundle["instruction"]
+    assert "still requires changes" in bundle["instruction"]
 
 
 # --- Data-artifact diff compaction ---

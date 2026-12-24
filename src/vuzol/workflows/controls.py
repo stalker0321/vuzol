@@ -656,10 +656,13 @@ async def retry_blocked_step(
         step.payload = {
             **step.payload,
             "retry_failed_profile_id": step.executor_profile_id,
+            "retry_failed_category": step.failure_category,
         }
     else:
         step.payload = {
-            key: value for key, value in step.payload.items() if key != "retry_failed_profile_id"
+            key: value
+            for key, value in step.payload.items()
+            if key not in {"retry_failed_profile_id", "retry_failed_category"}
         }
     run = await session.scalar(select(Run).where(Run.id == step.run_id).with_for_update())
     assert run is not None

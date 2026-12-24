@@ -335,6 +335,7 @@ _WAITING_TURN_WAKEUPS = (
     "owner_message",
     "owner_routing_answer",
     "job_finished",
+    "server_op_finished",
     "plan_requested",
     "plan_ready",
     "plan_failed",

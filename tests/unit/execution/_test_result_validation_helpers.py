@@ -199,7 +199,7 @@ def _handler(
     registries.sandboxes.get.side_effect = lambda profile_id: SimpleNamespace(
         enabled=True, uid=10001, gid=10001, id=profile_id
     )
-    active_session = session or MagicMock()
+    active_session = session or MagicMock(scalar=AsyncMock(return_value=None))
     factory = MagicMock()
     factory.return_value = AsyncContext(active_session)
     factory.begin.return_value = AsyncContext(active_session)

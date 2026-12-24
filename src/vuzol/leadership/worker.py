@@ -59,6 +59,7 @@ from vuzol.leadership.wakeups import (
 from vuzol.leadership.watchdog import watch_waiting_goal
 from vuzol.ops.server_ops import SERVER_OPS_PROJECT_ID
 from vuzol.providers.budgets import goal_cost_totals
+from vuzol.providers.quota_cooldown import DEFAULT_QUOTA_COOLDOWN, known_quota_reset
 from vuzol.storage.errors import LeaseLost
 from vuzol.storage.leasing import claim_outbox_item, complete_outbox_item, defer_outbox_item
 from vuzol.storage.models import (
@@ -68,7 +69,6 @@ from vuzol.storage.models import (
     TransactionalOutbox,
     WorkPackage,
 )
-from vuzol.storage.models.providers import SubscriptionLimitSnapshotRow
 from vuzol.storage.records import OutboxLeaseToken
 from vuzol.storage.types import DeliveryStatus, WorkPackageStatus
 from vuzol.storage.unit_of_work import UnitOfWork
@@ -90,6 +90,9 @@ _BUSY_DEFER_REASONS = frozenset({"lead_lease_held", "lead_event_order", "pending
 _PROGRESS_WAKEUPS = frozenset(
     {"task_finished", "limit_hit", "review_result", "enabled", "continuation", "wait_ready"}
 )
+# The owner pressed the button for this one: like an owner message it always gets a turn,
+# and like one it leaves the goal's wait and any open question as they are.
+_SERVER_OP_WAKEUP = "server_op_finished"
 # Requests that are finished once the command itself is applied.
 _DONE_IN_PLACE = frozenset(
     name.value for name in MEMORY_COMMANDS | {LeadCommandName.PROPOSE_SERVER_OP}
@@ -145,13 +148,6 @@ async def _foreign_busy_task(session: AsyncSession, goal: ManagedGoal, reason: s
     return None if linked is not None else task
 
 
-def _account_prefix(profile_id: str) -> str | None:
-    parts = profile_id.split("-")
-    if len(parts) >= 2 and parts[0] and parts[1]:
-        return f"{parts[0]}-{parts[1]}-"
-    return None
-
-
 async def _resolve_quota_retry_at(
     session: AsyncSession,
     *,
@@ -160,29 +156,13 @@ async def _resolve_quota_retry_at(
     provider_retry_at: datetime | None,
 ) -> datetime:
     now = datetime.now(UTC)
-    if provider_retry_at is not None and provider_retry_at > now:
-        return provider_retry_at + timedelta(seconds=60)
-    candidates = [pid for pid in (profile_id, *tried_profiles) if pid]
-    if candidates:
-        rows = list(await session.scalars(select(SubscriptionLimitSnapshotRow)))
-        five_hour_resets: list[datetime] = []
-        weekly_resets: list[datetime] = []
-        prefixes = [p for pid in candidates if (p := _account_prefix(pid)) is not None]
-        for row in rows:
-            matched = row.profile_id in candidates or any(
-                row.profile_id.startswith(prefix) for prefix in prefixes
-            )
-            if not matched:
-                continue
-            if row.five_hour_reset_at is not None and row.five_hour_reset_at > now:
-                five_hour_resets.append(row.five_hour_reset_at)
-            if row.weekly_reset_at is not None and row.weekly_reset_at > now:
-                weekly_resets.append(row.weekly_reset_at)
-        if five_hour_resets:
-            return min(five_hour_resets) + timedelta(seconds=60)
-        if weekly_resets:
-            return min(weekly_resets) + timedelta(seconds=60)
-    return now + timedelta(minutes=30)
+    reset = await known_quota_reset(
+        session,
+        profile_ids=tuple(pid for pid in (profile_id, *tried_profiles) if pid),
+        provider_retry_at=provider_retry_at,
+        now=now,
+    )
+    return reset or now + DEFAULT_QUOTA_COOLDOWN
 
 
 class ProjectLeadWorker:
@@ -343,6 +323,7 @@ class ProjectLeadWorker:
                 "owner_message",
                 "owner_routing_answer",
                 "job_finished",
+                _SERVER_OP_WAKEUP,
                 *PLAN_EVENTS,
                 "planning_requested",
             }
@@ -411,6 +392,7 @@ class ProjectLeadWorker:
                     return None
             owner_event = item.payload.get("wakeup_kind") == "owner_message"
             job_event = item.payload.get("wakeup_kind") == "job_finished"
+            server_op_event = item.payload.get("wakeup_kind") == _SERVER_OP_WAKEUP
             if job_event and goal.lifecycle == "paused":
                 await self._complete(uow.session, token)
                 return None
@@ -657,7 +639,12 @@ class ProjectLeadWorker:
                 ):
                     await WorkPackageSequencer(uow).observe_terminal(task_id=task.id)
             await apply_pending_amendment(uow.session, goal)
-            if goal.constraints.get("pending_amendment") and not owner_event and not job_event:
+            if (
+                goal.constraints.get("pending_amendment")
+                and not owner_event
+                and not job_event
+                and not server_op_event
+            ):
                 if item.payload.get("wakeup_kind") == "plan_requested":
                     await publish_outcome(uow.session, goal, item.id, reason="amendment_pending")
                 await self._complete(uow.session, token)
@@ -666,6 +653,7 @@ class ProjectLeadWorker:
                 not owner_event
                 and not planning_event
                 and not job_event
+                and not server_op_event
                 and item.payload.get("wakeup_kind") != "owner_routing_answer"
                 and (
                     goal.lifecycle == "paused"
@@ -705,6 +693,7 @@ class ProjectLeadWorker:
                 and not owner_event
                 and not planning_event
                 and not job_event
+                and not server_op_event
             ):
                 from vuzol.leadership.persistence import has_owner_mandate
 
@@ -861,6 +850,16 @@ class ProjectLeadWorker:
                         if goal.project_id == SERVER_OPS_PROJECT_ID
                         else {}
                     ),
+                    **(
+                        {
+                            _SERVER_OP_WAKEUP: {
+                                key: item.payload.get(key)
+                                for key in ("server_op_id", "op_id", "op_status")
+                            }
+                        }
+                        if item is not None and item.payload.get("wakeup_kind") == _SERVER_OP_WAKEUP
+                        else {}
+                    ),
                 },
             )
 
@@ -945,6 +944,22 @@ class ProjectLeadWorker:
                         "source_turn_id": item.payload["source_turn_id"],
                     },
                 )
+            elif (
+                item is not None
+                and item.payload.get("wakeup_kind") == _SERVER_OP_WAKEUP
+                and decision.reply.strip()
+            ):
+                # No owner message to reply to: the answer goes to the goal's own topic.
+                from vuzol.telegram.projections import enqueue_chat_notice
+
+                await enqueue_chat_notice(
+                    uow.session,
+                    chat_id=goal.source_chat_id,
+                    thread_id=goal.source_thread_id,
+                    key=f"lead:reply:{wakeup_id}",
+                    text=decision.reply,
+                    markdown=True,
+                )
             return True
 
     async def _saved_decision_admissible(
@@ -1014,7 +1029,9 @@ class ProjectLeadWorker:
         project_id, commands = frozen
         async with self._factory() as session:
             item = await session.get(TransactionalOutbox, wakeup_id)
-            owner_event = item is not None and item.payload.get("wakeup_kind") == "owner_message"
+            kind = item.payload.get("wakeup_kind") if item is not None else None
+            # Neither an unanswered result nor a refused command may replace the goal's wait.
+            owner_event = kind in {"owner_message", _SERVER_OP_WAKEUP}
             keep_wait = False
             if (
                 not commands
@@ -1043,6 +1060,8 @@ class ProjectLeadWorker:
                     is not None
                 )
         if not commands:
+            if kind == _SERVER_OP_WAKEUP:
+                await self._close_done_in_place(project_id, goal_id, wakeup_id, claim=claim)
             if owner_event or keep_wait:
                 return
             await self._mark_waiting(goal_id, "model_idle", claim=claim)
@@ -1110,11 +1129,16 @@ class ProjectLeadWorker:
         """A draft whose request was a note, a dictionary word or a server operation is done.
 
         Live 2026-11-03: «добавь в словарь Вузол» stayed an open draft for four days, and
-        the next, unrelated request was folded into it.
+        the next, unrelated request was folded into it. A draft that still waits for a server
+        operation stays open: its result must come back to the lead that asked for it.
         """
+        from vuzol.leadership.server_ops import has_open_server_op
+
         async with self._factory() as session:
             goal = await session.get(ManagedGoal, goal_id)
             if goal is None or goal.lifecycle != "draft" or goal.current_package_id is not None:
+                return
+            if await has_open_server_op(session, goal_id):
                 return
             version = goal.version
         await self._service().apply_agent(
@@ -1165,7 +1189,10 @@ class ProjectLeadWorker:
                     goal.version += 1
                     goal.fence_epoch += 1
                 item = await session.get(TransactionalOutbox, wakeup_id)
-                if item is None or item.payload.get("wakeup_kind") != "owner_message":
+                if item is None or item.payload.get("wakeup_kind") not in {
+                    "owner_message",
+                    _SERVER_OP_WAKEUP,
+                }:
                     await continue_if_idle(
                         session,
                         goal,
@@ -1253,7 +1280,7 @@ class ProjectLeadWorker:
                 and goal.lifecycle not in {"cancelled", "completed", "paused"}
                 and quota_retries < 6
             ):
-                from vuzol.leadership.quota_wait import _owner_time
+                from vuzol.leadership.quota_wait import owner_time
                 from vuzol.telegram.projections import enqueue_chat_notice
 
                 now = datetime.now(UTC)
@@ -1285,7 +1312,7 @@ class ProjectLeadWorker:
                 part_label = f"{part_name} ({profile_id})" if profile_id else part_name
                 notice_parts = [
                     f"⏳ {part_label}: закончился лимит подписки. "
-                    f"Продолжу сам {_owner_time(resume_at, now)}, когда квота обновится."
+                    f"Продолжу сам {owner_time(resume_at, now)}, когда квота обновится."
                 ]
                 if len(tried_profiles) > 1:
                     notice_parts.append(

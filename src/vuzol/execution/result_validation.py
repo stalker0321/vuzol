@@ -24,6 +24,7 @@ from vuzol.execution.commit_messages import (
     CommitMessageResolver,
     DatabaseCommitMessageResolver,
 )
+from vuzol.execution.data_outputs import step_receipt
 from vuzol.execution.domain import GitInspection
 from vuzol.execution.gates import (
     MANDATORY_SECURITY_GATE,
@@ -130,6 +131,10 @@ class ResultValidationHandler:
                 trusted_gates=trusted,
                 cancellation=cancellation,
             )
+            outputs = await self._worker_outputs(request)
+            if outputs is not None and (outputs["changed"] or evidence.get("no_change") is True):
+                evidence["outputs"] = outputs
+                evidence["structured_output"]["outputs"] = outputs
             await self._persist(request, worktree_id=worktree.id, evidence=evidence)
         except LeaseLost:
             cancellation.request()
@@ -195,6 +200,23 @@ class ResultValidationHandler:
             project = self._registries.projects.get(worktree.project_id)
             path = contained(self._worktree_root, Path(worktree.path))
             return worktree, project, path
+
+    async def _worker_outputs(self, request: StepExecutionRequest) -> dict[str, Any] | None:
+        """The system's receipt of what the latest worker delivered to /data/outputs."""
+        if request.payload.get("result_kind") == "report":
+            return None
+        async with self._factory() as session:
+            result = await session.scalar(
+                select(Step.result)
+                .where(
+                    Step.run_id == request.run_id,
+                    Step.step_type == "execute_code",
+                    Step.status == StepStatus.COMPLETED,
+                )
+                .order_by(Step.ordinal.desc())
+                .limit(1)
+            )
+        return step_receipt(result)
 
     async def _grant_access(self, path: Path, project: ProjectConfig) -> WorktreeAccessLease:
         if self._worktree_access is None:
@@ -307,7 +329,15 @@ class ResultValidationHandler:
                         detail=f"files={len(normalized)}",
                     )
                 )
-        no_change = not inspection.changed_files and not is_finalized and not repair_result
+        no_change = not inspection.changed_files and not is_finalized
+        if no_change and repair_result:
+            # A repair without file changes stands only on data this very repair delivered.
+            outputs = await self._worker_outputs(request)
+            no_change = (
+                outputs is not None
+                and outputs["changed"] is True
+                and inspection.head == worktree.base_commit
+            )
         if no_change:
             await self._git.require_clean_worktree(path)
         elif not inspection.changed_files:

@@ -10,6 +10,8 @@ from string import punctuation
 from typing import cast
 
 from vuzol.leadership.text import owner_text, short_owner_text
+from vuzol.leadership.work_kind import LABELS, parse_work_kind
+from vuzol.storage.types import WorkKind
 
 _ESCAPES = str.maketrans({character: "\\" + character for character in punctuation})
 _REASONS = {
@@ -273,12 +275,19 @@ def render_goal_card(view: Mapping[str, object]) -> str:
             parts.append(
                 "Сделано:\n"
                 + "\n".join(
-                    "• " + _preview(item.get("goal") or item["summary"], 160) for item in done
+                    "• " + _kind_prefix(item) + _preview(item.get("goal") or item["summary"], 160)
+                    for item in done
                 )
             )
     if action:
         parts.append(action)
     return "\n\n".join(parts)
+
+
+def _kind_prefix(item: Mapping[str, object]) -> str:
+    """Names work that is not code; ordinary items stay as they were."""
+    kind = parse_work_kind(item.get("work_kind"))
+    return "" if kind is WorkKind.CODE else f"{LABELS[kind]}: "
 
 
 def render_question(
@@ -343,11 +352,11 @@ def render_goal_details(view: Mapping[str, object]) -> str:
         done_items = [item for item in progress if item.get("status") == "completed"]
         left_items = [item for item in progress if item.get("status") != "completed"]
         rows[2] = "**Сделано:** " + (
-            "; ".join(_preview(item["summary"], 240) for item in done_items)
+            "; ".join(_kind_prefix(item) + _preview(item["summary"], 240) for item in done_items)
             or "пока нет завершённых задач."
         )
         rows[3] = "**Осталось:** " + (
-            "; ".join(_preview(item["summary"], 240) for item in left_items)
+            "; ".join(_kind_prefix(item) + _preview(item["summary"], 240) for item in left_items)
             or "проверить итоговый результат."
         )
     if view.get("owner_answer"):

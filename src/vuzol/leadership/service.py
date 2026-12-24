@@ -35,7 +35,12 @@ from vuzol.leadership.commands import (
     parse_command_name,
     payload_hash,
 )
-from vuzol.leadership.evidence import PENDING_CHECKER, _current_head, assess_completion
+from vuzol.leadership.evidence import (
+    PENDING_CHECKER,
+    _current_head,
+    assess_completion,
+    refresh_outputs_evidence,
+)
 from vuzol.leadership.fence import lock_project_admission
 from vuzol.leadership.fencing import TurnClaim, claim_current
 from vuzol.leadership.persistence import (
@@ -740,6 +745,9 @@ class LeadershipCommandService:
         if await goal_has_active_run(session, goal.id):
             # Not a refusal to bring to the owner: the end of the run wakes the lead.
             return _Outcome(CommandStatus.WAITING, "detached_run_active", {}, goal)
+        recorded = await _current_head(session, goal)
+        if recorded is not None:
+            await refresh_outputs_evidence(session, goal, recorded)
         rework_from = goal.constraints.get("rework_from_head")
         if rework_from is not None and await _current_head(session, goal) == rework_from:
             # The owner asked for more on this exact result (final goal card).
@@ -1562,6 +1570,11 @@ _FAILURES = {
     "review_changes_required": "ревью нашло недочёты, автоматические исправления не помогли",
     "review_blocked": "ревью запретило принимать этот результат",
     "validation_gate_failed": "проверки проекта не прошли, автоматические исправления не помогли",
+    "validation_proof_missing": (
+        "нет подтверждения результата: система не увидела ни новых данных, ни завершённого "
+        "прогона, ни выполненной операции"
+    ),
+    "validation_ops_changed_repository": "операция на сервере не должна менять файлы проекта",
     "validation_empty_change": "исполнитель ничего не изменил в файлах проекта",
     "validation_prohibited_path": "исполнитель изменил файлы, которые менять нельзя",
     "validation_environment_missing_tool": "в среде проверок не хватает нужной программы",
@@ -1819,7 +1832,13 @@ async def _goal_projection(session: AsyncSession, goal: ManagedGoal) -> dict[str
                 "goal": raw_item.get("goal") or summary,
                 "status": status.value if status else "planned",
             }
-            for key in ("worker_profile", "target_node", "batch_profile", "batch_max_concurrency"):
+            for key in (
+                "work_kind",
+                "worker_profile",
+                "target_node",
+                "batch_profile",
+                "batch_max_concurrency",
+            ):
                 if raw_item.get(key) is not None:
                     entry[key] = raw_item[key]
             progress.append(entry)

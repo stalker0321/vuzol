@@ -11,6 +11,7 @@ import zipfile
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vuzol.execution.data_outputs import fit_receipt, step_receipt
 from vuzol.leadership.persistence import GoalDelegation, ManagedGoal, ManagedGoalEvidence
 from vuzol.leadership.rules import delegation_is_expired
+from vuzol.leadership.work_kind import applied_observations, delivered_runs, run_observation
 from vuzol.storage.models import (
     MaterializationLink,
     Run,
@@ -54,6 +56,7 @@ FILE_CHARS = 12_000
 FILES_BUDGET = 20_000
 CHANGES_PROMPT_CHARS = 8_000
 OUTPUTS_PROMPT_CHARS = 6_000
+_SHOWN_WORK = 3
 OMITTED_KEY = "(omitted files)"
 BINARY_PLACEHOLDER = "[binary]"
 _OMITTED_LISTED = 100
@@ -254,11 +257,13 @@ async def runtime_validation(
 
 
 async def goal_outputs(session: AsyncSession, goal_id: uuid.UUID) -> list[dict[str, object]] | None:
-    """What the goal's applied tasks delivered to /data/outputs, newest first.
+    """What the goal delivered outside git: finished detached runs, server operations that
+    proved an applied item, and what applied tasks wrote to /data/outputs, newest first.
 
     Only system receipts of runs whose result was approved and applied count, and a file is
     shown as its latest run left it.
     """
+    entries, spent = await _recorded_work(session, goal_id)
     results = await session.execute(
         select(Step.id, Step.result)
         .join(Run, Run.id == Step.run_id)
@@ -273,9 +278,8 @@ async def goal_outputs(session: AsyncSession, goal_id: uuid.UUID) -> list[dict[s
         )
         .order_by(Run.created_at.desc(), Step.ordinal.desc())
     )
-    entries: list[dict[str, object]] = []
     shown: set[str] = set()
-    remaining = OUTPUTS_PROMPT_CHARS
+    remaining = OUTPUTS_PROMPT_CHARS - spent
     for step_id, result in results:
         receipt = step_receipt(result)
         if receipt is None or receipt["changed"] is not True:
@@ -299,6 +303,86 @@ async def goal_outputs(session: AsyncSession, goal_id: uuid.UUID) -> list[dict[s
             break
         entries.append(entry)
     return entries or None
+
+
+async def _recorded_work(
+    session: AsyncSession, goal_id: uuid.UUID
+) -> tuple[list[dict[str, object]], int]:
+    """Runs and operations as citable entries, and the characters they take."""
+    candidates = [
+        (f"runtime/detached_runs/{run.id}", run_observation(run))
+        for run in (await delivered_runs(session, goal_id))[:_SHOWN_WORK]
+    ] + [
+        (f"runtime/server_ops/{item.get('id')}", item)
+        for item in await applied_observations(session, goal_id)
+        if item.get("source") == "server_op"
+    ][:_SHOWN_WORK]
+    entries: list[dict[str, object]] = []
+    spent = 0
+    for path, item in candidates:
+        entry: dict[str, object] = {"evidence_path": path, **item}
+        size = len(json.dumps(entry))
+        # The files keep at least half of the space.
+        if spent + size <= OUTPUTS_PROMPT_CHARS // 2:
+            entries.append(entry)
+            spent += size
+    return entries, spent
+
+
+async def refresh_outputs_evidence(session: AsyncSession, goal: ManagedGoal, head: str) -> None:
+    """Judge the head again when data arrived after its snapshot was taken.
+
+    A detached run usually ends after the task that wrote its program was applied.
+    """
+    rows = list(
+        await session.scalars(
+            select(ManagedGoalEvidence)
+            .where(
+                ManagedGoalEvidence.goal_id == goal.id,
+                ManagedGoalEvidence.scope_revision == goal.scope_revision,
+                ManagedGoalEvidence.result_commit == head,
+            )
+            .with_for_update()
+        )
+    )
+    if not rows:
+        return
+    outputs = await goal_outputs(session, goal.id)
+    if outputs is None:
+        return
+    for row in rows:
+        if row.observation.get("outputs") == outputs:
+            continue
+        observation = {**row.observation, "outputs": outputs}
+        _reopen(goal, row, observation, digest=_observed_digest(observation))
+    await session.flush()
+
+
+def _observed_digest(observation: Mapping[str, Any]) -> str:
+    return observation_digest(
+        observation.get("files") or {},
+        observation.get("runtime_validation"),
+        observation.get("changes"),
+        observation.get("outputs"),
+    )
+
+
+def _reopen(
+    goal: ManagedGoal, row: ManagedGoalEvidence, observation: Mapping[str, Any], *, digest: str
+) -> None:
+    """New data on an unchanged commit is new evidence: the old verdict did not see it."""
+    row.observation = {
+        **{key: value for key, value in observation.items() if key != "verdict"},
+        "checker": PENDING_CHECKER,
+        "previous_verdict": row.observation.get("verdict"),
+    }
+    row.artifact_digest = digest
+    row.satisfied = False
+    row.checker = PENDING_CHECKER
+    if goal.constraints.get("rework_from_head") == row.result_commit:
+        goal.constraints = {
+            key: value for key, value in goal.constraints.items() if key != "rework_from_head"
+        }
 
 
 async def record_head_evidence(
@@ -361,21 +445,8 @@ async def record_head_evidence(
         if existing is not None:
             if existing.observation.get("outputs") == outputs:
                 continue
-            # New data on an unchanged commit is new evidence: the old verdict did not see it.
-            existing.observation = {
-                **observation,
-                "previous_verdict": existing.observation.get("verdict"),
-            }
+            _reopen(goal, existing, observation, digest=digest)
             existing.description = description
-            existing.artifact_digest = digest
-            existing.satisfied = False
-            existing.checker = PENDING_CHECKER
-            if goal.constraints.get("rework_from_head") == result_commit:
-                goal.constraints = {
-                    key: value
-                    for key, value in goal.constraints.items()
-                    if key != "rework_from_head"
-                }
             continue
         session.add(
             ManagedGoalEvidence(
@@ -464,7 +535,7 @@ async def _current_head(
         package.integration_head_commit == package.integration_base_commit
         and await goal_outputs(session, goal.id) is None
     ):
-        # Nothing was delivered, neither to the repository nor to /data/outputs.
+        # Nothing was delivered: no commit, no data, no run and no server operation.
         return None
     if check_live_head:
         from vuzol.execution.git import GitError, LocalGit

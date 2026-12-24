@@ -38,10 +38,11 @@ from vuzol.execution.gates import (
 from vuzol.execution.git import GitError, LocalGit
 from vuzol.execution.paths import contained, trusted_root
 from vuzol.execution.scaffold import scaffold_gate_violation
+from vuzol.leadership.work_kind import PROOF_KEY, collect_proof, payload_work_kind
 from vuzol.review.signals import scan_suspicious_patterns
 from vuzol.storage.errors import LeaseLost
 from vuzol.storage.models import Run, Step, ValidationResult, Worktree
-from vuzol.storage.types import StepStatus, WorktreeDeliveryState
+from vuzol.storage.types import StepStatus, WorkKind, WorktreeDeliveryState
 from vuzol.workflows.domain import OutcomeKind, StepOutcome
 from vuzol.workflows.ports import CancellationContext, StepExecutionRequest
 
@@ -118,8 +119,17 @@ class ResultValidationHandler:
         try:
             worktree, project, path = await self._load(request)
             report = request.payload.get("result_kind") == "report"
-            trusted = () if report else resolve_trusted_gates(project)
-            if not report and project.validation_sandbox_profile is not None:
+            kind = payload_work_kind(request.payload)
+            # Before the result commit: a worker sent back for proof starts from its own files.
+            proof = (
+                await self._proof(request, kind)
+                if kind is not WorkKind.CODE and not report
+                else None
+            )
+            # A report and a server operation leave the project's code alone.
+            inspect_only = report or kind is WorkKind.OPS
+            trusted = () if inspect_only else resolve_trusted_gates(project)
+            if not inspect_only and project.validation_sandbox_profile is not None:
                 trusted = (MANDATORY_SECURITY_GATE, *trusted)
             if trusted:
                 access = await self._grant_access(path, project)
@@ -132,6 +142,9 @@ class ResultValidationHandler:
                 cancellation=cancellation,
             )
             outputs = await self._worker_outputs(request)
+            if proof is not None:
+                evidence[PROOF_KEY] = proof
+                evidence["structured_output"][PROOF_KEY] = proof
             if outputs is not None and (outputs["changed"] or evidence.get("no_change") is True):
                 evidence["outputs"] = outputs
                 evidence["structured_output"]["outputs"] = outputs
@@ -200,6 +213,16 @@ class ResultValidationHandler:
             project = self._registries.projects.get(worktree.project_id)
             path = contained(self._worktree_root, Path(worktree.path))
             return worktree, project, path
+
+    async def _proof(self, request: StepExecutionRequest, kind: WorkKind) -> dict[str, Any]:
+        """Work without a commit of its own needs something the system recorded itself."""
+        async with self._factory() as session:
+            proof = await collect_proof(
+                session, kind, task_id=request.task_id, run_id=request.run_id
+            )
+        if not proof.satisfied:
+            raise ResultValidationError("validation_proof_missing", str(proof.problem))
+        return proof.as_payload()
 
     async def _worker_outputs(self, request: StepExecutionRequest) -> dict[str, Any] | None:
         """The system's receipt of what the latest worker delivered to /data/outputs."""
@@ -329,6 +352,11 @@ class ResultValidationHandler:
                         detail=f"files={len(normalized)}",
                     )
                 )
+        if payload_work_kind(request.payload) is WorkKind.OPS and inspection.changed_files:
+            raise ResultValidationError(
+                "validation_ops_changed_repository",
+                "a server operation must not change project files",
+            )
         no_change = not inspection.changed_files and not is_finalized
         if no_change and repair_result:
             # A repair without file changes stands only on data this very repair delivered.

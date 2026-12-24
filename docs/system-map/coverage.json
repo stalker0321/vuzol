@@ -1282,21 +1282,21 @@
       "producers": [
         "src/vuzol/leadership/events.py:526",
         "src/vuzol/leadership/handoff.py:148",
-        "src/vuzol/leadership/planning.py:144",
-        "src/vuzol/leadership/planning.py:785",
+        "src/vuzol/leadership/planning.py:152",
+        "src/vuzol/leadership/planning.py:830",
         "src/vuzol/leadership/quota_wait.py:117",
         "src/vuzol/leadership/task_queue.py:195",
         "src/vuzol/leadership/wakeups.py:53",
         "src/vuzol/leadership/wakeups.py:103",
-        "src/vuzol/leadership/worker.py:1749",
-        "src/vuzol/leadership/worker.py:1304",
-        "src/vuzol/leadership/worker.py:1384",
+        "src/vuzol/leadership/worker.py:1757",
+        "src/vuzol/leadership/worker.py:1306",
+        "src/vuzol/leadership/worker.py:1386",
         "src/vuzol/workflows/lead_events.py:121",
         "src/vuzol/workflows/lead_events.py:171",
         "src/vuzol/workflows/lead_events.py:247"
       ],
       "consumers": [
-        "src/vuzol/leadership/worker.py:221"
+        "src/vuzol/leadership/worker.py:223"
       ],
       "scenario": "goal"
     },
@@ -1342,19 +1342,19 @@
         "src/vuzol/discussion/agent.py:466",
         "src/vuzol/discussion/chat_recovery.py:68",
         "src/vuzol/discussion/handoff.py:149",
-        "src/vuzol/discussion/sequencer.py:801",
+        "src/vuzol/discussion/sequencer.py:802",
         "src/vuzol/execution/artifact_production.py:331",
         "src/vuzol/execution/detached_runs.py:323",
         "src/vuzol/interpretation/service.py:1822",
         "src/vuzol/interpretation/service.py:1405",
         "src/vuzol/interpretation/service.py:1549",
-        "src/vuzol/leadership/worker.py:945",
+        "src/vuzol/leadership/worker.py:947",
         "src/vuzol/projects/naming.py:86",
         "src/vuzol/projects/naming.py:180",
         "src/vuzol/projects/naming.py:207",
         "src/vuzol/projects/provisioning.py:435",
         "src/vuzol/projects/provisioning.py:452",
-        "src/vuzol/telegram/attention.py:160",
+        "src/vuzol/telegram/attention.py:162",
         "src/vuzol/telegram/controls.py:329",
         "src/vuzol/telegram/delivery.py:225",
         "src/vuzol/telegram/delivery.py:1121",
@@ -1387,8 +1387,8 @@
         "src/vuzol/telegram/projections.py:1590",
         "src/vuzol/telegram/server_ops.py:64",
         "src/vuzol/telegram/tracing.py:69",
-        "src/vuzol/workflows/dispatch.py:319",
-        "src/vuzol/workflows/dispatch.py:341"
+        "src/vuzol/workflows/dispatch.py:325",
+        "src/vuzol/workflows/dispatch.py:347"
       ],
       "consumers": [
         "src/vuzol/telegram/delivery.py:1784"
@@ -1423,13 +1423,13 @@
       "sources": [],
       "producers": [
         "src/vuzol/discussion/application.py:303",
-        "src/vuzol/discussion/sequencer.py:781",
-        "src/vuzol/discussion/sequencer.py:789",
-        "src/vuzol/discussion/sequencer.py:773",
-        "src/vuzol/discussion/service.py:1065",
-        "src/vuzol/discussion/service.py:1198",
-        "src/vuzol/leadership/service.py:1711",
-        "src/vuzol/leadership/worker.py:1503",
+        "src/vuzol/discussion/sequencer.py:782",
+        "src/vuzol/discussion/sequencer.py:790",
+        "src/vuzol/discussion/sequencer.py:774",
+        "src/vuzol/discussion/service.py:1066",
+        "src/vuzol/discussion/service.py:1200",
+        "src/vuzol/leadership/service.py:1723",
+        "src/vuzol/leadership/worker.py:1511",
         "src/vuzol/telegram/controls.py:609",
         "src/vuzol/telegram/controls.py:721",
         "src/vuzol/telegram/ingress.py:1363",
@@ -1439,8 +1439,8 @@
         "src/vuzol/telegram/projections.py:1604",
         "src/vuzol/telegram/projections.py:1615",
         "src/vuzol/telegram/topic_line.py:310",
-        "src/vuzol/telegram/work_package_projections.py:110",
-        "src/vuzol/telegram/work_package_projections.py:158",
+        "src/vuzol/telegram/work_package_projections.py:111",
+        "src/vuzol/telegram/work_package_projections.py:159",
         "src/vuzol/workflows/corrective.py:59"
       ],
       "consumers": [
@@ -1455,7 +1455,7 @@
         "src/vuzol/workflows/lead_events.py:99"
       ],
       "consumers": [
-        "src/vuzol/discussion/sequencer.py:960"
+        "src/vuzol/discussion/sequencer.py:970"
       ],
       "scenario": "goal"
     },
@@ -1474,8 +1474,8 @@
       "id": "outbox:workflow_dispatch",
       "sources": [],
       "producers": [
-        "src/vuzol/discussion/sequencer.py:563",
-        "src/vuzol/discussion/sequencer.py:735",
+        "src/vuzol/discussion/sequencer.py:564",
+        "src/vuzol/discussion/sequencer.py:736",
         "src/vuzol/interpretation/service.py:904",
         "src/vuzol/interpretation/service.py:1308"
       ],

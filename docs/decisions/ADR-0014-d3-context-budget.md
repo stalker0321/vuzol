@@ -55,6 +55,11 @@ capabilities and read-only/write conflicts fail closed before any Task
 exists. Research/scout items select the read-only `research.v1` workflow
 without write caps.
 
+Since 2026-12-24 the set also holds `code`, `data`, `experiment` and `ops`
+(`WorkKind`), which the planner chooses. NULL and `coding` mean `code` and hash
+the same, so earlier plans keep their hashes. The proof each kind needs is in
+`docs/CODING_RUNTIME.md`.
+
 ## 6. ScoutPacket (Q6, REDO-1 repo probes + consumer gate)
 
 Typed immutable Artifact bytes plus InputBinding; observed revision (content

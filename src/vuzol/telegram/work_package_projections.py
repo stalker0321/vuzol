@@ -13,6 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.leadership.text import owner_sentence, owner_text
+from vuzol.leadership.work_kind import card_label, parse_work_kind
 from vuzol.storage.models import (
     Approval,
     MaterializationLink,
@@ -553,6 +554,9 @@ async def build_work_package_plan_card(
                         f"🔍 <b>Проверка:</b> {telegram_html(owner_sentence(check))}",
                     )
                 )
+                kind_label = card_label(parse_work_kind(item.work_kind))
+                if kind_label is not None:
+                    lines.append(f"🧩 <b>Тип:</b> {telegram_html(kind_label)}")
                 override_line = _format_item_override_line(
                     raw_items_by_ordinal.get(item.ordinal, {})
                 )

@@ -404,12 +404,18 @@ def _validation_evidence(steps_by_ordinal: dict[int, Step], worktree: Worktree) 
     reason = raw_reason[:2_000] if isinstance(raw_reason, str) else ""
     outputs = outputs_summary(manifest.get("outputs"))
     if no_change:
-        summary = (
-            "Файлы проекта не менялись. Обновлены данные в /data/outputs: "
-            f"новых файлов {outputs['added']}, изменённых {outputs['modified']}."
-            if outputs is not None
-            else "Изменений не потребовалось."
-        )
+        from vuzol.leadership.work_kind import PROOF_KEY, proof_summary
+
+        proven = proof_summary(manifest.get(PROOF_KEY))
+        if proven is not None:
+            summary = f"Файлы проекта не менялись. {proven}"
+        elif outputs is not None:
+            summary = (
+                "Файлы проекта не менялись. Обновлены данные в /data/outputs: "
+                f"новых файлов {outputs['added']}, изменённых {outputs['modified']}."
+            )
+        else:
+            summary = "Изменений не потребовалось."
         if reason:
             summary += f" Объяснение исполнителя: {reason}"
     elif summary is None:

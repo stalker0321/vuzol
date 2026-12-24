@@ -60,6 +60,27 @@ Docker carry it from there (`vuzol.execution.detached_runs`, `detached_container
 - **Resume**: a stalled, failed or cancelled run that declared a checkpoint and whose outputs
   came home can be continued as a new linked run on the current code.
 
+## Work kinds
+
+`work_kind` of a plan item decides what finishes it. The policy is
+`vuzol.leadership.work_kind`; validation applies it before the result commit and stores the
+observations as `work_proof` in the validation result.
+
+| Kind | Proof | Code review |
+|---|---|---|
+| `code` (default) | commit, project checks | by risk, as before |
+| `data` | a non-empty file added or changed in `/data/outputs`, or a completed detached run | only if files in the repository changed |
+| `experiment` | a metrics or results file there, or a completed detached run | only if files in the repository changed |
+| `ops` | a succeeded server operation, with no later failed one | none; changed files are an error |
+
+- Only system records count. An empty file, an empty SQLite database, a run that processed
+  nothing or an untouched output is no proof.
+- A detached run or a server operation counts when it belongs to the goal, finished after the
+  current plan was created and has not proven an applied item already.
+- An `ops` item has no worker step. It exists only in the `vuzol` project, and `start_task` is
+  refused with `ops_proof_missing` until the operation succeeded. `data` and `experiment` items
+  wait while the goal's detached run is active.
+
 ## Readiness
 
 Production readiness checks verify running processes, not handler definitions: worker,

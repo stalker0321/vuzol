@@ -255,7 +255,7 @@ async def execute_batch(
         raise DomainError("plan_required")
     revision = await uow.session.get(PlanRevision, package.head_revision_id)
     assert revision is not None
-    from vuzol.leadership.tasks import check_start_spec
+    from vuzol.leadership.tasks import check_start_spec, proof_blocker
 
     if command.name == "start_task":
         await check_start_spec(uow.session, goal, package, command.payload)
@@ -263,6 +263,9 @@ async def execute_batch(
         raise DomainError("task_spec_stale")
     if await busy_project_task(uow.session, goal.project_id) is not None:
         raise DomainError("project_task_running")
+    unproven = await proof_blocker(uow.session, goal, package)
+    if unproven is not None:
+        raise DomainError(unproven)
     if await package_has_unknown_effects(uow.session, package.id):
         raise DomainError("unknown_effects_open")
     await check_batch_limits(

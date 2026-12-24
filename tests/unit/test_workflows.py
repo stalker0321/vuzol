@@ -23,6 +23,7 @@ from vuzol.storage.types import (
     RunStatus,
     StepStatus,
     TaskStatus,
+    WorkKind,
 )
 from vuzol.workflows.compiler import compile_workflow
 from vuzol.workflows.domain import StepOutcome
@@ -85,7 +86,11 @@ def test_compiler_skips_disabled_planner() -> None:
 def test_factory_has_no_template_selection() -> None:
     import inspect
 
-    assert set(inspect.signature(compile_workflow).parameters) == {"draft", "interpretation_id"}
+    assert set(inspect.signature(compile_workflow).parameters) == {
+        "draft",
+        "interpretation_id",
+        "work_kind",
+    }
 
 
 @pytest.mark.parametrize("task_type", [TaskType.ARCHITECTURE, TaskType.RESEARCH])
@@ -305,3 +310,22 @@ def test_lead_accept_result_preserves_report_hash() -> None:
         }
     )
     assert decision.commands[0].payload["report_hash"] == "c" * 64
+
+
+def test_work_kind_reaches_every_step_and_an_operation_has_no_worker() -> None:
+    plain = compile_workflow(draft(), interpretation_id=uuid.uuid4())
+    assert all("work_kind" not in (step.payload or {}) for step in plain.steps)
+    data = compile_workflow(draft(), interpretation_id=uuid.uuid4(), work_kind=WorkKind.DATA)
+    assert [step.key for step in data.steps] == [step.key for step in plain.steps]
+    assert {(step.payload or {})["work_kind"] for step in data.steps} == {"data"}
+    ops = compile_workflow(draft(), interpretation_id=uuid.uuid4(), work_kind=WorkKind.OPS)
+    assert [step.key for step in ops.steps] == [
+        "interpret",
+        "prepare_context",
+        "prepare_worktree",
+        "validate",
+        "review",
+        "approve_result",
+        "finalize",
+    ]
+    assert [step.predecessor_ordinals for step in ops.steps] == [(), *((n,) for n in range(6))]

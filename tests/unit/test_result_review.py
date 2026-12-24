@@ -1110,3 +1110,65 @@ async def test_the_outputs_receipt_reaches_the_independent_reviewer(tmp_path):
     assert (claim.source, item.source) == ("no_change_result", "outputs_receipt")
     assert item.reference.endswith(":part-2-of-2")
     assert json.loads(item.content) == receipt
+
+
+def _proof(kind: str) -> dict[str, object]:
+    return {
+        "schema_version": "work-proof.v1",
+        "work_kind": kind,
+        "observations": [
+            {"source": "server_op", "id": "1", "title": "Очистка диска", "state": "succeeded"}
+        ],
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_proven_work_without_code_needs_no_code_review(tmp_path, rejected):
+    fixture = _review_fixture(tmp_path)
+    inspection = GitInspection(head="b" * 40, branch="task-branch", changed_files=(), diff=b"")
+    fixture.git.inspect.return_value = inspection
+    fixture.worktree.diff_hash = inspection.diff_hash
+    # High risk alone would call the reviewer; there is no code for it to read.
+    fixture.task.risk = RiskLevel.HIGH
+    fixture.validate.payload = {"work_kind": "ops"}
+    fixture.validate.result["structured_output"]["work_proof"] = _proof("ops")
+    fixture.session.scalar.side_effect = [
+        fixture.validate,
+        fixture.worktree,
+        uuid.uuid4() if rejected else None,
+    ]
+    outcome = await fixture.handler.execute(fixture.request, CancellationContext())
+    if rejected:
+        # An earlier independent rejection of this run is never replaced by a mechanical pass.
+        assert outcome.category == "independent_review_required"
+        return
+    assert outcome.kind is OutcomeKind.SUCCEEDED, outcome.summary
+    review = outcome.result["structured_output"]
+    assert review["review_kind"] == "mechanical" and "Очистка диска" in review["summary"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("proof", [None, {**_proof("data"), "observations": []}, _proof("ops")])
+async def test_non_code_result_without_its_own_proof_is_not_reviewed(tmp_path, proof):
+    fixture = _review_fixture(tmp_path)
+    fixture.validate.payload = {"work_kind": "data"}
+    fixture.validate.result["structured_output"]["work_proof"] = proof
+    outcome = await fixture.handler.execute(fixture.request, CancellationContext())
+    assert (outcome.kind, outcome.category) == (OutcomeKind.BLOCKED, "review_failed")
+    assert "no system-recorded proof" in outcome.summary
+
+
+@pytest.mark.anyio
+async def test_changed_code_is_reviewed_and_the_reviewer_sees_the_proof(tmp_path):
+    from vuzol.review.independent import IndependentReviewError
+
+    fixture = _review_fixture(tmp_path)
+    fixture.task.risk = RiskLevel.HIGH
+    fixture.validate.payload = {"work_kind": "data"}
+    fixture.validate.result["structured_output"]["work_proof"] = _proof("data")
+    reviewer = MagicMock(review=AsyncMock(side_effect=IndependentReviewError("stop here")))
+    fixture.handler._independent = reviewer
+    await fixture.handler.execute(fixture.request, CancellationContext())
+    context = reviewer.review.await_args.kwargs["work_context"]
+    assert [item.source for item in context] == ["work_proof"]

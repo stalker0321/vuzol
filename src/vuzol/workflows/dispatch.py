@@ -145,7 +145,13 @@ class WorkflowDispatcher:
                 from vuzol.workflows.lead_events import publish_planning_request
 
                 await publish_planning_request(session, task, interpretation.id)
-            workflow = compile_workflow(draft, interpretation_id=interpretation.id)
+            from vuzol.leadership.work_kind import task_work_kind
+
+            workflow = compile_workflow(
+                draft,
+                interpretation_id=interpretation.id,
+                work_kind=await task_work_kind(session, task.id),
+            )
             package_owned = (
                 await session.scalar(
                     select(MaterializationLink.id).where(MaterializationLink.task_id == task.id)

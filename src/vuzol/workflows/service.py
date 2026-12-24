@@ -658,11 +658,7 @@ async def _schedule_bounded_repair(
         status=StepStatus.QUEUED,
         required_capabilities=list(worker.required_capabilities),
         payload={
-            **(
-                {"result_kind": worker.payload["result_kind"]}
-                if "result_kind" in worker.payload
-                else {}
-            ),
+            **_result_contract(worker),
             "repair_for_step_id": str(failed_step.id),
             "repair_attempt": repair_count + 1,
             "repair_epoch": repair_epoch,
@@ -719,6 +715,11 @@ async def _schedule_bounded_repair(
         )
     )
     return True
+
+
+def _result_contract(step: Step) -> dict[str, Any]:
+    """What the run must deliver; a repair is held to the same proof as the first attempt."""
+    return {key: step.payload[key] for key in ("result_kind", "work_kind") if key in step.payload}
 
 
 async def _pending_review_findings(
@@ -792,11 +793,7 @@ async def _resume_repaired_step(session: AsyncSession, run: Run, repair_step: St
             status=StepStatus.QUEUED,
             required_capabilities=list(validation.required_capabilities),
             payload={
-                **(
-                    {"result_kind": validation.payload["result_kind"]}
-                    if "result_kind" in validation.payload
-                    else {}
-                ),
+                **_result_contract(validation),
                 "amend_repaired_result": True,
                 "resume_after_validation_step_id": str(target.id),
                 "repair_step_id": str(repair_step.id),

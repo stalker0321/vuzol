@@ -309,6 +309,15 @@ class WorkPackageQueueMode(StrEnum):
     SEQUENTIAL = "sequential"
 
 
+class WorkKind(StrEnum):
+    """What a plan item delivers, and so what proves it (``leadership.work_kind``)."""
+
+    CODE = "code"
+    DATA = "data"
+    EXPERIMENT = "experiment"
+    OPS = "ops"
+
+
 class EstimatedComplexity(StrEnum):
     SMALL = "small"
     MEDIUM = "medium"

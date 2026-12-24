@@ -306,7 +306,8 @@ class PlanRevisionItem(IdentityMixin, Base):
         default=EstimatedComplexity.MEDIUM,
         server_default=EstimatedComplexity.MEDIUM.value,
     )
-    # D3 materializer (additive, nullable): work kind from a closed set,
+    # D3 materializer (additive, nullable): work kind (``WorkKind``; older rows may hold
+    # "coding", "research" or "scout"),
     # capability, effect intent + item contract version. Legacy NULL rows
     # keep the previous coding mapping (lead Q5).
     work_kind: Mapped[str | None] = mapped_column(String(30))

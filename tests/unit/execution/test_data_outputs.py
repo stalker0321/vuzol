@@ -128,3 +128,14 @@ def test_only_a_system_receipt_is_read_back() -> None:
     assert step_receipt({"outputs_receipt": {"changed": True, "files": []}}) is None
     good = {"schema_version": "outputs-receipt.v1", "changed": True, "files": []}
     assert step_receipt({"outputs_receipt": good}) == good
+
+
+def test_metrics_stay_listed_behind_a_flood_of_newer_samples(tmp_path: Path) -> None:
+    before = snapshot_outputs(tmp_path)
+    (tmp_path / "metrics.json").write_text('{"f1": 0.8}')
+    os.utime(tmp_path / "metrics.json", (1, 1))
+    for number in range(100):
+        (tmp_path / f"sample-{number}.txt").write_text("text")
+    receipt = build_receipt(tmp_path, before, snapshot_outputs(tmp_path, before))
+    assert receipt["files"][0]["path"] == "metrics.json"
+    assert receipt["files"][0]["excerpt"] == '{"f1": 0.8}'

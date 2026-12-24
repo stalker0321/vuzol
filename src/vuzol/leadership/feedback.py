@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vuzol.execution.data_outputs import outputs_summary
 from vuzol.leadership.evidence import GOAL_HEAD_CHECKER, _current_head
 from vuzol.leadership.persistence import ManagedGoal, ManagedGoalEvidence
+from vuzol.leadership.work_kind import proof_summary, result_proof
 from vuzol.storage.models import MaterializationLink, PlanRevision, Run, Step, WorkPackage
 
 MAX_CONTEXT_BYTES = 16_000
@@ -22,7 +23,11 @@ def no_change_claim(structured: dict[str, Any]) -> dict[str, Any]:
 
     delivered = outputs_summary(structured.get("outputs"))
     # Recorded by the system, unlike the executor's own explanation below.
-    outputs = {"outputs_changed": delivered} if delivered is not None else {}
+    outputs: dict[str, Any] = {"outputs_changed": delivered} if delivered is not None else {}
+    proof = result_proof(structured)
+    if proof is not None:
+        outputs["work_kind"] = proof["work_kind"]
+        outputs["system_proof"] = proof_summary(proof)
     if structured.get("no_change") is not True:
         return outputs
     reason = structured.get("no_change_reason")

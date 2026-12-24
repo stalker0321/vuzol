@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from vuzol.storage.errors import DomainError as DomainError
-from vuzol.storage.types import EstimatedComplexity, RiskLevel, WorkPackageStatus
+from vuzol.storage.types import EstimatedComplexity, RiskLevel, WorkKind, WorkPackageStatus
 
 _SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 TERMINAL_PACKAGE_STATUSES = frozenset(
@@ -187,6 +187,7 @@ class PlanItemDraft:
     target_node: str | None = None
     batch_profile: str | None = None
     batch_max_concurrency: int | None = None
+    work_kind: WorkKind = WorkKind.CODE
 
     def __post_init__(self) -> None:
         if not self.summary.strip() or len(self.summary) > 240:
@@ -272,6 +273,14 @@ def validate_plan_dependencies(items: tuple[PlanItemDraft, ...]) -> None:
         visit(node)
 
 
+def _work_kind_field(raw: object) -> dict[str, str]:
+    """The kind as a hashed plan field. ``code`` is left out, as plans before it had none:
+    their hashes, and the approvals bound to them, stay valid.
+    """
+    kind = str(raw) if raw is not None else WorkKind.CODE.value
+    return {} if kind in {WorkKind.CODE.value, "coding"} else {"work_kind": kind}
+
+
 def canonical_plan_body(plan: PlanDraft, item_ids: tuple[uuid.UUID, ...]) -> dict[str, Any]:
     if len(plan.items) != len(item_ids):
         raise DomainError("invalid_plan", "resolved item identities do not match plan items")
@@ -308,6 +317,7 @@ def canonical_plan_body(plan: PlanDraft, item_ids: tuple[uuid.UUID, ...]) -> dic
                     if item.batch_max_concurrency is not None
                     else {}
                 ),
+                **_work_kind_field(item.work_kind),
             }
             for ordinal, (item, item_id) in enumerate(zip(plan.items, item_ids, strict=True), 1)
         ],
@@ -375,7 +385,7 @@ def item_contract_hash(item: Mapping[str, Any]) -> str:
     """Single committed hash for one plan item's contract (D1 L4)."""
 
     body = {field: item.get(field) for field in ITEM_CONTRACT_FIELDS}
-    return canonical_plan_hash(body)
+    return canonical_plan_hash(body | _work_kind_field(item.get("work_kind")))
 
 
 def _contract_scalar(value: object) -> object:
@@ -405,7 +415,9 @@ def item_contract_dict(item: object) -> dict[str, Any]:
     for field in ITEM_CONTRACT_FIELDS:
         raw = item.get(field) if isinstance(item, Mapping) else getattr(item, field, None)
         projected[field] = _contract_scalar(raw)
-    return projected
+    kind = item.get("work_kind") if isinstance(item, Mapping) else getattr(item, "work_kind", None)
+    # A passed item must not change what proves it.
+    return projected | _work_kind_field(kind)
 
 
 def item_contract_hash_of(item: object) -> str:
@@ -435,6 +447,7 @@ def semantic_plan_hash(plan: PlanDraft) -> str:
                 "suggested_risk": item.suggested_risk.value,
                 "needs_approval": item.needs_approval,
                 "estimated_complexity": item.estimated_complexity.value,
+                **_work_kind_field(item.work_kind),
             }
             for item in plan.items
         ],

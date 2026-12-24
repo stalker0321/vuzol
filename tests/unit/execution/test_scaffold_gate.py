@@ -221,7 +221,7 @@ async def test_result_validation_fails_scaffold_on_code_transition(
         worktree_access=MagicMock(),
         artifacts=None,
     )
-    request = MagicMock()
+    request = MagicMock(payload={})
     request.task_id = uuid4()
     request.run_id = uuid4()
     request.step_id = uuid4()

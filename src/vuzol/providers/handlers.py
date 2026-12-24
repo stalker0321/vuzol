@@ -45,6 +45,7 @@ from vuzol.execution.efficiency import measure_efficiency
 from vuzol.execution.worktrees import WorktreeService
 from vuzol.interpretation.domain import TaskAction, TaskDraft
 from vuzol.interpretation.provenance import provenance_reference
+from vuzol.leadership.work_kind import payload_work_kind, worker_note
 from vuzol.observability import get_logger
 from vuzol.projects.executor_preference import apply_profile_overrides
 from vuzol.providers.budgets import (
@@ -1213,6 +1214,17 @@ class ProviderStepHandler:
                     context = (*context, repair)
                 if step.step_type == "execute_code":
                     context = (*context, _SANDBOX_ENVIRONMENT_CONTEXT)
+                    note = worker_note(payload_work_kind(step.payload))
+                    if note is not None:
+                        context = (
+                            *context,
+                            ContextItem(
+                                source="vuzol_work_kind",
+                                reference=f"work_kind:{step.payload['work_kind']}",
+                                content=note,
+                                content_hash=hashlib.sha256(note.encode("utf-8")).hexdigest(),
+                            ),
+                        )
                 step_override = (run.selected_route or {}).get("step_override")
                 if (
                     step.step_type == "execute_code"

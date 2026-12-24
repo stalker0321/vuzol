@@ -49,6 +49,7 @@ from vuzol.storage.types import (
     PlanRevisionState,
     StepStatus,
     TaskStatus,
+    WorkKind,
     WorkPackageStatus,
 )
 from vuzol.storage.unit_of_work import UnitOfWork
@@ -843,6 +844,9 @@ async def _resolve_materialization_source_turn(
     return turn_id
 
 
+_MAX_CONSTRAINTS = 20  # TaskDraft.constraints
+
+
 def _task_draft(project_id: str, item: PlanRevisionItem) -> TaskDraft:
     complexity = {
         EstimatedComplexity.SMALL: SuggestedComplexity.SMALL,
@@ -851,21 +855,29 @@ def _task_draft(project_id: str, item: PlanRevisionItem) -> TaskDraft:
     }[item.estimated_complexity]
     work_kind = getattr(item, "work_kind", None)
     if work_kind is None or work_kind == "coding":
-        return _coding_task_draft(project_id, item, complexity)
+        return _coding_task_draft(project_id, item, complexity, WorkKind.CODE)
+    if work_kind in set(WorkKind):
+        return _coding_task_draft(project_id, item, complexity, WorkKind(work_kind))
     if work_kind in {"research", "scout"}:
         return _readonly_task_draft(project_id, item, complexity, work_kind=work_kind)
     raise DomainError("unsupported_work_kind")
 
 
 def _coding_task_draft(
-    project_id: str, item: PlanRevisionItem, complexity: SuggestedComplexity
+    project_id: str, item: PlanRevisionItem, complexity: SuggestedComplexity, kind: WorkKind
 ) -> TaskDraft:
-    constraints = (
+    constraints: tuple[str, ...] = (
         f"Allowed scope: {item.allowed_scope}",
         *(f"Out of scope: {value}" for value in item.out_of_scope),
         *(f"Dependency: {value}" for value in item.dependencies),
         *(f"Trusted check: {value}" for value in item.trusted_checks),
     )
+    if kind is not WorkKind.CODE and len(constraints) < _MAX_CONSTRAINTS:
+        constraints = (*constraints, f"Work kind: {kind.value}")
+    # The host already ran a server operation: its task only checks the record of it.
+    capabilities = {Capability.REPOSITORY_READ}
+    if kind is not WorkKind.OPS:
+        capabilities |= {Capability.FILESYSTEM_WRITE, Capability.CODE_EDIT}
     return TaskDraft(
         action=TaskAction.CREATE_TASK,
         task_type=TaskType.CODING,
@@ -875,9 +887,7 @@ def _coding_task_draft(
         task_summary=item.summary,
         requested_outcomes=(item.expected_outcome, *tuple(item.completion_criteria)),
         constraints=constraints,
-        required_capabilities=frozenset(
-            {Capability.REPOSITORY_READ, Capability.FILESYSTEM_WRITE, Capability.CODE_EDIT}
-        ),
+        required_capabilities=frozenset(capabilities),
         suggested_complexity=complexity,
         suggested_risk=item.suggested_risk,
         needs_planning=False,

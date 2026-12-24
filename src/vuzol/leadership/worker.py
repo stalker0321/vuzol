@@ -78,6 +78,8 @@ from vuzol.storage.unit_of_work import UnitOfWork
 
 # A refusal meaning "too early": the package answers it, not the owner.
 _NOT_YET_REASONS = frozenset({"result_not_ready", "project_task_running"})
+# The next item waits for its proof, which may be on its way.
+_PROOF_REASONS = frozenset({"ops_proof_missing", "detached_run_active", "model_idle"})
 # A bad answer is redone, up to the retry budget; later tries may go to a fallback model.
 _RETRIED_INVALID = frozenset({"lead_response_invalid", "goal_review_invalid"})
 _INFRASTRUCTURE_FAILURES = frozenset({"provider_unavailable", "rate_limited", "timeout"})
@@ -1473,6 +1475,12 @@ class ProjectLeadWorker:
                 return
             if not await claim_current(uow.session, goal, claim):
                 raise LeaseLost("project lead idle claim expired")
+            if reason in _PROOF_REASONS:
+                from vuzol.leadership.tasks import proof_underway
+
+                if await proof_underway(uow.session, goal):
+                    # The end of the run or operation wakes the lead; the owner has no part.
+                    return
             from vuzol.telegram.attention import pending_owner_plan
 
             # Live 2026-10-30: a denied command replaced the plan-approval wait with

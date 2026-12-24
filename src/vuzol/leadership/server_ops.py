@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vuzol.discussion.domain import DomainError
 from vuzol.leadership.persistence import ManagedGoal
+from vuzol.leadership.wakeups import enqueue_goal_wakeup
 from vuzol.ops.server_ops import SERVER_OPS_PROJECT_ID, ServerOpError, validate_server_op
 from vuzol.storage.models import ServerOpRequest
 from vuzol.storage.unit_of_work import UnitOfWork
@@ -93,12 +94,13 @@ async def has_open_server_op(session: AsyncSession, goal_id: uuid.UUID) -> bool:
     )
 
 
-async def close_answered_draft(
+async def after_owner_cancel(
     factory: async_sessionmaker[AsyncSession], request_id: uuid.UUID
 ) -> None:
-    """The owner refused the only thing a draft goal asked for: nothing is left to wait for.
+    """The owner refused an operation: nothing will finish and wake the goal that asked for it.
 
-    An open draft would take in the next, unrelated request.
+    A draft that asked for nothing else is closed, as an open one would take in the next,
+    unrelated request. A goal at work gets a turn to go on without the operation.
     """
     from vuzol.leadership.actor import server_agent_principal
     from vuzol.leadership.commands import LeadCommand
@@ -107,6 +109,16 @@ async def close_answered_draft(
     async with factory() as session:
         request = await session.get(ServerOpRequest, request_id)
         goal = await session.get(ManagedGoal, request.goal_id) if request is not None else None
+        if goal is not None and goal.lifecycle == "active":
+            await enqueue_goal_wakeup(
+                session,
+                goal_id=goal.id,
+                idempotency_key=f"lead:server-op-cancelled:{request_id}",
+                package_id=goal.current_package_id,
+                kind="continuation",
+            )
+            await session.commit()
+            return
         if (
             goal is None
             or goal.lifecycle != "draft"

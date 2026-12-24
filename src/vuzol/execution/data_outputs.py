@@ -35,7 +35,9 @@ _SQLITE_SECONDS = 5.0
 _TEXT_SUFFIXES = frozenset({".csv", ".jsonl", ".log", ".md", ".ndjson", ".tsv", ".txt"})
 _SQLITE_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
 _EXCERPT_SUFFIXES = frozenset({".json", ".md", ".txt", ".yaml", ".yml"})
-_EXCERPT_NAME = re.compile(r"summary|manifest|report|stats|readme", re.IGNORECASE)
+_EXCERPT_NAME = re.compile(
+    r"summary|manifest|report|stats|readme|metrics|config|eval|results", re.IGNORECASE
+)
 _SQLITE_MAGIC = b"SQLite format 3\0"
 # SQLite's own working files say nothing about the data; a write-ahead log can hold rows.
 _IGNORED_SUFFIXES = ("-shm", "-journal")
@@ -162,7 +164,14 @@ def build_receipt(
             changes.setdefault(path, change)
     ordered = sorted(
         after.files,
-        key=lambda path: (path not in changes, -after.files[path].mtime_ns, path),
+        # Among the changes the records of the work come first: a thousand samples written
+        # after metrics.json must not push it off the list.
+        key=lambda path: (
+            path not in changes,
+            path in changes and not _is_record(path),
+            -after.files[path].mtime_ns,
+            path,
+        ),
     )
     patterns = tuple(re.compile(pattern.encode()) for pattern in redaction_patterns)
     deadline = time.monotonic() + _SQLITE_SECONDS
@@ -249,8 +258,15 @@ def _changed_entries(receipt: object) -> dict[str, str]:
     }
 
 
+def _is_record(path: str) -> bool:
+    name = PurePosixPath(path)
+    return name.suffix.lower() in _EXCERPT_SUFFIXES | _TEXT_SUFFIXES and bool(
+        _EXCERPT_NAME.search(name.name)
+    )
+
+
 def _excerpt(path: Path, patterns: tuple[re.Pattern[bytes], ...]) -> str | None:
-    if path.suffix.lower() not in _EXCERPT_SUFFIXES or not _EXCERPT_NAME.search(path.name):
+    if path.suffix.lower() not in _EXCERPT_SUFFIXES or not _is_record(path.name):
         return None
     try:
         with os.fdopen(_open(str(path)), "rb") as source:

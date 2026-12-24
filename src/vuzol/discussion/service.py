@@ -54,6 +54,7 @@ from vuzol.storage.types import (
     RiskLevel,
     StepStatus,
     TaskStatus,
+    WorkKind,
     WorkPackagePauseReason,
     WorkPackageStatus,
 )
@@ -1128,6 +1129,7 @@ class WorkPackageService:
                     suggested_risk=item.suggested_risk,
                     needs_approval=item.needs_approval,
                     estimated_complexity=item.estimated_complexity,
+                    work_kind=item.work_kind.value,
                     # D3 W2 (lead Q5): pin the D1 unified item contract
                     # hash at revision creation for materializer reads.
                     item_contract_version=item_contract_hash_of(item),
@@ -1287,6 +1289,7 @@ def _plan_from_revision_body(body: dict[str, object]) -> PlanDraft:
                         and not isinstance(raw.get("batch_max_concurrency"), bool)
                         else None
                     ),
+                    work_kind=WorkKind(raw.get("work_kind") or WorkKind.CODE),
                 )
             )
     except (KeyError, TypeError, ValueError) as error:

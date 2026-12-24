@@ -40,6 +40,14 @@ This file records completed implementation changes, not plans or speculative ide
   separate from the total limit, the lead wakes only on a milestone, an error spike or the
   end, and an ended run continues from the checkpoint it declared. One active run per project;
   other tasks see `/data/outputs` read-only meanwhile. Runs have no network access.
+- Plan items have a `work_kind` that decides what proves them (planner prompt v10, lead prompt
+  v29). `code` is the default and unchanged. `data` and `experiment` need files the system saw
+  written to `/data/outputs` or a completed detached run, `ops` a recorded server operation; a
+  commit or a worker's word is no substitute, and a missing proof goes back for repair
+  (`validation_proof_missing`). Results without a repository change need no code review. An
+  `ops` item runs no worker, and the lead can start it only after its operation succeeded.
+  Plan cards name the kind. A detached run that ends after the code was applied reopens the
+  goal review.
 - An unreadable review is redone once and then goes to the fallback reviewer; a repair after
   an empty repair still sees the review it must satisfy.
 

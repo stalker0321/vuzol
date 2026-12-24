@@ -17,6 +17,7 @@ from vuzol.execution.domain import GitInspection
 from vuzol.execution.git import GitError, LocalGit
 from vuzol.execution.paths import contained, trusted_root
 from vuzol.execution.scaffold import path_is_docs_only, path_is_executable_product
+from vuzol.leadership.work_kind import payload_work_kind, proof_summary, result_proof
 from vuzol.providers.budgets import (
     ADMISSION_ONLY_CONSENT_SUMMARY,
     EXPLICIT_MONEY_CAP_EXCEEDED_SUMMARY,
@@ -38,7 +39,7 @@ from vuzol.review.policy import (
 from vuzol.review.signals import scan_suspicious_patterns
 from vuzol.storage.models import ReviewOutcomeHistory, Run, Step, Task, Worktree
 from vuzol.storage.records import LeaseToken
-from vuzol.storage.types import RiskLevel, StepStatus, WorktreeDeliveryState
+from vuzol.storage.types import RiskLevel, StepStatus, WorkKind, WorktreeDeliveryState
 from vuzol.workflows.domain import OutcomeKind, StepOutcome
 from vuzol.workflows.ports import CancellationContext, StepExecutionRequest
 
@@ -253,6 +254,10 @@ class ResultReviewHandler:
                 raise ValueError("validate result commit does not match retained worktree")
             if structured.get("base_commit") != base_commit:
                 raise ValueError("validate base commit does not match retained worktree")
+            kind = payload_work_kind(getattr(validate, "payload", None) or {})
+            proof = result_proof(structured)
+            if kind is not WorkKind.CODE and (proof is None or proof["work_kind"] != kind.value):
+                raise ValueError(f"{kind.value} result has no system-recorded proof")
             bound_task = task
             from vuzol.discussion.work_context import load_work_context
 
@@ -315,6 +320,8 @@ class ResultReviewHandler:
         outputs = structured.get("outputs")
         if isinstance(outputs, dict):
             claims.append(("outputs_receipt", "outputs", json.dumps(outputs, ensure_ascii=True)))
+        if proof is not None:
+            claims.append(("work_proof", "proof", json.dumps(proof, ensure_ascii=True)))
         if claims:
             batch = (
                 *work_context,
@@ -366,7 +373,11 @@ class ResultReviewHandler:
                 summary=f"Mechanical review blocked: {blockers[0].classification}.",
             )
 
-        requires_independent = report or _requires_independent_for(risk, inspection.changed_files)
+        # No code changed and the work is on record: there is nothing for a code review to read.
+        proven = proof is not None and not report and not inspection.changed_files
+        requires_independent = report or (
+            not proven and _requires_independent_for(risk, inspection.changed_files)
+        )
         if not requires_independent:
             async with self._factory() as session:
                 requires_independent = await _independently_rejected(session, request.run_id)
@@ -423,8 +434,10 @@ class ResultReviewHandler:
             changed_files=inspection.changed_files,
             findings=(),
             summary=(
-                f"Mechanical review passed for {len(inspection.changed_files)} changed path(s); "
-                "validation evidence is present."
+                (proof_summary(proof) or "")[:1_000]
+                if proven
+                else f"Mechanical review passed for {len(inspection.changed_files)} changed "
+                "path(s); validation evidence is present."
             ),
         )
 

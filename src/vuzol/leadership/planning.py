@@ -9,7 +9,7 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import Field, SecretStr, ValidationError
 from sqlalchemy import select
@@ -46,6 +46,8 @@ from vuzol.leadership.provider_model import (
     strict_response_schema,
 )
 from vuzol.leadership.quota_wait import QUOTA_REASON, park_planner_for_quota
+from vuzol.leadership.work_kind import WorkKindName, available_work_kinds
+from vuzol.ops.server_ops import ServerOpId
 from vuzol.providers.budgets import purpose_for_step_type
 from vuzol.providers.domain import ContextItem, ProviderRequest, ProviderResultStatus
 from vuzol.providers.ports import ProviderAdapter
@@ -56,10 +58,15 @@ from vuzol.storage.models import (
     TransactionalOutbox,
     WorkPackage,
 )
-from vuzol.storage.types import USER_TERMINAL_TASK_STATUSES, DeliveryStatus, WorkPackageStatus
+from vuzol.storage.types import (
+    USER_TERMINAL_TASK_STATUSES,
+    DeliveryStatus,
+    WorkKind,
+    WorkPackageStatus,
+)
 from vuzol.storage.unit_of_work import UnitOfWork
 
-PROMPT_REVISION = "project-planner.v9"
+PROMPT_REVISION = "project-planner.v10"
 PLAN_EVENTS = {"plan_requested", "plan_ready", "plan_failed", "planning_requested"}
 
 
@@ -81,6 +88,7 @@ LEAD_HANDLED_FAILURES = frozenset(
 
 
 class _PlanItem(_Payload):
+    work_kind: WorkKindName = "code"
     summary: str = Field(min_length=1)
     goal: str = Field(min_length=1)
     expected_outcome: str = Field(min_length=1)
@@ -295,6 +303,7 @@ async def generate_plan(
                     "constraints": goal.constraints,
                     "request": event["request"],
                     "results": snapshot.result_context,
+                    "work_kinds": [kind.value for kind in available_work_kinds(goal.project_id)],
                     "project_notebook": snapshot.project_notebook,
                     "global_notebook": snapshot.global_notebook,
                     **({"execution_targets": execution_targets} if execution_targets else {}),
@@ -325,6 +334,9 @@ async def generate_plan(
             data["immutable_prefix"],
             nodes=nodes,
             profiles=profiles,
+        )
+        _check_work_kinds(
+            parsed["plan"]["items"][len(data["immutable_prefix"]) :], snapshot.project_id
         )
         await _enforce_override_gate(
             parsed["plan"]["items"][len(data["immutable_prefix"]) :],
@@ -417,6 +429,18 @@ def parse_plan_response(
 
     plan_draft_from_payload(parsed)
     return parsed
+
+
+def _check_work_kinds(items: list[dict[str, Any]], project_id: str) -> None:
+    """A kind the project cannot prove would block its item for good."""
+    allowed = {kind.value for kind in available_work_kinds(project_id)}
+    for item in items:
+        if item["work_kind"] not in allowed:
+            raise DomainError(
+                "invalid_plan",
+                f"{item['local_id']}: work_kind {item['work_kind']} is not available in this "
+                f"project; use one of {', '.join(sorted(allowed))}",
+            )
 
 
 def _fit_card_text(plan: dict[str, Any]) -> None:
@@ -588,6 +612,14 @@ async def _request(
     return planner_request(invocation_id, data, contents, profile, limits, timeout_seconds)
 
 
+_OPS_KIND = (
+    "ops: exactly one maintenance operation from the server's fixed list "
+    f"({', '.join(get_args(ServerOpId))}), which the owner starts with a button; proven by the "
+    "server's record of it, and one operation proves one item; no files change, and "
+    "allowed_scope names the server. "
+)
+
+
 def planner_request(
     invocation_id: uuid.UUID,
     data: dict[str, Any],
@@ -608,7 +640,20 @@ def planner_request(
         "Plan the whole goal in this revision: the owner approves it once, so do not leave "
         "known steps for later revisions. Every item must change project files or deliver data "
         "to /data/outputs; an item whose deliverable is data (run a collection, build a "
-        "dataset) needs no repository edit and must not be given a dummy one. Do not create "
+        "dataset) needs no repository edit and must not be given a dummy one. "
+        "Set work_kind of every item to what proves it is done, one of work_kinds. "
+        "code (the default): files in the repository change; proven by the commit, the "
+        "project's checks and a code review. "
+        "data: the deliverable is files in /data/outputs or a long processing run; proven by "
+        "what the system records there, so name the expected files, row counts and coverage in "
+        "completion_criteria. "
+        "experiment: training, evaluation or a comparison; proven by metrics.json with "
+        "config.json, samples and model hashes in /data/outputs, or by a finished long run, so "
+        "name the metrics and what they are compared with in completion_criteria. "
+        f"{_OPS_KIND if WorkKind.OPS.value in data.get('work_kinds', ()) else ''}"
+        "Writing a program and running it for long are two items: the code item first, then "
+        "the data or experiment item that depends on it. "
+        "A detached run proves one item only. Do not create "
         "items that only check, review or verify; put such checks into trusted_checks and "
         "completion_criteria of the item whose change they check. The whole goal is verified "
         "automatically after the last item. Check in the repository now any fact the goal "

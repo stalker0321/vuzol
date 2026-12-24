@@ -4,7 +4,7 @@ import uuid
 
 from vuzol.config import Capability
 from vuzol.interpretation.domain import TaskDraft, TaskOperation, TaskType
-from vuzol.storage.types import IdempotencyClass, QueueClass, RetryClass, StepStatus
+from vuzol.storage.types import IdempotencyClass, QueueClass, RetryClass, StepStatus, WorkKind
 from vuzol.workflows.domain import MaterializedStep, MaterializedWorkflow, StepDefinition
 
 EXECUTION_CONTRACT_VERSION = "execution-contract.v2"
@@ -33,7 +33,24 @@ def _step(
     )
 
 
-def compile_workflow(draft: TaskDraft, *, interpretation_id: uuid.UUID) -> MaterializedWorkflow:
+# The host runner has already done an ``ops`` item when its task starts: nobody works in the
+# worktree, so nothing is installed, built or published from it.
+_OPS_STEPS = frozenset(
+    {
+        "interpret",
+        "prepare_context",
+        "prepare_worktree",
+        "validate",
+        "review",
+        "approve_result",
+        "finalize",
+    }
+)
+
+
+def compile_workflow(
+    draft: TaskDraft, *, interpretation_id: uuid.UUID, work_kind: WorkKind = WorkKind.CODE
+) -> MaterializedWorkflow:
     report = draft.task_type in {TaskType.ARCHITECTURE, TaskType.RESEARCH, TaskType.GENERAL} or (
         draft.operation in {TaskOperation.INSPECT, TaskOperation.EXPLAIN, TaskOperation.MONITOR}
     )
@@ -131,6 +148,8 @@ def compile_workflow(draft: TaskDraft, *, interpretation_id: uuid.UUID) -> Mater
             )
         )
     definitions.append(_step("finalize", queue=QueueClass.CONTROL))
+    if work_kind is WorkKind.OPS:
+        definitions = [step for step in definitions if step.key in _OPS_STEPS]
     steps = tuple(
         MaterializedStep(
             ordinal=index,
@@ -147,6 +166,7 @@ def compile_workflow(draft: TaskDraft, *, interpretation_id: uuid.UUID) -> Mater
             status=StepStatus.COMPLETED if index == 0 else StepStatus.PENDING,
             payload={
                 "result_kind": "report" if report else "change",
+                **({"work_kind": work_kind.value} if work_kind is not WorkKind.CODE else {}),
                 **({"interpretation_id": str(interpretation_id)} if index == 0 else {}),
                 **({"requested_action": "apply_result"} if step.step_type == "approval" else {}),
             },

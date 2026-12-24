@@ -25,6 +25,10 @@ level + budget/role eligibility; PLANNER fallback is explicit with a log,
 EXECUTOR is never eligible. `should_skip_rereview` is not used by dispatch
 (documented unused, pure helper).
 
+A `data`, `experiment` or `ops` result with recorded proof and no changed files passes
+mechanically: there is no code to review. Changed files are reviewed as usual, with the
+proof as context. A run an independent reviewer has rejected still needs an independent pass.
+
 `level_for(risk, file_class)` never returns below the risk minimum:
 PRIVILEGED → L3, HIGH → ≥L2, MEDIUM → L2. The overall plan is the max over
 files (`resolve_review_plan`). The existing `effective_risk`/`runtime_risk`

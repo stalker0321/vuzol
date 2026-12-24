@@ -12,21 +12,32 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.discussion.domain import DomainError
+from vuzol.execution.detached_runs import goal_has_active_run
 from vuzol.leadership.evidence import new_effect_blocker, package_has_unknown_effects
 from vuzol.leadership.feedback import no_change_claim
 from vuzol.leadership.persistence import ManagedGoal
+from vuzol.leadership.server_ops import has_open_server_op
+from vuzol.leadership.work_kind import package_ops_proof, parse_work_kind
 from vuzol.storage.models import (
     Approval,
     Event,
     MaterializationLink,
     PlanRevision,
+    PlanRevisionItem,
     Run,
     Step,
     Task,
     WorkPackage,
     Worktree,
 )
-from vuzol.storage.types import ApprovalStatus, RunStatus, StepStatus, TaskStatus, WorkPackageStatus
+from vuzol.storage.types import (
+    ApprovalStatus,
+    RunStatus,
+    StepStatus,
+    TaskStatus,
+    WorkKind,
+    WorkPackageStatus,
+)
 from vuzol.workflows.result_approval import _validation_evidence, verified_envelope
 from vuzol.workflows.transitions import transition_step, transition_task
 
@@ -92,7 +103,55 @@ async def start_blocker(
         WorkPackageStatus.APPROVED,
     }:
         return {"reason": "package_still_live", "package_status": package.status.value}
+    reason = await proof_blocker(session, goal, package)
+    return None if reason is None else {"reason": reason}
+
+
+async def _next_work_kind(
+    session: AsyncSession, goal: ManagedGoal, package: WorkPackage
+) -> WorkKind | None:
+    spec = await start_spec(session, goal, package)
+    if spec is None:
+        return None
+    raw = await session.execute(
+        select(PlanRevisionItem.work_kind).where(
+            PlanRevisionItem.plan_revision_id == package.head_revision_id,
+            PlanRevisionItem.ordinal == spec["ordinal"],
+        )
+    )
+    row = raw.first()
+    return None if row is None else parse_work_kind(row[0])
+
+
+async def proof_blocker(
+    session: AsyncSession, goal: ManagedGoal, package: WorkPackage
+) -> str | None:
+    """Why the next item could not be proven if it started now.
+
+    An operation's task only checks the record of it, and a data task cannot write
+    /data/outputs, or judge what is there, under a detached run that still fills it.
+    """
+    kind = await _next_work_kind(session, goal, package)
+    if kind is WorkKind.OPS:
+        proof = await package_ops_proof(session, package)
+        return None if proof.satisfied else "ops_proof_missing"
+    if kind in {WorkKind.DATA, WorkKind.EXPERIMENT} and await goal_has_active_run(session, goal.id):
+        return "detached_run_active"
     return None
+
+
+async def proof_underway(session: AsyncSession, goal: ManagedGoal) -> bool:
+    """The next item waits for a run or a server operation whose end wakes the lead."""
+    package = (
+        await session.get(WorkPackage, goal.current_package_id) if goal.current_package_id else None
+    )
+    if package is None or package.head_revision_id is None:
+        return False
+    if await goal_has_active_run(session, goal.id):
+        return True
+    return await _next_work_kind(
+        session, goal, package
+    ) is WorkKind.OPS and await has_open_server_op(session, goal.id)
 
 
 async def check_start_spec(

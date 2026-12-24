@@ -34,6 +34,11 @@ async def continue_if_idle(
 
         if not await task_turn_ready(session, package):
             return
+    from vuzol.leadership.tasks import proof_underway
+
+    if await proof_underway(session, goal):
+        # The owner's button and the end of the operation bring the next turn.
+        return
     outstanding = await session.scalar(
         select(TransactionalOutbox.id)
         .where(

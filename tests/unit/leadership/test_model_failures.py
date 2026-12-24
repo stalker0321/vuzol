@@ -324,3 +324,29 @@ async def test_quota_exhausted_schedules_auto_resume_from_subscription_snapshot(
     assert "Проверка цели (claude-a-sonnet)" in text
     assert "Продолжу сам" in text
     assert "Запасные модели тоже недоступны: agy-a-helium" in text
+
+
+@pytest.mark.anyio
+async def test_a_retried_model_failure_names_itself_on_the_lost_turn(turns, monkeypatch):
+    # Live 2026-12-17..22: failed model calls on "lost" turns read as lease races.
+    recorded = []
+    original = worker_module._turn
+
+    async def turn(*args):
+        found = await original(*args)
+        recorded.append(found)
+        return found
+
+    monkeypatch.setattr(worker_module, "_turn", turn)
+    failure = outage()
+    failure.profile_id = "pi-opencode-go-a-muse"
+    turns.model.decide.side_effect = [failure]
+    await turns.run(turns.first)
+    lost = recorded[-1]
+    assert lost.status == "lost" and lost.profile_id == "pi-opencode-go-a-muse"
+    assert lost.usage == {
+        "cost_known": False,
+        "lost_reason": "lead_model_unavailable",
+        "failure_category": "provider_unavailable",
+    }
+    assert len(turns.pending()) == 1  # the same event is repeated, not dropped

@@ -2,6 +2,17 @@
 
 This file records completed implementation changes, not plans or speculative ideas.
 
+## 2026-12-24
+
+- Project leads: a finished model answer is no longer lost when the runtime guard stops
+  inside its own database query; a correct goal review is no longer rejected for also
+  naming a file left out of the snapshot for size; a wakeup of a goal with a live turn
+  waits instead of being reclaimed ~40 times a second; a lost turn records its reason.
+- The lead sees `start_spec` and `accept_spec` only when the command would work, with
+  `start_blocked` otherwise (prompt v26). A start in the turn that accepts a result is left
+  to the next wakeup, progress wakeups during a running task ask no model, and accepting
+  what the owner just approved or tapping an answered question twice is not a refusal.
+
 ## 2026-12-23
 
 - Project leads on Claude CLI can call their read tools natively over MCP inside one

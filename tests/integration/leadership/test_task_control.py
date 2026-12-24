@@ -310,7 +310,9 @@ async def test_acceptance_waits_for_repair_binds_commit_and_runs_applier_once(
                     )
                     if repair is not None:
                         goal = await session.get(ManagedGoal, goal_id)
-                        spec = (await task_context(session, goal))["tasks"][0]["accept_spec"]
+                        shown = (await task_context(session, goal))["tasks"][0]
+                        assert "accept_spec" not in shown  # not offered before it is ready
+                        spec = {"task_id": shown["task_id"]}
                         break
             if spec is not None:
                 break
@@ -429,7 +431,7 @@ async def test_an_early_accept_waits_for_the_task_instead_of_asking_the_owner(po
             for item in await session.scalars(select(TransactionalOutbox)):
                 item.status = DeliveryStatus.DELIVERED
             goal = await session.get(ManagedGoal, goal_id)
-            spec = (await task_context(session, goal))["tasks"][0]["accept_spec"]
+            spec = {"task_id": (await task_context(session, goal))["tasks"][0]["task_id"]}
             await enqueue_goal_wakeup(
                 session,
                 goal_id=goal_id,

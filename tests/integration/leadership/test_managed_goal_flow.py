@@ -329,7 +329,10 @@ async def test_unconfigured_model_parks_without_a_plan(postgres_dsn: str) -> Non
             assert goal is not None and goal.proposed_plan is None
             assert goal.lifecycle == "waiting"
             assert goal.waiting_reason == "lead_model_unconfigured"
-            assert turn is not None and turn.usage == {"cost_known": False}
+            assert turn is not None and turn.usage == {
+                "cost_known": False,
+                "lost_reason": "lead_model_unconfigured",
+            }
         assert await _package_count(factory) == 0
 
 

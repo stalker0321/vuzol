@@ -633,17 +633,21 @@ async def test_two_owner_events_are_serial_even_across_workers(postgres_dsn, tmp
             )
 
 
-async def test_voice_is_transcribed_before_later_owner_text(postgres_dsn, tmp_path):
+async def test_voice_is_transcribed_before_later_owner_text(postgres_dsn, tmp_path, monkeypatch):
     from tests.fakes.interpretation import FakeInterpreter, FakeTranscriber
     from tests.integration.interpretation.test_pipeline import FakeDownloader
     from tests.integration.leadership.test_managed_goal_flow import _worker
 
     from vuzol.interpretation.domain import TranscriptionResult
     from vuzol.interpretation.service import InterpretationPipeline
+    from vuzol.leadership import worker as worker_module
     from vuzol.leadership.model import LeadDecision
     from vuzol.storage.models import ConversationTurn, TransactionalOutbox
     from vuzol.storage.types import ConversationTurnRole
     from vuzol.telegram.domain import AttachmentKind, TelegramAttachment
+
+    # The later text waits for the voice; only the order matters here, not the pause.
+    monkeypatch.setattr(worker_module, "_BUSY_DEFER_SECONDS", 0)
 
     class Reply:
         def __init__(self):

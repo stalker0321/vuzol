@@ -64,6 +64,37 @@ async def start_spec(
     }
 
 
+async def start_blocker(
+    session: AsyncSession, goal: ManagedGoal, package: WorkPackage
+) -> dict[str, Any] | None:
+    """Why start_task would be refused right now, in the refusal's own words."""
+    if package.status in {WorkPackageStatus.COMPLETED, WorkPackageStatus.DISCARDED}:
+        return {"reason": "package_finished"}
+    from vuzol.leadership.batches import busy_project_task
+
+    task = await busy_project_task(session, goal.project_id)
+    own = task is not None and await session.scalar(
+        select(MaterializationLink.id).where(
+            MaterializationLink.task_id == task.id,
+            MaterializationLink.work_package_id == package.id,
+        )
+    )
+    # A task outside the plan never wakes this goal: the refusal must reach the owner.
+    if task is not None and own:
+        return {
+            "reason": "project_task_running",
+            "task_id": str(task.id),
+            "task_status": task.status.value,
+        }
+    if package.status not in {
+        WorkPackageStatus.RUNNING,
+        WorkPackageStatus.DRAFT,
+        WorkPackageStatus.APPROVED,
+    }:
+        return {"reason": "package_still_live", "package_status": package.status.value}
+    return None
+
+
 async def check_start_spec(
     session: AsyncSession, goal: ManagedGoal, package: WorkPackage | None, payload: dict[str, Any]
 ) -> None:
@@ -133,6 +164,26 @@ async def scoped_task(session: AsyncSession, goal: ManagedGoal, task_id: object)
     return task
 
 
+async def _owner_approved_result(session: AsyncSession, task: Task) -> uuid.UUID | None:
+    """The owner's approval of the latest run's result, while it is applied or once done."""
+    if task.status not in {TaskStatus.EXECUTING, TaskStatus.COMPLETED}:
+        return None
+    run_id = await session.scalar(
+        select(Run.id).where(Run.task_id == task.id).order_by(Run.created_at.desc()).limit(1)
+    )
+    approval_id: uuid.UUID | None = await session.scalar(
+        select(Approval.id)
+        .join(Step, Step.id == Approval.step_id)
+        .where(
+            Step.run_id == run_id,
+            Step.payload["requested_action"].as_string() == "apply_result",
+            Approval.status == ApprovalStatus.APPROVED,
+        )
+        .limit(1)
+    )
+    return approval_id
+
+
 async def accept_result(
     session: AsyncSession,
     goal: ManagedGoal,
@@ -158,6 +209,14 @@ async def accept_result(
             "already_accepted": True,
         }
     if task.status is not TaskStatus.WAITING_APPROVAL:
+        approval_id = await _owner_approved_result(session, task)
+        if approval_id is not None:
+            # Live 2026-12-21: the owner pressed the button while the lead was deciding.
+            return {
+                "task_id": str(task.id),
+                "approval_id": str(approval_id),
+                "already_accepted": True,
+            }
         raise DomainError("result_not_ready")
     run = await session.scalar(
         select(Run)
@@ -340,6 +399,16 @@ async def task_context(session: AsyncSession, goal: ManagedGoal) -> dict[str, An
             item = {k: v for k, v in item.items() if k != "needs_approval"}
             item["plan_approved"] = True
         context["next_item"] = item
+    # Live 2026-12-17..22: a spec shown beside a running task or a paused plan was
+    # copied into start_task and refused 16 times in a week. Show it only when it works.
+    blocker = (
+        await start_blocker(session, goal, package)
+        if package.head_revision_id is not None
+        else None
+    )
+    if blocker is not None:
+        context["start_spec"] = None
+        context["start_blocked"] = blocker
     rows = await session.execute(
         select(Task, Run, Worktree)
         .join(MaterializationLink, MaterializationLink.task_id == Task.id)
@@ -383,22 +452,30 @@ async def task_context(session: AsyncSession, goal: ManagedGoal) -> dict[str, An
                 and validations.get(run.id, {}).get("result_commit") == tree.result_commit
                 else {}
             ),
-            "accept_spec": {
-                "task_id": str(task.id),
-                "scope_revision": (run.selected_route.get("managed_task") or {}).get(
-                    "scope_revision"
-                )
-                if run
-                else None,
-                "plan_revision_id": str(package.running_revision_id),
-                "spec_revision": task.spec_revision,
-                "result_commit": tree.result_commit if tree else None,
-                **(
-                    {"report_hash": report_hashes[run.id]}
-                    if run and run.id in report_hashes
-                    else {}
-                ),
-            },
+            **({"result_commit": tree.result_commit} if tree and tree.result_commit else {}),
+            # Only a result waiting for a decision can be accepted.
+            **(
+                {
+                    "accept_spec": {
+                        "task_id": str(task.id),
+                        "scope_revision": (run.selected_route.get("managed_task") or {}).get(
+                            "scope_revision"
+                        )
+                        if run
+                        else None,
+                        "plan_revision_id": str(package.running_revision_id),
+                        "spec_revision": task.spec_revision,
+                        "result_commit": tree.result_commit if tree else None,
+                        **(
+                            {"report_hash": report_hashes[run.id]}
+                            if run and run.id in report_hashes
+                            else {}
+                        ),
+                    }
+                }
+                if task.status is TaskStatus.WAITING_APPROVAL
+                else {}
+            ),
         }
         for task, run, tree in tasks
     ]

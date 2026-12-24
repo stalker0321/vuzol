@@ -1,9 +1,12 @@
 from types import SimpleNamespace
 
+import pytest
+
 # Known import cycle (leadership.persistence -> storage -> providers -> discussion ->
 # leadership.persistence) when a leadership module is imported first; see BACKLOG.
 import vuzol.storage  # noqa: F401
-from vuzol.leadership.verification import review_body
+from vuzol.leadership.evidence import OMITTED_KEY
+from vuzol.leadership.verification import citations_admissible, review_body
 
 
 def goal(scope_revision):
@@ -34,3 +37,36 @@ def test_the_goal_diff_reaches_the_reviewer_when_captured():
     body = review_body(goal(1), "a" * 40, {"README.md": "x"}, None, "+## Запуск\n")
     assert body["changes_since_goal_start"] == "+## Запуск\n"
     assert "changes_since_goal_start" not in review_body(goal(1), "a" * 40, {}, None)
+
+
+_SHOWN = {
+    "src/paths.py": "code",
+    OMITTED_KEY: "2 files left out for size:\nsrc/02_llm_triage.py\ntests/test_paths.py",
+}
+_VALIDATION = [{"evidence_path": "runtime/validation/1"}]
+_DIFF = "diff --git a/src/03_shortlist.py b/src/03_shortlist.py\n+x\n"
+
+
+@pytest.mark.parametrize(
+    ("cited", "admissible"),
+    [
+        (["src/paths.py"], True),
+        (["runtime/validation/1"], True),
+        # The reviewer read this file's diff even though its full text was left out.
+        (["src/03_shortlist.py"], True),
+        # Live 2026-12-21: 14 correct reviews were thrown away for the extra citation.
+        (["src/paths.py", "src/02_llm_triage.py", "tests/test_paths.py"], True),
+        # An omitted file alone was never read, so it proves nothing.
+        (["src/02_llm_triage.py"], False),
+        ([OMITTED_KEY], False),
+        (["src/paths.py", "src/invented.py"], False),
+        ([], False),
+    ],
+)
+def test_a_pass_cites_shown_evidence_and_may_name_omitted_files(cited, admissible):
+    assert citations_admissible(cited, _SHOWN, _VALIDATION, _DIFF) is admissible
+
+
+def test_a_diff_clipped_out_of_the_prompt_is_not_evidence():
+    late = "x" * 9_000 + "\n" + _DIFF
+    assert not citations_admissible(["src/03_shortlist.py"], _SHOWN, _VALIDATION, late)

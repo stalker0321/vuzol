@@ -16,10 +16,13 @@ from vuzol.config.settings import HardLimits
 from vuzol.leadership.evidence import (
     CHANGES_PROMPT_CHARS,
     GOAL_HEAD_CHECKER,
+    OMITTED_KEY,
     PENDING_CHECKER,
     _current_head,
+    changed_paths,
     clip_text,
     observation_digest,
+    omitted_paths,
     select_review_files,
 )
 from vuzol.leadership.fencing import TurnClaim, claim_current
@@ -76,6 +79,24 @@ def review_body(
         **({"changes_since_goal_start": changes} if changes is not None else {}),
         "runtime_validation": validation or [],
     }
+
+
+def citations_admissible(
+    cited: list[str], files: dict[str, str], validation: object, changes: str | None
+) -> bool:
+    """A pass needs evidence the reviewer saw; naming an omitted real file beside it is fine.
+
+    Live 2026-12-21: correct verdicts also cited changed files the snapshot had left
+    out for size. Rejecting the whole answer repeated the same review up to four times.
+    """
+    shown = select_review_files(files)
+    entries = validation if isinstance(validation, list) else []
+    seen = (
+        (set(shown) - {OMITTED_KEY})
+        | changed_paths(None if changes is None else clip_text(changes, CHANGES_PROMPT_CHARS))
+        | {entry["evidence_path"] for entry in entries}
+    )
+    return bool(seen.intersection(cited)) and set(cited) <= seen | omitted_paths(shown)
 
 
 class GoalVerification(Protocol):
@@ -143,6 +164,9 @@ class GoalVerifier:
             "to determine what behavior was actually covered. Missing observations remain missing. "
             "changes_since_goal_start, when present, is the system-recorded diff from the "
             "commit the goal started at; use it for constraints on what must stay unchanged. "
+            "Each pass must cite in evidence_paths at least one file shown in files or in that "
+            "diff, or a runtime_validation evidence_path. Files named under '(omitted files)' "
+            "were not shown to you and prove nothing on their own. "
             "If the provided evidence cannot demonstrate the requested behavior "
             "(including runtime behavior requiring observations), use insufficient. "
             "Judge every criterion including constraints; do not waive missing evidence. "
@@ -200,13 +224,9 @@ class GoalVerifier:
             by_id = {item.criterion_id: item for item in verdict.criteria}
             if set(by_id) != set(wanted):
                 raise ValueError("review criteria mismatch")
-            allowed_paths = set(select_review_files(files)) | {
-                entry["evidence_path"] for entry in (validation or [])
-            }
             for item in verdict.criteria:
-                if item.verdict == "pass" and (
-                    not item.evidence_paths
-                    or any(path not in allowed_paths for path in item.evidence_paths)
+                if item.verdict == "pass" and not citations_admissible(
+                    item.evidence_paths, files, validation, changes
                 ):
                     raise ValueError("review cites no captured evidence")
         except (ValueError, ValidationError) as error:

@@ -65,6 +65,12 @@ def changed_paths(changes: str | None) -> frozenset[str]:
     return frozenset(_DIFF_PATH.findall(changes or ""))
 
 
+def omitted_paths(shown: Mapping[str, str]) -> frozenset[str]:
+    """The files a selection names as left out; its header and "... and N more" are not paths."""
+    listed = shown.get(OMITTED_KEY, "").splitlines()[1:]
+    return frozenset(line for line in listed if not line.startswith("... and "))
+
+
 def _review_tier(path: str, preferred: frozenset[str]) -> int:
     lowered = path.lower()
     if path in preferred:

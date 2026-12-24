@@ -404,19 +404,28 @@ class TurnSandboxTransport:
         cancellation: CancellationContext,
         connection: AsyncConnection,
     ) -> None:
+        async def probe() -> None:
+            async with asyncio.timeout(TURN_DB_TIMEOUT_SECONDS):
+                if connection.invalidated:
+                    raise LeaseLost("turn runtime ownership connection was lost")
+                await connection.execute(text("SELECT 1"))
+                await connection.commit()
+
         while True:
             await asyncio.sleep(0.25)
             # A lost ownership connection must stop the runtime, not silently
             # reconnect with no session advisory lock.
             try:
-                async with asyncio.timeout(TURN_DB_TIMEOUT_SECONDS):
-                    if connection.invalidated:
-                        raise LeaseLost("turn runtime ownership connection was lost")
-                    await connection.execute(text("SELECT 1"))
-                    await connection.commit()
-                    async with self._factory.begin() as session:
-                        if cancellation.requested or not await invocation_current(session, context):
-                            raise LeaseLost("turn inference authority was revoked")
+                # The guard is cancelled when the runtime finishes. Cancelling a query
+                # invalidates its connection and with it the advisory lock, so unlock
+                # failed and a completed paid answer was lost (live 2026-12-21).
+                await finish_cleanup(probe())
+                async with (
+                    asyncio.timeout(TURN_DB_TIMEOUT_SECONDS),
+                    self._factory.begin() as session,
+                ):
+                    if cancellation.requested or not await invocation_current(session, context):
+                        raise LeaseLost("turn inference authority was revoked")
             except Exception:
                 cancellation.request()
                 raise

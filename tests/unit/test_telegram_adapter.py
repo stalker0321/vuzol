@@ -61,7 +61,7 @@ def test_long_polling_application_registers_boundary_handlers() -> None:
     )
     assert len(application.handlers[0]) == 2
     callback_handler = application.handlers[0][0]
-    assert cast(Any, callback_handler).pattern.pattern == r"^v[12]:"
+    assert cast(Any, callback_handler).pattern.pattern == r"^v[123]:"
 
 
 def test_callback_answer_explains_discussion_mode_and_rejections() -> None:

@@ -380,7 +380,7 @@ async def test_crash_between_commands_keeps_pins_and_replays_remaining_commands(
     from tests.integration.leadership.planning_helpers import fixture_plan, seed_plan
     from tests.integration.leadership.test_plan_revisions import start
 
-    from vuzol.storage.models import Task, WorkPackage
+    from vuzol.storage.models import Task, TransactionalOutbox, WorkPackage
 
     settings = _settings(monkeypatch, "lead-local")
     profiles = ProfileRegistry((_profile().model_copy(update={"context_limit": 16000}),))
@@ -388,8 +388,13 @@ async def test_crash_between_commands_keeps_pins_and_replays_remaining_commands(
         goal_id = await _enable(factory, await _session(factory))
         await seed_plan(factory, goal_id, {"plan": fixture_plan()})
         assert (await start(factory, goal_id)).status == "applied"
-        async with factory() as session:
+        async with factory.begin() as session:
             task_id = str((await session.scalar(select(Task))).id)
+            # A progress wakeup would end without a turn while the task runs.
+            for item in await session.scalars(
+                select(TransactionalOutbox).where(TransactionalOutbox.destination == "project_lead")
+            ):
+                item.payload = {**item.payload, "wakeup_kind": "resume"}
         transport = _Transport(
             {
                 "commands": [

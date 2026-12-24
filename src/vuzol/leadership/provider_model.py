@@ -43,7 +43,7 @@ from vuzol.providers.domain import ContextItem, ProviderRequest, ProviderResultS
 from vuzol.providers.ports import ProviderAdapter
 from vuzol.providers.stream_cli import LEAD_NATIVE_TOOLS_KEY
 
-PROMPT_REVISION = "project-lead-prompt.v25"
+PROMPT_REVISION = "project-lead-prompt.v26"
 NATIVE_PROMPT_REVISION = f"{PROMPT_REVISION}-native"
 LEDGER_PURPOSE = "project_lead"
 
@@ -327,6 +327,11 @@ def parse_lead_response(payload: object) -> LeadDecision:
     terminal.update({"amend_goal", "request_revision", "read_status"})
     if any(command.name in terminal for command in parsed.commands[:-1]):
         raise LeadModelUnavailable("lead_response_invalid")
+    commands = parsed.commands
+    if any(command.name == "accept_result" for command in commands):
+        # The accepted result is still being applied, so a start in the same turn is always
+        # refused (10 of 13 refusals, live 2026-12-21). Its end wakes the lead for the next item.
+        commands = [command for command in commands if command.name != "start_task"]
     return LeadDecision(
         reply=parsed.reply,
         commands=tuple(
@@ -335,7 +340,7 @@ def parse_lead_response(payload: object) -> LeadDecision:
                 payload=command.payload.model_dump(),
                 reason=command.reason,
             )
-            for command in parsed.commands
+            for command in commands
         ),
     )
 
@@ -1137,7 +1142,9 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "on failure explain the reason and retry later if appropriate. "
         "The planner supplies concrete task contracts, stable local_id and dependencies; "
         "on the next turn copy task_control.start_spec to start_task {spec:...}. "
-        "You must start EACH item explicitly, only when no task is executing. "
+        "You must start EACH item explicitly, only when start_spec is present. start_blocked "
+        "says why not: project_task_running - wait_for the package; package_still_live - it "
+        "stopped on a failure, handle that first. "
         "A next_item with plan_approved is approved already: start it, do not wait. "
         "Multi-item, large or elevated-risk plans await the owner approving that exact revision. "
         "An owner answer to 'Что доработать' reopens a finished goal: plan that rework with "
@@ -1155,7 +1162,8 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "timeout, or a reviewer quota or provider failure: continue or retry the remaining "
         "items instead. Call revise_plan only when the owner changed the requirements or a "
         "verified contradiction in the code makes the remaining items impossible or invalid.",
-        "Copy task_control.tasks[].accept_spec to accept_result only in waiting_approval. "
+        "Copy task_control.tasks[].accept_spec to accept_result only in waiting_approval, "
+        "without start_task: task_finished wakes you for the next item. "
         "Review during repair is informational: all checks must finish for the exact commit. "
         "Acceptance permits the applier on the delegated integration branch; goal completion "
         "requires propose_completion and independent evidence for the current head/scope.",

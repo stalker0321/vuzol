@@ -265,6 +265,9 @@ def test_ast_no_call_diagnostic_with_pinned_allowlist() -> None:
         "projects/setup.py",
         # Read-only limit probes for claude/agy CLI profiles.
         "providers/subscription_limits.py",
+        # Read-only `git rev-parse` / `git log -1` for the /deploy card: fixed argv,
+        # no shell, 15 s timeout then kill+reap. The button's ref is a hex SHA only.
+        "telegram/deploy.py",
         "workflows/runtime_preview.py",
     }
     offenders: list[str] = []

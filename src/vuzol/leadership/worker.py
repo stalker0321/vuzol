@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
-from sqlalchemy import and_, func, literal, or_, select, tuple_
+from sqlalchemy import ColumnElement, and_, func, literal, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vuzol.leadership.actor import server_agent_principal
@@ -80,6 +80,16 @@ _RETRIED_INVALID = frozenset({"lead_response_invalid", "goal_review_invalid"})
 _INFRASTRUCTURE_FAILURES = frozenset({"provider_unavailable", "rate_limited", "timeout"})
 # A parked goal is set aside: its wakeups end like a finished goal's until it returns.
 _TERMINAL_GOAL = frozenset({"cancelled", "completed", "parked"})
+# Waits on another turn or message. Without a pause every free lane reclaimed the same
+# wakeup ~40 times a second, holding the locks the live turn needs (live 2026-12-17:
+# one wakeup was claimed 17779 times).
+_BUSY_DEFER_SECONDS = 1.0
+_BUSY_DEFER_REASONS = frozenset({"lead_lease_held", "lead_event_order", "pending_close"})
+# Progress reports only: while a later task of the package runs they decide nothing.
+# Step reviews, owner input, amendments and resumes always get their turn.
+_PROGRESS_WAKEUPS = frozenset(
+    {"task_finished", "limit_hit", "review_result", "enabled", "continuation", "wait_ready"}
+)
 # Requests that are finished once the command itself is applied.
 _DONE_IN_PLACE = frozenset(
     name.value for name in MEMORY_COMMANDS | {LeadCommandName.PROPOSE_SERVER_OP}
@@ -102,6 +112,19 @@ _MODEL_BLOCKERS = frozenset(
 )
 # Automatic repeats of a lead call whose outcome is unknown (timeout, lost connection).
 _UNKNOWN_OUTCOME_RETRIES = 2
+
+
+def goal_held_elsewhere(owner: str) -> ColumnElement[bool]:
+    """The wakeup's goal has a live turn on another lane; it waits unclaimed for its end."""
+    return (
+        select(ManagedGoal.id)
+        .where(
+            ManagedGoal.id == TransactionalOutbox.linked_entity_id,
+            ManagedGoal.lease_owner != owner,
+            ManagedGoal.lease_until > func.now(),
+        )
+        .exists()
+    )
 
 
 async def _foreign_busy_task(session: AsyncSession, goal: ManagedGoal, reason: str) -> Task | None:
@@ -213,6 +236,7 @@ class ProjectLeadWorker:
                 owner=self._owner,
                 lease_seconds=self._lease_seconds,
                 allowed_destinations=frozenset({"project_lead"}),
+                admissible=~goal_held_elsewhere(self._owner),
             )
         if token is None:
             async with self._factory.begin() as session:
@@ -635,6 +659,16 @@ class ProjectLeadWorker:
                     )
                 )
             ):
+                await self._complete(uow.session, token)
+                return None
+            if (
+                goal.lifecycle == "active"
+                and item.payload.get("wakeup_kind") in _PROGRESS_WAKEUPS
+                and not item.payload.get("step_id")
+                and await _package_task_running(uow.session, goal)
+            ):
+                # Live 2026-12-18: a finished task's late wakeup found its successor already
+                # running, and the lead started that one again. Its own end wakes the lead.
                 await self._complete(uow.session, token)
                 return None
             if (
@@ -1173,6 +1207,15 @@ class ProjectLeadWorker:
                 await _redeliver_owner_message(uow.session, goal, wakeup_id)
                 await self._complete(uow.session, token)
                 return
+            # "lost" also covers a failed model call that a fresh wakeup repeats; without
+            # the reason those read as lease races in the turn history.
+            lost_usage: dict[str, object] = {
+                "cost_known": False,
+                "lost_reason": reason,
+                **({"failure_category": failure_category} if failure_category else {}),
+            }
+            if profile_id is not None:
+                turn.profile_id = profile_id
             item = await uow.session.get(TransactionalOutbox, wakeup_id)
             quota_retries = int(item.payload.get("quota_retry_count", 0)) if item else 0
             if (
@@ -1227,7 +1270,7 @@ class ProjectLeadWorker:
                     text=" ".join(notice_parts),
                 )
                 turn.status = "lost"
-                turn.usage = {"cost_known": False}
+                turn.usage = lost_usage
                 turn.decision = None
                 goal.lease_owner = None
                 goal.lease_until = None
@@ -1288,7 +1331,7 @@ class ProjectLeadWorker:
                     )
                 )
                 turn.status = "lost"
-                turn.usage = {"cost_known": False}
+                turn.usage = lost_usage
                 turn.decision = None
                 goal.lease_owner = None
                 goal.lease_until = None
@@ -1314,7 +1357,7 @@ class ProjectLeadWorker:
                     retry_at=retry_at,
                 )
             turn.status = "lost"
-            turn.usage = {"cost_known": False}
+            turn.usage = lost_usage
             turn.decision = None
             await self._complete(uow.session, token)
 
@@ -1448,7 +1491,8 @@ class ProjectLeadWorker:
     async def _defer_in_session(
         self, session: AsyncSession, token: OutboxLeaseToken, reason: str
     ) -> None:
-        await defer_outbox_item(session, token, delay_seconds=0, reason=reason)
+        delay = _BUSY_DEFER_SECONDS if reason in _BUSY_DEFER_REASONS else 0
+        await defer_outbox_item(session, token, delay_seconds=delay, reason=reason)
 
     async def _start_queued(self, session: AsyncSession) -> None:
         """A free project takes its next queued task; each project under its admission lock."""
@@ -1686,6 +1730,17 @@ async def _command_receipt(
             )
         ),
     )
+
+
+async def _package_task_running(session: AsyncSession, goal: ManagedGoal) -> bool:
+    if goal.current_package_id is None:
+        return False
+    package = await session.get(WorkPackage, goal.current_package_id)
+    if package is None or package.status is not WorkPackageStatus.RUNNING:
+        return False
+    from vuzol.leadership.tasks import task_turn_ready
+
+    return not await task_turn_ready(session, package)
 
 
 async def _waiting_exit_ready(session: AsyncSession, goal: ManagedGoal) -> bool:

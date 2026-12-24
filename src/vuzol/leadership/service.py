@@ -1317,6 +1317,15 @@ async def _answer_permission(
     condition = goal.wakeup_condition if isinstance(goal.wakeup_condition, dict) else {}
     question = condition.get("question")
     if condition.get("kind") != "owner" or not isinstance(question, str) or not question.strip():
+        given = goal.constraints.get("owner_answer")
+        if (
+            isinstance(given, dict)
+            and given.get("answer") == answer
+            and given.get("question_version") == command.payload.get("question_version")
+            and given.get("scope_revision") == goal.scope_revision
+        ):
+            # A second tap on the same button (live 2026-12-21): the answer is already in.
+            return _Outcome(CommandStatus.DUPLICATE, "duplicate", {"version": goal.version}, goal)
         return _Outcome(CommandStatus.DENIED, "question_closed", {}, goal)
     if condition.get("scope_revision") != goal.scope_revision:
         return _Outcome(CommandStatus.DENIED, "question_revision_mismatch", {}, goal)

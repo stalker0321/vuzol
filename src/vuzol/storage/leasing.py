@@ -3,7 +3,7 @@
 from datetime import timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import ColumnElement, CursorResult, func, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.config.settings import Settings
@@ -170,7 +170,9 @@ async def claim_outbox_item(
     owner: str,
     lease_seconds: int,
     allowed_destinations: frozenset[str],
+    admissible: ColumnElement[bool] | None = None,
 ) -> OutboxLeaseToken | None:
+    """Claim the oldest due item; `admissible` leaves items the caller cannot run yet."""
     if not allowed_destinations:
         return None
     statement = (
@@ -185,6 +187,7 @@ async def claim_outbox_item(
                 )
             ),
             TransactionalOutbox.available_at <= func.now(),
+            true() if admissible is None else admissible,
         )
         .order_by(TransactionalOutbox.available_at, TransactionalOutbox.created_at)
         .with_for_update(skip_locked=True)

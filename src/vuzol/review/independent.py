@@ -145,6 +145,7 @@ __all__ = [
     "IndependentModelReviewer",
     "IndependentReviewError",
     "ReviewBudgetReservation",
+    "ReviewerOutputInvalid",
     "aggregate_partition_verdicts",
     "review_cost_export",
     "select_reviewer_profile",
@@ -155,10 +156,16 @@ class _ReviewerUnavailable(IndependentReviewError):
     """The reviewer profile cannot review (account, quota, budget or transport)."""
 
 
+class ReviewerOutputInvalid(IndependentReviewError):
+    """The reviewer answered, but its answer is not a verdict."""
+
+
 def _provider_failure_error(failure: ProviderFailure, prefix: str = "") -> IndependentReviewError:
-    error_type = (
-        _ReviewerUnavailable if failure.category in _FALLBACK_CATEGORIES else IndependentReviewError
-    )
+    error_type: type[IndependentReviewError] = IndependentReviewError
+    if failure.category in _FALLBACK_CATEGORIES:
+        error_type = _ReviewerUnavailable
+    elif failure.category is ProviderErrorCategory.INVALID_STRUCTURED_OUTPUT:
+        error_type = ReviewerOutputInvalid
     return error_type(f"{prefix}{failure.safe_summary}")
 
 
@@ -589,6 +596,13 @@ class IndependentModelReviewer:
                     work_context=work_context,
                 )
             except _ReviewerUnavailable as error:
+                first_error = first_error or error
+            except ReviewerOutputInvalid as error:
+                # One bad answer is redone by the same reviewer on the step's next claim.
+                # A repeat goes to the next reviewer: live 2026-12-18 the same model spent
+                # every attempt on unreadable answers with a healthy fallback configured.
+                if lease.generation <= 1:
+                    raise
                 first_error = first_error or error
         assert first_error is not None
         raise first_error
@@ -1150,10 +1164,10 @@ class IndependentModelReviewer:
             raise IndependentReviewError("cross-partition assessment did not succeed")
         structured = result.structured_output
         if not isinstance(structured, dict):
-            raise IndependentReviewError("cross-partition assessment returned no output")
+            raise ReviewerOutputInvalid("cross-partition assessment returned no output")
         raw_findings = structured.get("findings") or []
         if not isinstance(raw_findings, list):
-            raise IndependentReviewError("cross-partition assessment findings are not a list")
+            raise ReviewerOutputInvalid("cross-partition assessment findings are not a list")
         findings: list[ReviewFinding] = []
         for item in raw_findings:
             if not isinstance(item, dict):
@@ -1161,14 +1175,14 @@ class IndependentModelReviewer:
             try:
                 findings.append(_finding_from_output(item))
             except (KeyError, TypeError, ValueError) as error:
-                raise IndependentReviewError(
+                raise ReviewerOutputInvalid(
                     "cross-partition assessment output failed schema interpretation"
                 ) from error
         verdict_raw = str(structured.get("verdict", "pass"))
         try:
             cross_kind = ReviewVerdictKind(verdict_raw)
         except ValueError as error:
-            raise IndependentReviewError(
+            raise ReviewerOutputInvalid(
                 "cross-partition assessment verdict failed schema interpretation"
             ) from error
         if cross_kind is ReviewVerdictKind.BLOCKED and not any(
@@ -1401,7 +1415,7 @@ def _verdict_from_provider_result(
 ) -> ReviewVerdict:
     structured = result.structured_output
     if not isinstance(structured, dict):
-        raise IndependentReviewError("independent reviewer returned no structured output")
+        raise ReviewerOutputInvalid("independent reviewer returned no structured output")
     try:
         verdict_kind = ReviewVerdictKind(str(structured["verdict"]))
         summary = str(structured["summary"]).strip()
@@ -1414,7 +1428,7 @@ def _verdict_from_provider_result(
                 continue
             findings.append(_finding_from_output(item))
     except (KeyError, TypeError, ValueError) as error:
-        raise IndependentReviewError(
+        raise ReviewerOutputInvalid(
             "independent reviewer output failed schema interpretation"
         ) from error
 

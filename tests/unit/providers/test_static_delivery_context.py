@@ -57,6 +57,29 @@ def test_repair_context_is_bounded_system_evidence() -> None:
     assert len(item.content) <= 4_000
 
 
+def test_repair_context_keeps_its_instruction_and_the_review_when_output_is_long() -> None:
+    raw = {
+        "source": "validate",
+        "category": "validation_empty_change",
+        "summary": "the repair left the project files unchanged",
+        "review_summary": "отчёт не создан",
+        "validation_result": {"stdout": "x" * 9_000},
+    }
+    step = cast(
+        Step,
+        cast(
+            Any,
+            SimpleNamespace(
+                id=uuid.uuid4(), step_type="execute_code", payload={"repair_context": raw}
+            ),
+        ),
+    )
+    item = repair_context_item(step)
+    assert item is not None and len(item.content) == 4_000
+    assert "Repair the existing worktree" in item.content
+    assert "отчёт не создан" in item.content and "left the project files" in item.content
+
+
 def test_repair_context_rejects_non_system_shape() -> None:
     step = cast(
         Step,

@@ -313,7 +313,9 @@ class ResultValidationHandler:
         elif not inspection.changed_files:
             raise ResultValidationError(
                 "validation_empty_change",
-                "implementation produced no changes",
+                "the repair left the project files unchanged, so the rejected result still "
+                "stands; make the file changes the task requires, or state the exact blocker "
+                "(command and error) that prevents them",
             )
 
         prohibited = prohibited_paths(inspection.changed_files)

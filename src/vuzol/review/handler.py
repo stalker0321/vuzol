@@ -29,7 +29,7 @@ from vuzol.review.domain import (
     ReviewVerdict,
     ReviewVerdictKind,
 )
-from vuzol.review.independent import IndependentReviewError
+from vuzol.review.independent import IndependentReviewError, ReviewerOutputInvalid
 from vuzol.review.policy import (
     ReviewLevel,
     requires_independent,
@@ -152,7 +152,9 @@ class ResultReviewHandler:
             elif review_error and "explicit money cap" in message:
                 category = "money_cap_reached"
                 summary = EXPLICIT_MONEY_CAP_EXCEEDED_SUMMARY
-            elif review_error and "invalid structured output" in message:
+            elif isinstance(error, ReviewerOutputInvalid) or (
+                review_error and "invalid structured output" in message
+            ):
                 # Live pilot 2026-10-25: one malformed reviewer answer blocked the item.
                 # Review is read-only: retry it within the step's attempts.
                 return StepOutcome(

@@ -54,7 +54,7 @@ from vuzol.leadership.policy import (
 )
 from vuzol.leadership.wakeups import enabled_wakeup_key, enqueue_goal_wakeup, resume_wakeup_key
 from vuzol.ops.server_ops import SERVER_OPS_PROJECT_ID
-from vuzol.storage.models import Event, Task, WorkPackage
+from vuzol.storage.models import Event, Step, Task, WorkPackage
 from vuzol.storage.types import WorkPackageStatus
 from vuzol.storage.unit_of_work import UnitOfWork
 from vuzol.workflows.application import Principal
@@ -952,13 +952,25 @@ async def _waiting_plan_permitted(ctx: _CommandContext) -> bool:
 
 
 async def _owner_request_denied(ctx: _CommandContext) -> _Outcome | None:
-    """Deny an agent acting without an owner message behind its wakeup."""
+    """Deny an agent acting without an owner message or answer behind its wakeup."""
     from vuzol.storage.models import TransactionalOutbox
 
     claim = ctx.claim
     source = await ctx.session.get(TransactionalOutbox, claim.wakeup_id) if claim else None
-    if ctx.actor.kind is not ActorKind.HUMAN and (
-        source is None or source.payload.get("wakeup_kind") != "owner_message"
+    answer = ctx.goal.constraints.get("owner_answer")
+    answered = (
+        # Live 2026-12-22: the owner answered the lead's question, and the skip it asked
+        # about was refused because the answer arrives as a resume, not as a message.
+        source is not None
+        and isinstance(answer, dict)
+        and not answer.get("superseded")
+        and answer.get("scope_revision") == ctx.goal.scope_revision
+        and answer.get("wakeup_key") == source.idempotency_key
+    )
+    if (
+        ctx.actor.kind is not ActorKind.HUMAN
+        and not answered
+        and (source is None or source.payload.get("wakeup_kind") != "owner_message")
     ):
         return _Outcome(CommandStatus.DENIED, "owner_request_required", {}, ctx.goal)
     return None
@@ -1366,10 +1378,17 @@ async def _answer_permission(
     outcome = _transition(
         goal, actor, "active" if has_owner_mandate(goal) else "draft", None, CommandStatus.APPLIED
     )
+    wakeup_key = resume_wakeup_key(goal.id, goal.fence_epoch)
+    if actor.kind is ActorKind.HUMAN:
+        # Binds the one lead turn this answer causes to the owner's word.
+        goal.constraints = {
+            **goal.constraints,
+            "owner_answer": {**goal.constraints["owner_answer"], "wakeup_key": wakeup_key},
+        }
     await enqueue_goal_wakeup(
         session,
         goal_id=goal.id,
-        idempotency_key=resume_wakeup_key(goal.id, goal.fence_epoch),
+        idempotency_key=wakeup_key,
         package_id=goal.current_package_id,
         kind="resume",
     )
@@ -1487,13 +1506,52 @@ _FAILURES = {
     "approved_result_not_applied": "одобренный результат не удалось применить",
     "reviewer_output_invalid": "модель-ревьюер несколько раз ответила в неверном формате",
     "independent_review_required": "независимое ревью не дало заключения",
+    "lease_expired_unknown_effects": (
+        "связь с исполнителем пропала во время {step}, и неясно, что он успел сделать"  # noqa: RUF001
+    ),
+    "provider_attempts_exhausted": "модель не ответила после нескольких попыток во время {step}",
+    "quota_exhausted": "закончилась квота модели во время {step}",
+    "rate_limited": "модель ограничила частоту запросов во время {step}",
+    "timeout": "время на этап {step} вышло",
+    "authentication": "нет доступа к модели для {step}",
+    "review_changes_required": "ревью нашло недочёты, автоматические исправления не помогли",
+    "review_blocked": "ревью запретило принимать этот результат",
+    "validation_gate_failed": "проверки проекта не прошли, автоматические исправления не помогли",
+    "validation_empty_change": "исполнитель ничего не изменил в файлах проекта",
+    "validation_prohibited_path": "исполнитель изменил файлы, которые менять нельзя",
+    "validation_environment_missing_tool": "в среде проверок не хватает нужной программы",
 }
+
+
+def step_stop_text(step: Step) -> str:
+    """What stopped this step, in the owner's words."""
+    where = _STEP_NAMES.get(step.step_type, "работы")
+    why = _FAILURES.get(step.failure_category or "", "не завершился на этапе {step}")
+    return why.format(step=where)
+
+
+async def task_stop_text(session: AsyncSession, task_id: uuid.UUID) -> str | None:
+    from vuzol.storage.models import Run
+    from vuzol.storage.types import StepStatus
+
+    step = await session.scalar(
+        select(Step)
+        .join(Run, Run.id == Step.run_id)
+        .where(
+            Run.task_id == task_id,
+            Step.status.in_((StepStatus.BLOCKED, StepStatus.FAILED)),
+            Step.failure_category.in_(tuple(_FAILURES)),
+        )
+        .order_by(Step.updated_at.desc())
+        .limit(1)
+    )
+    return None if step is None else step_stop_text(step)
 
 
 async def _stopped_item_question(session: AsyncSession, goal: ManagedGoal) -> str | None:
     """Say which item stopped, why, and which button continues it."""
     from vuzol.leadership.text import short_owner_text
-    from vuzol.storage.models import PlanRevision, Run, Step
+    from vuzol.storage.models import PlanRevision, Run
     from vuzol.storage.types import StepStatus, WorkPackagePauseReason
     from vuzol.telegram.work_package_projections import package_retry_available
 
@@ -1534,13 +1592,7 @@ async def _stopped_item_question(session: AsyncSession, goal: ManagedGoal) -> st
         name = f"Пункт {ordinal} из {len(items)}" if items else f"Пункт {ordinal}"
     if item is not None and item.get("goal"):
         name += f" «{short_owner_text(item['goal'], 90)}»"
-    if step is None:
-        why = "не завершился"
-    else:
-        where = _STEP_NAMES.get(step.step_type, "работы")
-        why = _FAILURES.get(step.failure_category or "", "не завершился на этапе {step}").format(
-            step=where
-        )
+    why = "не завершился" if step is None else step_stop_text(step)
     if await package_retry_available(session, package):
         action = (
             "Карточка плана сразу над этим сообщением: «Повторить» запустит пункт заново, "

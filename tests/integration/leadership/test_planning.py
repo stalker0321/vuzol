@@ -218,6 +218,8 @@ async def test_failure_notifies_lead_and_owner_and_allows_retry(
                 )
             )
             assert event.payload["reason"]
+            if kind == "malformed":
+                assert "plan.title" in event.payload["detail"]
             notices = list(
                 await session.scalars(
                     select(TransactionalOutbox).where(TransactionalOutbox.destination == "telegram")
@@ -225,7 +227,8 @@ async def test_failure_notifies_lead_and_owner_and_allows_retry(
             )
             assert any(
                 "Планировщик:" in json.dumps(row.payload, ensure_ascii=False)
-                and "продолжай" in json.dumps(row.payload, ensure_ascii=False)
+                and ("продолжай" if kind in {"budget", "unavailable"} else "отвечать не нужно")
+                in json.dumps(row.payload, ensure_ascii=False)
                 for row in notices
             )
             assert (await session.get(ManagedGoal, goal_id)).lifecycle == "active"

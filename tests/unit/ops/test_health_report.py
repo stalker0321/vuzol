@@ -98,7 +98,7 @@ def test_database_problems_are_named_and_owner_pauses_are_not() -> None:
         "Задач ждут решения: 7, старейший 28 д",
         "Зависших шагов: 2",
         "Цель в diplom: Нужно одобрить план работы.",
-        "Цель в vuzol: evidence_not_recorded",
+        "Цель в vuzol: Нет подтверждения, что цель выполнена.",
         "Исследования упали за сутки: provider_busy: 2",
         "Сообщения не доставлены за сутки: telegram: 1",
     ]

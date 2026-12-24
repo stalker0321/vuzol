@@ -98,3 +98,35 @@ def test_lead_schema_requests_planner_and_cannot_supply_plan_or_batch_commands()
     ):
         with pytest.raises(LeadModelUnavailable, match="lead_response_invalid"):
             parse_lead_response({"commands": commands})
+
+
+def test_card_text_over_the_limit_is_shortened_without_losing_words():
+    """Live 2026-12-21..23: eight sound plans were rejected for 241-265 characters."""
+    from vuzol.leadership.planning import _PlanItem, parse_plan_response
+
+    summary = "Нужно решение владельца: " + "слово " * 40 + "ВАЖНЫЙ-РИСК"
+    raw = {key: value for key, value in item().items() if key in _PlanItem.model_fields}
+    payload = {"plan": {"title": "План " * 60, "items": [{**raw, "summary": summary}]}}
+    plan = parse_plan_response(payload, [])["plan"]
+    parsed = plan["items"][0]
+    assert len(parsed["summary"]) <= 240 and parsed["summary"].endswith("…")
+    assert parsed["summary"].startswith("Нужно решение владельца:")
+    assert parsed["goal"].startswith(raw["goal"]) and parsed["goal"].endswith(summary)
+    assert parsed["needs_approval"] is True and len(plan["title"]) <= 240
+
+
+def test_rejected_plan_names_the_defect_but_not_the_model_output():
+    import pytest
+
+    from vuzol.discussion.domain import DomainError
+    from vuzol.leadership.planning import _failure_detail, _PlanItem, parse_plan_response
+
+    raw = {key: value for key, value in item().items() if key in _PlanItem.model_fields}
+    broken = {**raw, "dependencies": ["gone"]}
+    with pytest.raises(DomainError) as unknown:
+        parse_plan_response({"plan": {"title": "Import", "items": [broken]}}, [])
+    assert _failure_detail(unknown.value) == {"detail": "unknown plan dependency: gone"}
+    with pytest.raises(ValueError) as malformed:
+        parse_plan_response({"plan": {"title": "Import", "items": [{"secret": "hunter2"}]}}, [])
+    detail = _failure_detail(malformed.value)["detail"]
+    assert "plan.items.0.goal" in detail and "hunter2" not in detail

@@ -112,6 +112,8 @@ async def enqueue_legacy_plan_request(
                 "owner_user_id": user_id,
                 "source_id": source_id,
                 "package_id": str(package_id) if package_id else None,
+                # The question open when the owner pressed the button; a later one stays.
+                "answers_version": (goal.wakeup_condition or {}).get("asked_version"),
             },
         )
     )

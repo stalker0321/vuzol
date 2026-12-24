@@ -67,6 +67,6 @@ async def test_the_line_says_idle_then_working_and_edits_only_on_change(postgres
         await _enable(factory, await _session(factory))
         async with factory.begin() as session:
             line = await topic_line(session, PROJECT, {})
-            assert line in {"🎯 В работе", "⏳ Ждёт тебя"}  # noqa: RUF001
+            assert line == "🧭 Лид думает"
             assert await refresh_topic_lines(session, {}) == 1
             assert await queued(session) == 2

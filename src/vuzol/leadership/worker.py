@@ -435,7 +435,8 @@ class ProjectLeadWorker:
                 # A saved response already consumed the message (including crash-before-ack).
                 # Unprocessed owner input belongs to a new/live conversation; task results do not.
                 if previous_turn is None or previous_turn.decision is None:
-                    from vuzol.leadership.events import live_or_draft
+                    from vuzol.leadership.events import grant_preapproval, live_or_draft
+                    from vuzol.leadership.persistence import LIVE_GOAL_LIFECYCLES
                     from vuzol.storage.models import ProjectDiscussionSession
 
                     discussion = await uow.session.get(
@@ -443,6 +444,12 @@ class ProjectLeadWorker:
                     )
                     assert discussion is not None
                     old_id = goal.id
+                    joins_live = await uow.session.scalar(
+                        select(ManagedGoal.id).where(
+                            ManagedGoal.project_id == goal.project_id,
+                            ManagedGoal.lifecycle.in_(LIVE_GOAL_LIFECYCLES),
+                        )
+                    )
                     goal = await live_or_draft(
                         uow.session,
                         project_id=goal.project_id,
@@ -466,6 +473,15 @@ class ProjectLeadWorker:
                         branch_prefix=self._branch_prefix,
                         default_goal_max_cost=self._default_goal_max_cost,
                     )
+                    if joins_live is None and item.payload.get("request_preapproved"):
+                        # The request outlived the goal it was sent to, with its approval:
+                        # otherwise the owner is asked again for what they already sent.
+                        await grant_preapproval(
+                            uow.session,
+                            goal,
+                            str(item.id),
+                            auto_approve_plan=bool(item.payload.get("request_auto_approve_plan")),
+                        )
                     item.linked_entity_id = goal.id
                     item.payload = {
                         **item.payload,
@@ -671,6 +687,19 @@ class ProjectLeadWorker:
                 # running, and the lead started that one again. Its own end wakes the lead.
                 await self._complete(uow.session, token)
                 return None
+            if (
+                item.payload.get("wakeup_kind") == "planning_requested"
+                and item.payload.get("owner_user_id") == goal.owner_user_id
+                and item.payload.get("answers_version")
+                == (goal.wakeup_condition or {}).get("asked_version")
+            ):
+                from vuzol.leadership.events import release_owner_wait
+                from vuzol.leadership.service import enqueue_goal_status
+
+                # Live 2026-12-22: the goal kept waiting on the question the replan button
+                # answered; the new plan was ready and its first task was refused.
+                if await release_owner_wait(uow.session, goal):
+                    await enqueue_goal_status(uow.session, goal)
             if (
                 goal.lifecycle == "waiting"
                 and not owner_event
@@ -1412,6 +1441,15 @@ class ProjectLeadWorker:
             # Live 2026-10-30: a denied command replaced the plan-approval wait with
             # "уточни следующий шаг", hiding the plan that only needed the button.
             pending = await pending_owner_plan(uow.session, goal)
+            if (
+                reason == "goal_waiting"
+                and pending is None
+                and goal.lifecycle == "waiting"
+                and (goal.wakeup_condition or {}).get("kind") == "owner"
+            ):
+                # The refusal only repeats that the owner's answer is awaited. Replacing
+                # the real question with a generic one would hide what to answer.
+                return
             goal.lifecycle = "waiting"
             goal.lease_owner = None
             goal.lease_until = None

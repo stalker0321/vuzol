@@ -356,6 +356,13 @@ async def test_managed_task_events_resolve_on_resume_without_legacy_duplicates(
                 # The lead accepts delegated items; the owner gets nothing to decide.
                 assert await attention_rows(uow.session) == []
                 return
+            if status in {TaskStatus.FAILED, TaskStatus.BLOCKED}:
+                # The woken lead decides first; with its delegation gone the owner does.
+                assert await attention_rows(uow.session) == []
+                grant = await uow.session.get(GoalDelegation, goal.delegation_id)
+                grant.allowed_actions = []
+                await uow.session.flush()
+                await publish_task_event(uow.session, task)
             assert len(await attention_rows(uow.session)) == 1
             task_id = task.id
         client = FakeTelegramClient()

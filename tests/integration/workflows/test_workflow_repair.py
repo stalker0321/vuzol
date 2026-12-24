@@ -150,6 +150,28 @@ async def test_validation_failure_gets_one_worker_repair_then_revalidates(
     await engine.dispose()
 
 
+async def test_repair_after_an_empty_repair_still_carries_the_review(postgres_dsn: str) -> None:
+    """Live 2026-12-23: the second repair knew only that nothing had changed."""
+    from tests.integration.storage.helpers import seed_task_run_step
+    from vuzol.workflows.service import _pending_review_findings
+
+    engine, factory = storage(postgres_dsn)
+    _, run_id, review = await seed_task_run_step(
+        factory, step_type="review", step_status=StepStatus.BLOCKED
+    )
+    async with factory.begin() as session:
+        run = await session.get(Run, run_id)
+        step = await session.get(Step, review.id)
+        assert run is not None and step is not None
+        step.failure_summary = "Нет отчёта и теста"
+        revalidation = Step(payload={"resume_after_validation_step_id": str(review.id)})
+        assert await _pending_review_findings(session, run, revalidation) == {
+            "review_summary": "Нет отчёта и теста"
+        }
+        assert await _pending_review_findings(session, run, Step(payload={})) == {}
+    await engine.dispose()
+
+
 async def test_fourth_validation_failure_stops_instead_of_looping(postgres_dsn: str) -> None:
     # The end-to-end case above proves the loop. This focused state check protects its hard bound.
     engine, factory = storage(postgres_dsn)

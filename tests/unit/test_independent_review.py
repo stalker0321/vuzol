@@ -75,18 +75,18 @@ def _api_profile(
     return ProviderProfileConfig.model_validate(values)
 
 
-def _lease() -> LeaseToken:
+def _lease(generation: int = 1) -> LeaseToken:
     return LeaseToken(
         step=StepRecord(
             id=uuid.uuid4(),
             run_id=uuid.uuid4(),
             status=StepStatus.RUNNING,
-            lease_generation=1,
+            lease_generation=generation,
             lease_owner="reviewer",
             lease_expires_at=None,
         ),
         owner="reviewer",
-        generation=1,
+        generation=generation,
     )
 
 
@@ -899,7 +899,7 @@ def _fallback_setup(
     return reviewer, adapters_by_id
 
 
-async def _run_review(reviewer: IndependentModelReviewer) -> Any:
+async def _run_review(reviewer: IndependentModelReviewer, *, generation: int = 1) -> Any:
     return await reviewer.review(
         task=SimpleNamespace(task_draft={}, original_text="x"),  # type: ignore[arg-type]
         risk=RiskLevel.PRIVILEGED,
@@ -914,7 +914,7 @@ async def _run_review(reviewer: IndependentModelReviewer) -> Any:
         request_ids=(uuid.uuid4(), uuid.uuid4(), uuid.uuid4()),
         timeout_seconds=30,
         cancellation=CancellationContext(),
-        lease=_lease(),
+        lease=_lease(generation),
     )
 
 
@@ -961,6 +961,41 @@ async def test_reviewer_falls_back_when_the_budget_is_exhausted() -> None:
     verdict = await _run_review(reviewer)
     assert "reviewer-b" in verdict.summary
     adapters["reviewer-a"].execute.assert_not_awaited()
+
+
+def _unreadable_result() -> ProviderResult:
+    return ProviderResult(
+        status=ProviderResultStatus.SUCCEEDED,
+        structured_output={"verdict": "maybe", "summary": "?", "findings": []},
+        usage=NormalizedUsage(duration_ms=1),
+        adapter_version="openai-compatible.v1",
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["provider", "schema"])
+async def test_unreadable_review_is_redone_once_then_goes_to_the_fallback(kind: str) -> None:
+    """Live 2026-12-18: one model spent every attempt on unreadable answers."""
+    effect = (
+        _failure(ProviderErrorCategory.INVALID_STRUCTURED_OUTPUT)
+        if kind == "provider"
+        else [_unreadable_result(), _unreadable_result()]
+    )
+    reviewer, adapters = _fallback_setup(effect)
+    with pytest.raises(independent_module.ReviewerOutputInvalid):
+        await _run_review(reviewer)
+    adapters["reviewer-b"].execute.assert_not_awaited()
+    verdict = await _run_review(reviewer, generation=2)
+    assert verdict.verdict is ReviewVerdictKind.PASSED and "reviewer-b" in verdict.summary
+
+
+@pytest.mark.anyio
+async def test_unreadable_reviews_from_every_candidate_stay_retryable_and_never_pass() -> None:
+    invalid = _failure(ProviderErrorCategory.INVALID_STRUCTURED_OUTPUT)
+    reviewer, adapters = _fallback_setup(invalid)
+    adapters["reviewer-b"].execute = AsyncMock(side_effect=invalid)
+    with pytest.raises(independent_module.ReviewerOutputInvalid):
+        await _run_review(reviewer, generation=2)
 
 
 @pytest.mark.anyio

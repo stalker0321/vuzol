@@ -141,7 +141,6 @@ async def test_continue_reply_after_exhaustion_starts_a_new_attempt(turns, monke
         ("planner_provider_unavailable", "провайдер недоступен"),
         ("planner_rate_limited", "лимит запросов"),
         ("planner_timeout", "таймаут"),
-        ("planner_invalid_structured_output", "ответ не удалось разобрать"),
     ],
 )
 async def test_planner_notice_names_part_reason_and_action(turns, monkeypatch, reason, detail):
@@ -153,6 +152,24 @@ async def test_planner_notice_names_part_reason_and_action(turns, monkeypatch, r
     text = notice.call_args.kwargs["text"]
     assert "Планировщик" in text and detail in text and "Напиши «продолжай»" in text
     assert "профиль" not in text and "контекст" not in text and "ревизия" not in text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "reason", ["invalid_plan", "planner_invalid_structured_output", "current_task_unfinished"]
+)
+async def test_planner_notice_asks_nothing_when_the_lead_goes_on(turns, monkeypatch, reason):
+    notice = AsyncMock()
+    monkeypatch.setattr("vuzol.leadership.notices.enqueue_chat_notice", notice)
+    turns.goal.discussion_session_id = uuid.uuid4()
+    turns.rows[turns.goal.discussion_session_id] = SimpleNamespace(chat_id=1, message_thread_id=2)
+    for key in ("first", "second"):
+        await planner_failure_notice(turns.session, turns.goal, key, reason)
+    first, second = (call.kwargs for call in notice.call_args_list)
+    assert "отвечать не нужно" in first["text"] and "продолжай" not in first["text"]
+    assert reason not in first["text"]
+    # The same line is edited, never repeated.
+    assert first["projection_role"] == second["projection_role"]
 
 
 def test_model_failure_text_shows_profile_tried_fallbacks_and_omits_zero_retries():

@@ -1,6 +1,7 @@
 """Workflow-owned orchestration notifications, committed with state changes."""
 
 import uuid
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +16,9 @@ from vuzol.storage.models import (
     WorkPackage,
 )
 from vuzol.storage.types import TaskStatus
+
+if TYPE_CHECKING:
+    from vuzol.leadership.persistence import ManagedGoal
 
 OBSERVED_TASK_STATUSES = frozenset(
     {
@@ -53,6 +57,9 @@ async def publish_task_event(session: AsyncSession, task: Task) -> None:
 
                 if await lead_accepts_results(session, goal):
                     reason = None
+            if reason in {"failed", "blocked"} and await _superseded(session, link):
+                # A newer attempt at the same item took over; the old one asks nothing.
+                reason = None
             if (
                 reason == "blocked"
                 and (
@@ -66,6 +73,11 @@ async def publish_task_event(session: AsyncSession, task: Task) -> None:
                 is not None
             ):
                 reason = "unknown_effects_open"
+            detail = None
+            if reason in {"failed", "blocked"}:
+                from vuzol.leadership.service import task_stop_text
+
+                detail = await task_stop_text(session, task.id)
             await sync_attention(
                 session,
                 goal,
@@ -73,6 +85,11 @@ async def publish_task_event(session: AsyncSession, task: Task) -> None:
                 scope=f"task:{task.id}",
                 version=task.version,
                 target={"task_id": str(task.id), "message_role": "task_status"},
+                detail=detail,
+                # The wakeup below reaches the lead first. If it cannot go on, the goal
+                # asks the owner with the stopped item, the cause and the button.
+                announce=reason not in {"failed", "blocked"}
+                or not await _lead_takes_over(session, goal),
             )
     if task.status not in OBSERVED_TASK_STATUSES:
         return
@@ -115,6 +132,30 @@ async def publish_task_event(session: AsyncSession, task: Task) -> None:
                 "wakeup_kind": kind,
             },
         ),
+    )
+
+
+async def _superseded(session: AsyncSession, link: MaterializationLink) -> bool:
+    newer = await session.scalar(
+        select(MaterializationLink.id)
+        .where(
+            MaterializationLink.work_package_id == link.work_package_id,
+            MaterializationLink.ordinal == link.ordinal,
+            MaterializationLink.id != link.id,
+            MaterializationLink.materialized_at > link.materialized_at,
+        )
+        .limit(1)
+    )
+    return newer is not None
+
+
+async def _lead_takes_over(session: AsyncSession, goal: "ManagedGoal") -> bool:
+    """A delegated lead is woken by this very event and decides before the owner."""
+    from vuzol.leadership.persistence import lead_accepts_results
+
+    awaiting_package = goal.lifecycle == "waiting" and goal.waiting_reason == "wait_for"
+    return (goal.lifecycle == "active" or awaiting_package) and await lead_accepts_results(
+        session, goal
     )
 
 

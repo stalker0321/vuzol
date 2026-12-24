@@ -80,9 +80,25 @@ def test_attention_reason_levels_and_resolved_text(reason, icon):
     assert text.startswith(f"{icon} Сайт школы\n")
     assert len(text.splitlines()) == 2
     assert reason not in text
-    assert attention_text(reason, "Сайт школы", resolved=True) == (
-        "✅ Сайт школы\nрешено: " + text.splitlines()[1]
-    )
+    resolved = attention_text(reason, "Сайт школы", resolved=True)
+    assert resolved.startswith("✅ Сайт школы\nрешено: ")
+    # A settled item keeps what happened and drops the call to action.
+    assert text.splitlines()[1].startswith(resolved.splitlines()[1].removeprefix("решено: "))
+
+
+@pytest.mark.parametrize("reason", [*ATTENTION_REASONS, "some_new_owner_reason"])
+def test_every_alert_says_what_to_do(reason):
+    text = attention_text(reason, "Сайт")
+    assert "Нужно внимание" not in text and "Нужно твоё решение" not in text
+    if reason not in {"owner", "plan_approval", "waiting_approval", "awaiting_user", "completed"}:
+        resolved = attention_text(reason, "Сайт", resolved=True).splitlines()[1]
+        assert len(text.splitlines()[1]) > len(resolved.removeprefix("решено: ")) + 10
+
+
+def test_stopped_task_alert_names_the_cause():
+    text = attention_text("blocked", "Сайт", detail="закончилась квота <модели>")
+    assert text.splitlines()[1].startswith("Задача остановилась: закончилась квота &lt;модели&gt;.")
+    assert "повтори" in text
 
 
 def test_attention_never_displays_internal_identifiers_or_model_text():

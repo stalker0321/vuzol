@@ -226,7 +226,12 @@ async def _prepare_attention(
             "role": "chat_notice",
             "chat_id": chat_id,
             "message_thread_id": attention_thread,
-            "html": attention_text(data["reason"], name or "Проект", resolved=resolved),
+            "html": attention_text(
+                data["reason"],
+                name or "Проект",
+                resolved=resolved,
+                detail=data.get("detail"),
+            ),
             "projection_role": data["projection_role"],
             "revision": data["revision"],
             "callback_buttons": []

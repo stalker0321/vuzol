@@ -1379,7 +1379,15 @@ def repair_context_item(step: Step) -> ContextItem | None:
         return None
     allowed = {
         key: raw.get(key)
-        for key in ("source", "category", "summary", "validation_result", "failure_fingerprint")
+        for key in (
+            "source",
+            "category",
+            "summary",
+            "review_summary",
+            "failure_fingerprint",
+            # Last: raw output is the longest and the least costly to cut.
+            "validation_result",
+        )
         if raw.get(key) is not None
     }
     content = json.dumps(
@@ -1394,7 +1402,8 @@ def repair_context_item(step: Step) -> ContextItem | None:
             "evidence": allowed,
         },
         ensure_ascii=False,
-        sort_keys=True,
+        # Written order, not sorted: sorted keys put the evidence first and the cut below
+        # then removed the instruction itself.
         separators=(",", ":"),
     )[:4_000]
     fingerprint = raw.get("failure_fingerprint")

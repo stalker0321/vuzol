@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -61,6 +61,23 @@ from vuzol.storage.unit_of_work import UnitOfWork
 
 PROMPT_REVISION = "project-planner.v8"
 PLAN_EVENTS = {"plan_requested", "plan_ready", "plan_failed", "planning_requested"}
+
+
+# Card limit of the plan contract (``PlanItemDraft``/``PlanDraft``).
+_CARD_TEXT_LIMIT = 240
+# Plan failures the woken lead settles itself: it asks again with the defect named, or
+# waits for its own task. Everything else (limits, access, outages) needs the owner.
+LEAD_HANDLED_FAILURES = frozenset(
+    {
+        "invalid_plan",
+        "planner_invalid_output",
+        "planner_invalid_structured_output",
+        "planner_output_truncated",
+        "planner_head_changed",
+        "current_task_unfinished",
+        "amendment_pending",
+    }
+)
 
 
 class _PlanItem(_Payload):
@@ -353,9 +370,29 @@ async def generate_plan(
                 "reason": reason,
                 "profile_id": profile.id,
                 "profile_label": planner_label(profile),
+                **_failure_detail(error),
                 **({"retry_at": retry_at.isoformat()} if retry_at else {}),
             },
         )
+
+
+def _failure_detail(error: Exception) -> dict[str, str]:
+    """What exactly was wrong with the plan, so the next request can name it.
+
+    Live 2026-12-22: nine plans came back as a bare "invalid_plan" and the lead
+    repeated the same request blind.
+    """
+    if isinstance(error, ValidationError):
+        # Locations and messages only: the rejected model output is not repeated.
+        text = "; ".join(
+            f"{'.'.join(str(part) for part in item['loc']) or 'response'}: {item['msg']}"
+            for item in error.errors(include_input=False, include_url=False)[:5]
+        )
+    elif isinstance(error, DomainError) and str(error) != error.code:
+        text = str(error)
+    else:
+        return {}
+    return {"detail": text[:500]}
 
 
 def planner_label(profile: ProviderProfileConfig) -> str:
@@ -374,11 +411,34 @@ def parse_plan_response(
     parsed = _PlanPayload.model_validate(payload).model_dump()
     if nodes is not None or profiles is not None:
         _normalize_plan_overrides(parsed, nodes=nodes or (), profiles=profiles or ())
+    _fit_card_text(parsed["plan"])
     parsed["plan"]["items"] = immutable_prefix + parsed["plan"]["items"]
     from vuzol.leadership.service import plan_draft_from_payload
 
     plan_draft_from_payload(parsed)
     return parsed
+
+
+def _fit_card_text(plan: dict[str, Any]) -> None:
+    """Shorten card text over the limit instead of rejecting a sound plan.
+
+    Live 2026-12-21..23: eight of nine rejected plans were only 1-25 characters over
+    in a summary. The full wording moves into the item's goal, so nothing is lost.
+    """
+    plan["title"] = _card_text(plan["title"])
+    for item in plan["items"]:
+        full = item["summary"]
+        item["summary"] = _card_text(full)
+        if item["summary"] != full:
+            item["goal"] = f"{item['goal']}\n\n{full}"
+
+
+def _card_text(value: str) -> str:
+    if len(value) <= _CARD_TEXT_LIMIT:
+        return value
+    cut = value[: _CARD_TEXT_LIMIT - 1]
+    head, _, _ = cut.rpartition(" ")
+    return (head.rstrip() or cut) + "…"
 
 
 def _normalize_plan_overrides(
@@ -646,6 +706,7 @@ async def apply_outcome(
         raise DomainError("planner_receipt_required")
     outcome = turn.decision["planning_outcome"]
     reason = outcome.get("reason")
+    detail = outcome.get("detail")
     result: dict[str, Any] = {}
     if reason is None:
         try:
@@ -678,13 +739,20 @@ async def apply_outcome(
         except (DomainError, GitError, OSError, ValueError) as error:
             await uow.session.refresh(goal)
             reason = error.code if isinstance(error, DomainError) else "planner_invalid_output"
+            detail = _failure_detail(error).get("detail")
     if reason == QUOTA_REASON:
         request = await uow.session.get(TransactionalOutbox, claim.wakeup_id)
         assert request is not None
         await park_planner_for_quota(uow.session, goal, request=request, outcome=outcome)
         return {"planner_status": "waiting_quota", "reason": reason}
     await publish_outcome(
-        uow.session, goal, claim.wakeup_id, reason=reason, result=result, version=goal.version + 1
+        uow.session,
+        goal,
+        claim.wakeup_id,
+        reason=reason,
+        detail=detail,
+        result=result,
+        version=goal.version + 1,
     )
     if reason in {"work_package_limit_reached", "work_item_limit_reached"}:
         raise DomainError(reason)
@@ -697,6 +765,7 @@ async def publish_outcome(
     wakeup_id: uuid.UUID,
     *,
     reason: str | None,
+    detail: str | None = None,
     result: dict[str, Any] | None = None,
     version: int | None = None,
 ) -> None:
@@ -722,6 +791,7 @@ async def publish_outcome(
                 "goal_id": str(goal.id),
                 "wakeup_kind": "plan_failed" if reason else "plan_ready",
                 "reason": reason,
+                **({"detail": detail} if reason and detail else {}),
                 "goal_version": goal.version if version is None else version,
                 "result": result or {},
             },
@@ -734,7 +804,11 @@ async def publish_outcome(
     await sync_attention(
         session,
         goal,
-        None if reason in {"planner_scope_changed", "planner_revision_changed"} else reason,
+        # The plan_failed wakeup above reaches the lead first; if it cannot go on, the
+        # goal itself asks the owner with the actual question.
+        None
+        if reason in {"planner_scope_changed", "planner_revision_changed"} | LEAD_HANDLED_FAILURES
+        else reason,
         scope="planner",
         target={"message_role": f"lp:{uuid.uuid5(goal.id, key).hex}"},
     )

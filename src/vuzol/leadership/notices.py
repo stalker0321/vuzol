@@ -30,7 +30,7 @@ _REASONS = {
     "goal_not_parkable": "эту цель нельзя отложить",
     "goal_live_blocks_return": "в проекте уже есть другая цель",
     "nothing_to_skip": "сейчас нет шага, который можно пропустить",
-    "owner_request_required": "пропустить шаг можно только по просьбе владельца",
+    "owner_request_required": "это можно сделать только по твоей просьбе",
     "vocabulary_full": "словарь заполнен: сначала убери ненужные слова",
     "vocabulary_term_missing": "такого слова нет в словаре",
     "invalid_vocabulary_payload": "слово для словаря слишком длинное или содержит < >",
@@ -157,10 +157,30 @@ async def planner_failure_notice(
     topic = await session.get(ProjectDiscussionSession, goal.discussion_session_id)
     if topic is None:
         return
+    from vuzol.leadership.planning import LEAD_HANDLED_FAILURES
+
+    if reason in LEAD_HANDLED_FAILURES:
+        handled = {
+            "current_task_unfinished": "новый план подождёт: текущая задача ещё не завершена",
+            "amendment_pending": "новый план подождёт: изменение цели ждёт конца текущей работы",
+            "planner_head_changed": "код изменился, пока готовился план",
+            "planner_output_truncated": "ответ планировщика оборвался",
+        }.get(reason, "план пришёл с ошибкой и не принят")
+        await enqueue_chat_notice(
+            session,
+            chat_id=topic.chat_id,
+            thread_id=topic.message_thread_id,
+            key=f"{key}:notice",
+            text=f"⏳ Планировщик: {handled}. Руководитель продолжит сам, отвечать не нужно.",
+            # One line per goal edited in place: repeated failures never pile up.
+            projection_role=f"lp:{uuid.uuid5(goal.id, 'lead-handled').hex}",
+            revision=goal.version,
+        )
+        return
     reasons = {
-        "current_task_unfinished": "текущая задача ещё не завершена",
         "source_repository_unavailable": "не удалось безопасно прочитать исходный код",
-        "amendment_pending": "изменение цели ещё ожидает завершения текущей работы",
+        "work_package_limit_reached": "достигнут твой лимит пакетов работы",
+        "work_item_limit_reached": "в плане больше задач, чем разрешает твой лимит",
     }
     detail = reasons.get(reason, "планировщик не смог подготовить план")
     await enqueue_chat_notice(
@@ -168,7 +188,11 @@ async def planner_failure_notice(
         chat_id=topic.chat_id,
         thread_id=topic.message_thread_id,
         key=f"{key}:notice",
-        text=model_failure_text(reason) or f"Планировщик: {detail}. Напиши, как продолжить.",
+        text=model_failure_text(reason)
+        or (
+            f"Планировщик: {detail}. Напиши «продолжай», чтобы попробовать снова, "
+            "или скажи, что изменить."
+        ),
         projection_role=f"lp:{uuid.uuid5(goal.id, key).hex}",
         revision=1,
     )

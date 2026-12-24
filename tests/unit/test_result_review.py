@@ -896,6 +896,19 @@ async def test_independent_review_refusals_preserve_budget_and_retry_categories(
 
 
 @pytest.mark.anyio
+async def test_a_review_that_fails_its_schema_is_retried_like_any_unreadable_answer(tmp_path):
+    from vuzol.review.independent import ReviewerOutputInvalid
+
+    setup = _review_fixture(tmp_path)
+    setup.task.risk = RiskLevel.HIGH
+    error = ReviewerOutputInvalid("independent reviewer output failed schema interpretation")
+    setup.handler._independent = MagicMock(review=AsyncMock(side_effect=error))
+    outcome = await setup.handler.execute(setup.request, CancellationContext())
+    assert outcome.kind is OutcomeKind.TRANSIENT_FAILURE
+    assert outcome.category == "reviewer_output_invalid"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("mutation", ["head", "diff"])
 async def test_independent_verdict_is_rejected_if_result_changes_during_review(tmp_path, mutation):
     from vuzol.review.domain import ReviewVerdict

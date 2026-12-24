@@ -435,6 +435,36 @@ async def grant_preapproval(
     goal.version += 1
 
 
+async def release_owner_wait(session: AsyncSession, goal: ManagedGoal) -> bool:
+    """An owner action answers the wait it interrupts; the caller holds the goal lock.
+
+    Routing questions still need their explicit answer, a plan its approval, and a
+    package with a live task its result.
+    """
+    from vuzol.leadership.watchdog import package_has_live_task
+
+    condition = goal.wakeup_condition if isinstance(goal.wakeup_condition, dict) else {}
+    if (
+        goal.lifecycle != "waiting"
+        or condition.get("restart_from_event_id")
+        or not has_owner_mandate(goal)
+        or not (
+            condition.get("kind") == "owner"
+            or (
+                condition.get("kind") == "package"
+                and not await package_has_live_task(session, condition.get("package_id"))
+            )
+        )
+    ):
+        return False
+    goal.wakeup_condition = None
+    goal.lifecycle = "active"
+    goal.waiting_reason = None
+    goal.version += 1
+    goal.fence_epoch += 1
+    return True
+
+
 async def write_owner_event(
     uow: UnitOfWork,
     *,
@@ -485,32 +515,11 @@ async def write_owner_event(
         # A newer owner message replaces an earlier answer. Live 2026-10-30: a
         # day-old "убери проверку" kept steering the lead after newer messages.
         goal.constraints = {**goal.constraints, "owner_answer": {**answer, "superseded": True}}
-    from vuzol.leadership.watchdog import package_has_live_task
-
-    condition = goal.wakeup_condition if isinstance(goal.wakeup_condition, dict) else {}
-    released = (
-        goal.lifecycle == "waiting"
-        and (
-            condition.get("kind") == "owner"
-            or (
-                condition.get("kind") == "package"
-                and not await package_has_live_task(uow.session, condition.get("package_id"))
-            )
-        )
-        and not condition.get("restart_from_event_id")
-        and has_owner_mandate(goal)
-    )
-    if released:
-        # The owner's next topic message answers the open question even when it
-        # is not a reply to it. Live 2026-10-30: "Запусти итоговую проверку" left
-        # the goal waiting and the lead's start was denied. Routing questions
-        # still need their explicit answer. A package wait with no live task is
-        # stale (its start was denied) and yields too.
-        goal.wakeup_condition = None
-        goal.lifecycle = "active"
-        goal.waiting_reason = None
-        goal.version += 1
-        goal.fence_epoch += 1
+    # The owner's next topic message answers the open question even when it
+    # is not a reply to it. Live 2026-10-30: "Запусти итоговую проверку" left
+    # the goal waiting and the lead's start was denied. A package wait with no
+    # live task is stale (its start was denied) and yields too.
+    released = await release_owner_wait(uow.session, goal)
     event_id = uuid.uuid4()
     received = intake.created_at if intake else datetime.now(UTC)
     uow.session.add(

@@ -12,6 +12,17 @@ This file records completed implementation changes, not plans or speculative ide
   `start_blocked` otherwise (prompt v26). A start in the turn that accepts a result is left
   to the next wakeup, progress wakeups during a running task ask no model, and accepting
   what the owner just approved or tapping an answered question twice is not a refusal.
+- The replan button answers the question the goal waits on, so the revised plan starts by
+  itself when its risk allows; an answer to the lead's question authorizes the skip, park or
+  close it was asked about; a preapproved request keeps its approval when the goal it was
+  sent to finishes first; a refused command no longer replaces the owner's open question.
+- Plan card text over 240 characters is shortened instead of rejecting the plan, and a
+  rejected plan tells the lead what was wrong.
+- Owner alerts name what broke and what to do. A stopped task reaches the lead first, an
+  earlier attempt at the same item is never announced again, and planner limits that resume
+  by themselves raise no alert.
+- An unreadable review is redone once and then goes to the fallback reviewer; a repair after
+  an empty repair still sees the review it must satisfy.
 
 ## 2026-12-23
 

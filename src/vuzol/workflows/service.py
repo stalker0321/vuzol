@@ -654,6 +654,7 @@ async def _schedule_bounded_repair(
                 "source": failed_step.step_type,
                 "category": outcome.category,
                 "summary": (outcome.summary or "")[:2_000],
+                **await _pending_review_findings(session, run, failed_step),
                 "validation_result": outcome.result,
                 "failure_fingerprint": state.fingerprint,
             },
@@ -702,6 +703,29 @@ async def _schedule_bounded_repair(
         )
     )
     return True
+
+
+async def _pending_review_findings(
+    session: AsyncSession, run: Run, failed_step: Step
+) -> dict[str, Any]:
+    """The review a failed re-validation was meant to satisfy.
+
+    Live 2026-12-23: the second repair was told only that nothing changed, not what the
+    reviewer had asked for.
+    """
+    raw = failed_step.payload.get("resume_after_validation_step_id")
+    if not isinstance(raw, str):
+        return {}
+    try:
+        review_id = uuid.UUID(raw)
+    except ValueError:
+        return {}
+    review = await session.scalar(
+        select(Step).where(Step.id == review_id, Step.run_id == run.id, Step.step_type == "review")
+    )
+    if review is None or not review.failure_summary:
+        return {}
+    return {"review_summary": review.failure_summary[:1_000]}
 
 
 async def _resume_repaired_step(session: AsyncSession, run: Run, repair_step: Step) -> bool:

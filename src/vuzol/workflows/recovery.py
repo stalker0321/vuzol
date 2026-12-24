@@ -103,8 +103,8 @@ async def _recover_one(session: AsyncSession, step: Step, run: Run, task: Task) 
             hold_reason = "lease_expired_before_start" if leased_only else "lease_expired_requeued"
         elif repeatable_without_new_mutation(step):
             summary = (
-                "Исполнитель не завершил этап до истечения lease; безопасные повторы исчерпаны. "
-                "Пауза сохранена: можно продолжить или отменить."
+                "Исполнитель несколько раз не успел закончить этап, автоматические повторы "
+                "кончились. Задача на паузе: продолжи её или отмени."
             )
             await transition_step(
                 session, step, StepStatus.BLOCKED, actor_type="recovery", payload=payload
@@ -115,8 +115,8 @@ async def _recover_one(session: AsyncSession, step: Step, run: Run, task: Task) 
             hold_reason = LEASE_EXPIRED_ATTEMPTS_EXHAUSTED
         else:
             summary = (
-                "Аренда этапа истекла во время паузы, а внешний эффект нельзя безопасно повторить. "  # noqa: RUF001
-                "Сверьте эффект или отмените задачу."
+                "Связь с исполнителем пропала во время паузы, и неясно, успел ли он что-то "  # noqa: RUF001
+                "изменить снаружи. Проверь это или отмени задачу; сам я этап не повторю."
             )
             step.unknown_effects = True
             await transition_step(
@@ -134,7 +134,10 @@ async def _recover_one(session: AsyncSession, step: Step, run: Run, task: Task) 
             step.attempt_count -= 1
     elif safe:
         category = "lease_expired_attempts_exhausted"
-        summary = "Исполнитель не завершил этап до истечения lease; безопасные повторы исчерпаны."
+        summary = (
+            "Исполнитель несколько раз не успел закончить этап, автоматические повторы "
+            "кончились. Запусти задачу заново или измени её."
+        )
         await transition_step(
             session, step, StepStatus.FAILED, actor_type="recovery", payload=payload
         )
@@ -156,7 +159,8 @@ async def _recover_one(session: AsyncSession, step: Step, run: Run, task: Task) 
     else:
         category = "lease_expired_unknown_effects"
         summary = (
-            "Аренда этапа истекла, а внешние эффекты нельзя безопасно определить или повторить."  # noqa: RUF001
+            "Связь с исполнителем пропала, и неясно, успел ли он что-то изменить снаружи. "  # noqa: RUF001
+            "Проверь это и отметь исход в карточке задачи; сам я этап не повторю."
         )
         step.unknown_effects = True
         await transition_step(

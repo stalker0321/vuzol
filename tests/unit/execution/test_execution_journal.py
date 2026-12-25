@@ -90,6 +90,7 @@ def test_enabled_journal_cannot_be_swept_as_an_orphan_artifact(tmp_path):
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("short_drain")
 @pytest.mark.parametrize("external_cancel", [False, True])
 async def test_cancellation_preserves_already_streamed_tool_event(
     tmp_path, monkeypatch, external_cancel
@@ -131,6 +132,7 @@ async def test_cancellation_preserves_already_streamed_tool_event(
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("short_drain")
 async def test_proxy_monitored_cancellation_commits_partial_cleanup_receipt(tmp_path, monkeypatch):
     store = _store(tmp_path)
     executable = tmp_path / "docker"

@@ -196,6 +196,7 @@ def validate(data: dict[str, Any], root: Path = ROOT) -> dict[str, Any]:
         "tests",
         "legacy",
     }
+    symbols: dict[Path, set[str]] = {}
     for scenario in scenarios:
         if not required <= scenario.keys():
             errors.append(f"{scenario['id']}: missing {sorted(required - scenario.keys())}")
@@ -217,12 +218,13 @@ def validate(data: dict[str, Any], root: Path = ROOT) -> dict[str, Any]:
             elif not file.is_file():
                 errors.append("missing file: " + reference)
             elif symbol:
-                names = {
-                    n.name
-                    for n in ast.walk(ast.parse(file.read_text()))
-                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-                }
-                if symbol not in names:
+                if file not in symbols:
+                    symbols[file] = {
+                        n.name
+                        for n in ast.walk(ast.parse(file.read_text()))
+                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    }
+                if symbol not in symbols[file]:
                     errors.append("missing symbol: " + reference)
     for edge in data.get("edges", []):
         if len(edge) != 2 or any(node not in ids for node in edge):

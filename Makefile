@@ -1,4 +1,4 @@
-.PHONY: run-app run-worker run-telegram test test-rootless test-rootless-proxy test-postgres lint format format-check type-check dependency-audit secret-scan security check db-up db-down db-migrate db-current
+.PHONY: run-app run-worker run-telegram test test-parallel test-rootless test-rootless-proxy test-postgres lint format format-check type-check dependency-audit secret-scan security check db-up db-down db-migrate db-current
 
 UV ?= uv
 LOCAL_DATABASE_DSN ?= postgresql+psycopg://vuzol:vuzol-local-only@127.0.0.1:5432/vuzol# pragma: allowlist secret
@@ -21,6 +21,10 @@ test:
 		$(UV) run pytest; \
 	fi
 	$(UV) run coverage report --precision=6 --fail-under=90
+
+# Every test without coverage, split between processes: a faster local check than `test`.
+test-parallel:
+	$(UV) run python -m devtools.parallel_tests
 
 test-rootless:
 	@test -n "$(VUZOL_ROOTLESS_DOCKER_SOCKET)" || (echo "VUZOL_ROOTLESS_DOCKER_SOCKET is required" >&2; exit 2)

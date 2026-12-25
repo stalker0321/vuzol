@@ -82,6 +82,7 @@ Commands:
 
 ```bash
 make test              # full hermetic suite (plus report coverage)
+make test-parallel     # the same tests split between processes, without coverage
 make test-postgres     # PostgreSQL-marked integration
 make check             # lint, format, types, tests, security
 ```
@@ -89,6 +90,11 @@ make check             # lint, format, types, tests, security
 `make test-postgres` migrates and tests only `VUZOL_TEST_DATABASE_DSN` (defaulting
 to `LOCAL_TEST_DATABASE_DSN`). Start the local database with `make db-up` first,
 or supply the DSN of an already running disposable PostgreSQL database.
+
+Before each PostgreSQL test the fixture empties every table that has been written to
+and disconnects other sessions, so two runs must not share one test database.
+`make test-parallel` gives each process its own copy of `VUZOL_TEST_DATABASE_DSN`
+(migrated, with no other connections; the role needs CREATEDB) and drops it afterwards.
 
 The real POSIX ACL checks require UID/GID mappings for root and IDs 60001-60003.
 They skip in restricted user namespaces; the other unit tests use mocked host

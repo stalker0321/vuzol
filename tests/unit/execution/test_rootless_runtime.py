@@ -113,6 +113,7 @@ async def test_rootless_docker_command_failure_is_bounded(
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("short_drain")
 async def test_rootless_runtime_timeout_reaps_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -161,6 +162,7 @@ async def test_rootless_runtime_output_limit_stops_container(
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("short_drain")
 async def test_rootless_runtime_external_task_cancellation_always_cleans(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

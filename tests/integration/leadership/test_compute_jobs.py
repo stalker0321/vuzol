@@ -20,7 +20,7 @@ from tests.integration.leadership.test_managed_goal_flow import (
     _session,
 )
 from tests.unit.execution.test_compute_runs import ENVIRONMENT, compute_settings
-from tests.unit.leadership.test_compute_jobs import REQUEST
+from tests.unit.leadership.test_compute_job_proposals import REQUEST
 
 from vuzol.execution.compute_runs import ComputeRuns, RoutedRuns
 from vuzol.execution.detached_runs import DetachedRunPoller, goal_has_active_run

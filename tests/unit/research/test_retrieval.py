@@ -87,13 +87,12 @@ def test_injection_stays_inert_data() -> None:
 
 class _ProbeHandler(BaseHTTPRequestHandler):
     routes: ClassVar[dict[str, object]] = {}
+    release: ClassVar[threading.Event] = threading.Event()
 
     def do_GET(self) -> None:
         route = self.routes[self.path]
         if isinstance(route, tuple) and route[0] == "sleep":
-            import time as _time
-
-            _time.sleep(float(route[1]))
+            self.release.wait(float(route[1]))
             body = b"ok"
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -116,8 +115,9 @@ class _ProbeHandler(BaseHTTPRequestHandler):
 
 def _serve(routes: dict[str, object]) -> tuple[str, socketserver.ThreadingTCPServer]:
     _ProbeHandler.routes = routes
+    _ProbeHandler.release = threading.Event()
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _ProbeHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     return f"http://127.0.0.1:{server.server_address[1]}", server
 
@@ -186,5 +186,6 @@ def test_live_timeout_enforced() -> None:
         with pytest.raises(RetrievalError, match="timeout"):
             adapter.fetch(f"{base}/slow", now="2026-09-27T10:00:00Z")
     finally:
+        _ProbeHandler.release.set()
         server.shutdown()
         server.server_close()

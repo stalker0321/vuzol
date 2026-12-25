@@ -509,8 +509,9 @@ def test_keys_and_tokens_never_leave_the_runner(host: Host) -> None:
 
 
 def test_a_secret_cut_by_the_size_limit_does_not_lose_its_label(host: Host) -> None:
-    # The 64 KiB tail begins inside the password.
-    tail = "\n" * 63000 + "end\n"
+    # The 64 KiB tail begins inside the password. The filler is control characters, which
+    # the runner drops: without the guard, the cut password would be in the kept output.
+    tail = "\x01" * 63000 + "\nend\n"
     head = "password=" + "Z" * 4000
     (host.stubs / "wg-output").write_text(f"{head}\n{tail}")
     host.request("remote_wireguard_status", {"node": "vps-ua"})

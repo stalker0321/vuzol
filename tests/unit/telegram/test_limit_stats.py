@@ -257,7 +257,15 @@ async def test_stats_command_sends_a_card_and_deletes_the_command(
     assert result.status is IngressStatus.HANDLED
     card, delete = uow.enqueued()
     assert card["operation_type"] == "send_message"
-    assert card["payload"]["callback_buttons"] == ((("❌", "v3:st:close"),),)
+    assert card["payload"]["callback_buttons"] == (
+        (
+            ("• 📊 Лимиты", "v3:st:t:limits"),
+            ("🎯 Эффективность", "v3:st:t:outcomes"),
+            ("⚡ Кэш и расход", "v3:st:t:usage"),
+        ),
+        (("🔄 Обновить", "v3:st:t:limits"), ("❌", "v3:st:close")),
+    )
+    assert card["payload"]["message_id"] is None
     html = card["payload"]["html"]
     assert "Расход недельных лимитов" in html
     assert "остаток 83%" in html

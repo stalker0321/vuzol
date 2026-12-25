@@ -2,6 +2,16 @@
 
 This file records completed implementation changes, not plans or speculative ideas.
 
+## 2026-12-25
+
+- `/model` also opens in the task dashboard topic, sets the models of the assistant, inbox and
+  monitor (`system_role_model_overrides`, applied from the next turn or run), shows the weekly
+  quota left or a cooldown on every profile, and edits its card in place. The command message
+  is removed and `❌` closes the card.
+- `/stats` has three tabs on one card: subscription limits, outcomes of goals and tasks over 7
+  and 30 days, and model usage over 7 days with cache hits counted the way each provider
+  reports them.
+
 ## 2026-12-24
 
 - Project leads: a finished model answer is no longer lost when the runtime guard stops

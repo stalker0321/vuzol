@@ -1,4 +1,7 @@
-"""Telegram ``/stats``: weekly subscription limit spending, day by day."""
+"""Telegram ``/stats``: one card with limits, outcomes and usage tabs.
+
+The limits tab, weekly subscription spending day by day, is rendered here.
+"""
 
 # ruff: noqa: RUF001
 
@@ -27,7 +30,9 @@ from vuzol.storage.models import SubscriptionLimitSampleRow
 from vuzol.storage.unit_of_work import UnitOfWork
 from vuzol.telegram.domain import ControlUpdate, IngressResult, IngressStatus, MessageUpdate
 from vuzol.telegram.model_command import PROJECT_MODEL_PICKER_ROLE
+from vuzol.telegram.outcome_stats import format_outcomes_html, load_outcomes
 from vuzol.telegram.projections import telegram_html
+from vuzol.telegram.usage_stats import format_usage_html, load_usage
 
 _DEFAULT_WINDOW_SECONDS = 7 * 86400
 _HISTORY = timedelta(days=35)
@@ -35,6 +40,13 @@ _MESSAGE_LIMIT = 4000
 _WEEKDAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 _MONTHS = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
 _HEADER = "📊 <b>Расход недельных лимитов</b>\n<i>(дни с 04:00 Amsterdam)</i>"
+
+_DEFAULT_TAB = "limits"
+_TABS = {
+    "limits": "📊 Лимиты",
+    "outcomes": "🎯 Эффективность",
+    "usage": "⚡ Кэш и расход",
+}
 
 
 class WeeklySampleLike(Protocol):
@@ -230,7 +242,7 @@ def format_stats_html(
     return text
 
 
-async def _stats_card(
+async def _limits_tab(
     session: AsyncSession,
     profiles: Sequence[ProviderProfileConfig],
     *,
@@ -254,11 +266,57 @@ async def _stats_card(
     return format_stats_html(snapshots, samples, now=now)
 
 
+def stats_buttons(tab: str) -> tuple[tuple[tuple[str, str], ...], ...]:
+    """The tabs with the open one marked, then refresh and close."""
+    return (
+        tuple(
+            (f"• {label}" if name == tab else label, f"v3:st:t:{name}")
+            for name, label in _TABS.items()
+        ),
+        (("🔄 Обновить", f"v3:st:t:{tab}"), ("❌", "v3:st:close")),
+    )
+
+
+async def _card_payload(
+    session: AsyncSession,
+    runtime: RuntimeConfiguration,
+    tab: str,
+    *,
+    chat_id: int,
+    thread_id: int,
+    message_id: int | None,
+) -> dict[str, object]:
+    """One tab as a delivery payload; with ``message_id`` it edits that card."""
+    now = datetime.now(UTC)
+    if tab == "outcomes":
+        names = {
+            project.id: project.display_name for project in runtime.registries.projects.items()
+        }
+        html = format_outcomes_html(
+            await load_outcomes(session, project_names=names, now=now), limit=_MESSAGE_LIMIT
+        )
+    elif tab == "usage":
+        html = format_usage_html(await load_usage(session, now=now), limit=_MESSAGE_LIMIT)
+    else:
+        html = await _limits_tab(session, tuple(runtime.registries.profiles.items()), now=now)
+    return {
+        # The model picker role is the existing send-or-edit card with buttons.
+        "role": PROJECT_MODEL_PICKER_ROLE,
+        "chat_id": chat_id,
+        "message_thread_id": thread_id,
+        "message_id": message_id,
+        "html": html,
+        "callback_buttons": stats_buttons(tab),
+    }
+
+
 async def handle_stats_command(
     runtime: RuntimeConfiguration,
     session_factory: async_sessionmaker[AsyncSession],
     update: MessageUpdate,
 ) -> IngressResult:
+    """Send the card with its first tab and delete the command."""
+
     async with UnitOfWork(session_factory) as uow:
         inbox_id, created = await uow.inbox.receive_once(
             source="telegram",
@@ -271,24 +329,20 @@ async def handle_stats_command(
         if not created:
             return IngressResult(status=IngressStatus.DUPLICATE)
         assert uow.session is not None
-        html = await _stats_card(
-            uow.session, tuple(runtime.registries.profiles.items()), now=datetime.now(UTC)
-        )
         await uow.outbox.enqueue(
             destination="telegram",
             operation_type="send_message",
             entity_type="telegram_inbox",
             entity_id=inbox_id,
             idempotency_key=f"telegram:stats_card:{inbox_id}",
-            payload={
-                # The model picker role is the existing send-or-edit card with buttons.
-                "role": PROJECT_MODEL_PICKER_ROLE,
-                "chat_id": update.chat_id,
-                "message_thread_id": update.message_thread_id,
-                "message_id": None,
-                "html": html,
-                "callback_buttons": ((("❌", "v3:st:close"),),),
-            },
+            payload=await _card_payload(
+                uow.session,
+                runtime,
+                _DEFAULT_TAB,
+                chat_id=update.chat_id,
+                thread_id=update.message_thread_id,
+                message_id=None,
+            ),
         )
         await uow.outbox.enqueue(
             destination="telegram",
@@ -305,6 +359,44 @@ async def handle_stats_command(
         )
         await uow.inbox.mark_processed(inbox_id, entity_type="telegram_command", entity_id=inbox_id)
     return IngressResult(status=IngressStatus.HANDLED)
+
+
+async def apply_stats_tab(
+    runtime: RuntimeConfiguration,
+    session_factory: async_sessionmaker[AsyncSession],
+    update: ControlUpdate,
+) -> IngressResult:
+    """Show a tab, or refresh it, in the pressed card. The caller has authorized the press."""
+
+    assert update.message_thread_id is not None and update.message_id is not None
+    assert update.stats_tab is not None
+    async with UnitOfWork(session_factory) as uow:
+        inbox_id, created = await uow.inbox.receive_once(
+            source="telegram_callback",
+            consumer=f"bot:{update.bot_id}",
+            external_event_id=str(update.update_id),
+            payload_hash=hashlib.sha256(update.model_dump_json().encode()).hexdigest(),
+        )
+        if not created:
+            return IngressResult(status=IngressStatus.DUPLICATE)
+        assert uow.session is not None
+        await uow.outbox.enqueue(
+            destination="telegram",
+            operation_type="send_message",
+            entity_type="telegram_inbox",
+            entity_id=inbox_id,
+            idempotency_key=f"telegram:stats_tab:{update.callback_query_id}",
+            payload=await _card_payload(
+                uow.session,
+                runtime,
+                update.stats_tab,
+                chat_id=update.chat_id,
+                thread_id=update.message_thread_id,
+                message_id=update.message_id,
+            ),
+        )
+        await uow.inbox.mark_processed(inbox_id, entity_type="telegram_command", entity_id=inbox_id)
+    return IngressResult(status=IngressStatus.HANDLED, reason="stats_shown")
 
 
 async def apply_stats_close(

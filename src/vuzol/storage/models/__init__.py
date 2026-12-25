@@ -73,6 +73,7 @@ from vuzol.storage.models.projects import (
     ProjectTaskQueueItem,
     SecretIngressRequest,
     ServerOpRequest,
+    SystemRoleModelOverride,
     TopicMapping,
 )
 from vuzol.storage.models.providers import (
@@ -145,6 +146,7 @@ __all__ = [
     "SubscriptionLimitSampleRow",
     "SubscriptionLimitSnapshotRow",
     "SupervisedProcess",
+    "SystemRoleModelOverride",
     "Task",
     "TaskSpecRevision",
     "TelegramControlAction",

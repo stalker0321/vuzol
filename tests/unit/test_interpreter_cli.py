@@ -477,6 +477,7 @@ async def test_monitor_builder_uses_model_chain_and_monitor_topic(tmp_path, monk
     assert calls[0]["profile_id"] == "interpreter"
     assert calls[0]["fallback_profile_ids"] == ("spare",)
     assert calls[0]["purpose"] == "monitor_classification"
+    assert calls[0]["system_role"] == "monitor"
     buttons = [[["👍", "mn:l:x"]]]
     assert await worker._send(chat_id=-100, thread_id=7, html="Текст", buttons=buttons) == 12
     sent = bot.send_message.await_args.kwargs
@@ -621,6 +622,35 @@ def test_model_chain_skips_unavailable_spares_but_refuses_missing_primary(
             org_ids={},
             timeout_seconds=3,
         )
+
+
+def test_model_chain_with_a_role_follows_the_owner_choice(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from vuzol.model_calls.system_role import SystemRoleModel
+
+    build = Mock(side_effect=lambda *_a, profile_id, **_k: Mock(model=profile_id))
+    monkeypatch.setattr(interpreter_cli, "build_inbox_model", build)
+    configured = runtime(tmp_path)
+    registries = Mock()
+    registries.profiles.get.side_effect = lambda _id: configured.registries.profiles.get(
+        "interpreter"
+    )
+    chain = interpreter_cli.build_model_chain(
+        configured.model_copy(update={"registries": registries}),
+        object(),
+        profile_id="first",
+        fallback_profile_ids=("spare",),
+        org_ids={},
+        timeout_seconds=3,
+        factory=object(),
+        purpose="inbox",
+        system_role="inbox",
+    )
+    assert isinstance(chain, SystemRoleModel)
+    # A chosen spare leads its own chain and is not tried twice.
+    assert [model.model for model in chain._build("spare")._models] == ["spare"]
+    assert [model.model for model in chain._build("other")._models] == ["other", "spare"]
 
 
 @pytest.mark.anyio
@@ -782,6 +812,9 @@ async def test_assistant_lists_only_accepting_projects_and_submits_scoped_reques
     assert worker._researcher is not None
     assert chain.call_args_list[0].kwargs["purpose"] == "assistant_research"
     assert chain.call_args_list[0].kwargs["fallback_profile_ids"] == ("spare",)
+    # The owner chooses the assistant's model; the cheap researcher keeps its own.
+    assert "system_role" not in chain.call_args_list[0].kwargs
+    assert chain.call_args_list[1].kwargs["system_role"] == "assistant"
     session_id, request_id = uuid.uuid4(), uuid.uuid4()
     assert await worker._submit(
         user_id=17,

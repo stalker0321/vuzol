@@ -17,6 +17,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -231,6 +232,21 @@ class ProjectExecutorPreference(TimestampMixin, Base):
     )
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     updated_by_user_id: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class SystemRoleModelOverride(Base):
+    """The owner's model for an installation-wide role; no row means the configured default."""
+
+    __tablename__ = "system_role_model_overrides"
+
+    role_key: Mapped[str] = mapped_column(String(40), primary_key=True)
+    profile_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    model: Mapped[str] = mapped_column(String(200), nullable=False)
+    content_revision: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_by: Mapped[int | None] = mapped_column(BigInteger)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()"), onupdate=func.now()
+    )
 
 
 class ProjectTaskQueueItem(IdentityMixin, Base):

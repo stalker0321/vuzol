@@ -56,10 +56,11 @@ class ControlUpdate(TelegramModel):
             r"project_model_select_auto|project_model_select_connection|"
             r"project_model_matrix_menu|project_model_matrix_slot|project_model_matrix_pick|"
             r"global_model_matrix_menu|global_model_matrix_slot|global_model_matrix_pick|"
+            r"global_model_matrix_close|"
             r"project_model_select_worker|project_model_select_effort|secret_cancel|chat_retry|"
             r"deploy_go|deploy_cancel|server_op_go|server_op_cancel|detached_run_stop|"
             r"compute_job_go|compute_job_cancel|"
-            r"stats_close)$"
+            r"stats_close|stats_tab)$"
         )
     )
     deploy_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{12}$")
@@ -80,12 +81,13 @@ class ControlUpdate(TelegramModel):
     preference_profile_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,99}$")
     preference_slot: str | None = Field(
         default=None,
-        pattern=r"^(think|lead|goal_reviewer|planner_light|planner_strong|reviewer_light|reviewer_strong|executor)$",
+        pattern=r"^(think|lead|goal_reviewer|planner_light|planner_strong|reviewer_light|reviewer_strong|executor|assistant|inbox|monitor)$",
     )
     preference_profile_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$")
     preference_effort: str | None = Field(
         default=None, pattern=r"^(low|medium|high|xhigh|max|ultra)$"
     )
+    stats_tab: str | None = Field(default=None, pattern=r"^(limits|outcomes|usage)$")
     secret_request_id: uuid.UUID | None = None
     goal_version: int | None = Field(default=None, ge=1)
     question_version: int | None = Field(default=None, ge=1)

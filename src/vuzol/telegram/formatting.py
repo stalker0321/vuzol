@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+from collections.abc import Sequence
 from html.parser import HTMLParser
 from typing import cast
 from urllib.parse import urlparse
@@ -279,3 +280,19 @@ def _render_inline(tokens: list[Token]) -> str:
 def _safe_link(value: str) -> bool:
     parsed = urlparse(value)
     return parsed.scheme.lower() in {"http", "https", "tg", "mailto"}
+
+
+def fit_lines(lines: Sequence[str], *, limit: int) -> str:
+    """Join whole lines within ``limit``; what does not fit is counted, never cut mid-tag."""
+    text = "\n".join(lines)
+    if len(text) <= limit:
+        return text
+    kept: list[str] = []
+    # Room for the closing note about omitted lines.
+    room = limit - 40
+    for index, line in enumerate(lines):
+        room -= len(line) + 1
+        if room < 0:
+            return "\n".join([*kept, f"… не поместилось строк: {len(lines) - index}"])
+        kept.append(line)
+    return text

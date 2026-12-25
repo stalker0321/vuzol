@@ -38,7 +38,7 @@ def test_migration_chain_has_single_head() -> None:
     script = ScriptDirectory.from_config(config)
     heads = script.get_heads()
     # The inbox catalog follows the existing migration chain.
-    assert heads == ["d7f9b1c3e5a8"]  # pragma: allowlist secret - migration identifier
+    assert heads == ["e9a1c3d5f7b2"]  # pragma: allowlist secret - migration identifier
     seen: set[str] = set()
     revision: str | None = heads[0]
     while revision is not None:

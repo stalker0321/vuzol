@@ -43,7 +43,7 @@ from vuzol.telegram.domain import (
     WorkPackageControlUpdate,
 )
 from vuzol.telegram.layout import is_status_dashboard_topic
-from vuzol.telegram.limit_stats import apply_stats_close
+from vuzol.telegram.limit_stats import apply_stats_close, apply_stats_tab
 from vuzol.telegram.model_command import ProjectModelController
 from vuzol.telegram.policy import TelegramPolicyError, authorize
 from vuzol.telegram.server_ops import apply_server_op_control, is_server_ops_topic
@@ -150,14 +150,20 @@ class TelegramControlService:
                 return await apply_detached_run_control(
                     self._session_factory, update, topic.project_id
                 )
-            if update.action_kind == "stats_close":
-                if update.message_id is None or update.message_thread_id is None:
+            if update.action_kind in {"stats_close", "stats_tab"}:
+                if (
+                    update.message_id is None
+                    or update.message_thread_id is None
+                    or (update.action_kind == "stats_tab" and update.stats_tab is None)
+                ):
                     raise TelegramPolicyError("control_binding_missing")
                 topic = self._runtime.registries.topics.resolve(
                     update.chat_id, update.message_thread_id
                 )
                 if not topic.enabled or not is_status_dashboard_topic(topic.kind):
                     raise TelegramPolicyError("outside_scope")
+                if update.action_kind == "stats_tab":
+                    return await apply_stats_tab(self._runtime, self._session_factory, update)
                 return await apply_stats_close(self._session_factory, update)
             if update.action_kind == "think_handoff":
                 from vuzol.discussion.handoff import accept_think_handoff

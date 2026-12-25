@@ -57,7 +57,7 @@ from vuzol.telegram.layout import (
     parse_receipt_amount,
 )
 from vuzol.telegram.limit_stats import handle_stats_command
-from vuzol.telegram.model_command import enqueue_worker_picker
+from vuzol.telegram.model_command import GLOBAL_MODEL_TOPIC_KINDS, enqueue_worker_picker
 from vuzol.telegram.model_matrix import enqueue_global_matrix
 from vuzol.telegram.policy import TelegramPolicyError, authorize, validate_message
 from vuzol.telegram.projections import enqueue_project_status_dashboard
@@ -170,11 +170,11 @@ class TelegramIngressService:
                     raise TelegramPolicyError("topic is disabled")
                 return await handle_deploy_command(self._runtime, self._session_factory, update)
             if is_model_command(update.text):
-                if topic.kind is not TopicKind.SYSTEM and (
+                if topic.kind not in GLOBAL_MODEL_TOPIC_KINDS and (
                     topic.kind is not TopicKind.PROJECT or topic.project_id is None
                 ):
                     raise TelegramPolicyError(
-                        "/model is only available in a project or System topic"
+                        "/model is only available in a project, System or status dashboard topic"
                     )
                 if not topic.enabled:
                     raise TelegramPolicyError("project topic is disabled")
@@ -1170,7 +1170,7 @@ class TelegramIngressService:
     async def _handle_model_command(
         self, update: MessageUpdate, topic: TopicConfig
     ) -> IngressResult:
-        """Handle ``/model`` in a project topic: show the project executor picker."""
+        """Handle ``/model``: the project's roles, or every role in a system topic."""
 
         async with UnitOfWork(self._session_factory) as uow:
             inbox_id, created = await uow.inbox.receive_once(
@@ -1183,8 +1183,7 @@ class TelegramIngressService:
                 return IngressResult(status=IngressStatus.DUPLICATE)
 
             assert uow.session is not None
-            if topic.kind is TopicKind.SYSTEM:
-                assert update.message_thread_id is not None
+            if topic.kind in GLOBAL_MODEL_TOPIC_KINDS:
                 await enqueue_global_matrix(
                     uow.session,
                     runtime=self._runtime,

@@ -86,6 +86,15 @@
       "scenario": "controls"
     },
     {
+      "id": "callback:ControlUpdate:global_model_matrix_close",
+      "sources": [
+        "src/vuzol/telegram/domain.py:51"
+      ],
+      "producers": [],
+      "consumers": [],
+      "scenario": "accounts"
+    },
+    {
       "id": "callback:ControlUpdate:global_model_matrix_menu",
       "sources": [
         "src/vuzol/telegram/domain.py:51"
@@ -366,6 +375,15 @@
     },
     {
       "id": "callback:ControlUpdate:stats_close",
+      "sources": [
+        "src/vuzol/telegram/domain.py:51"
+      ],
+      "producers": [],
+      "consumers": [],
+      "scenario": "accounts"
+    },
+    {
+      "id": "callback:ControlUpdate:stats_tab",
       "sources": [
         "src/vuzol/telegram/domain.py:51"
       ],
@@ -1088,7 +1106,7 @@
     {
       "id": "module:vuzol.cli.interpreter",
       "sources": [
-        "src/vuzol/cli/interpreter.py:762"
+        "src/vuzol/cli/interpreter.py:783"
       ],
       "producers": [],
       "consumers": [],
@@ -1151,7 +1169,7 @@
     {
       "id": "module:vuzol.cli.personal",
       "sources": [
-        "src/vuzol/cli/personal.py:149"
+        "src/vuzol/cli/personal.py:146"
       ],
       "producers": [],
       "consumers": [],
@@ -1373,7 +1391,7 @@
         "src/vuzol/projects/provisioning.py:435",
         "src/vuzol/projects/provisioning.py:452",
         "src/vuzol/telegram/attention.py:162",
-        "src/vuzol/telegram/controls.py:336",
+        "src/vuzol/telegram/controls.py:342",
         "src/vuzol/telegram/delivery.py:225",
         "src/vuzol/telegram/delivery.py:1121",
         "src/vuzol/telegram/delivery.py:2023",
@@ -1386,18 +1404,20 @@
         "src/vuzol/telegram/ingress.py:1091",
         "src/vuzol/telegram/ingress.py:1104",
         "src/vuzol/telegram/ingress.py:1155",
-        "src/vuzol/telegram/ingress.py:1205",
-        "src/vuzol/telegram/ingress.py:1379",
-        "src/vuzol/telegram/ingress.py:1466",
-        "src/vuzol/telegram/ingress.py:1479",
-        "src/vuzol/telegram/limit_stats.py:277",
-        "src/vuzol/telegram/limit_stats.py:293",
-        "src/vuzol/telegram/limit_stats.py:326",
-        "src/vuzol/telegram/model_command.py:332",
-        "src/vuzol/telegram/model_command.py:191",
-        "src/vuzol/telegram/model_command.py:248",
-        "src/vuzol/telegram/model_matrix.py:113",
-        "src/vuzol/telegram/model_matrix.py:241",
+        "src/vuzol/telegram/ingress.py:1204",
+        "src/vuzol/telegram/ingress.py:1378",
+        "src/vuzol/telegram/ingress.py:1465",
+        "src/vuzol/telegram/ingress.py:1478",
+        "src/vuzol/telegram/limit_stats.py:332",
+        "src/vuzol/telegram/limit_stats.py:347",
+        "src/vuzol/telegram/limit_stats.py:383",
+        "src/vuzol/telegram/limit_stats.py:418",
+        "src/vuzol/telegram/model_command.py:336",
+        "src/vuzol/telegram/model_command.py:193",
+        "src/vuzol/telegram/model_command.py:250",
+        "src/vuzol/telegram/model_matrix.py:209",
+        "src/vuzol/telegram/model_matrix.py:368",
+        "src/vuzol/telegram/model_matrix.py:392",
         "src/vuzol/telegram/projections.py:758",
         "src/vuzol/telegram/projections.py:1438",
         "src/vuzol/telegram/projections.py:1484",
@@ -1448,12 +1468,12 @@
         "src/vuzol/discussion/service.py:1200",
         "src/vuzol/leadership/service.py:1730",
         "src/vuzol/leadership/worker.py:1519",
-        "src/vuzol/telegram/controls.py:616",
-        "src/vuzol/telegram/controls.py:728",
-        "src/vuzol/telegram/ingress.py:1363",
-        "src/vuzol/telegram/ingress.py:1371",
-        "src/vuzol/telegram/model_command.py:389",
-        "src/vuzol/telegram/model_command.py:417",
+        "src/vuzol/telegram/controls.py:622",
+        "src/vuzol/telegram/controls.py:734",
+        "src/vuzol/telegram/ingress.py:1362",
+        "src/vuzol/telegram/ingress.py:1370",
+        "src/vuzol/telegram/model_command.py:393",
+        "src/vuzol/telegram/model_command.py:421",
         "src/vuzol/telegram/projections.py:1604",
         "src/vuzol/telegram/projections.py:1615",
         "src/vuzol/telegram/topic_line.py:310",
@@ -1481,7 +1501,7 @@
       "id": "outbox:workflow_control",
       "sources": [],
       "producers": [
-        "src/vuzol/telegram/controls.py:502"
+        "src/vuzol/telegram/controls.py:508"
       ],
       "consumers": [
         "src/vuzol/workflows/controls.py:89"
@@ -1541,7 +1561,7 @@
     {
       "id": "telegram-handler:filters.ALL",
       "sources": [
-        "src/vuzol/telegram/adapter.py:1043"
+        "src/vuzol/telegram/adapter.py:1060"
       ],
       "producers": [],
       "consumers": [],

@@ -29,6 +29,8 @@ from vuzol.telegram.projections import enqueue_project_status_dashboard, telegra
 
 PROJECT_MODEL_PICKER_ROLE = "project_model_picker"
 PROJECT_MODEL_CONFIRM_ROLE = "project_model_confirm"
+# Topics where /model opens the matrix of the whole installation.
+GLOBAL_MODEL_TOPIC_KINDS = frozenset({TopicKind.SYSTEM, TopicKind.TASK_DASHBOARD})
 
 
 class ModelPickerStage(StrEnum):
@@ -312,9 +314,11 @@ class ProjectModelController:
                 update.chat_id, update.message_thread_id
             )
         except RegistryError as error:
-            raise ExecutorPreferenceError("System topic is not mapped") from error
-        if topic.kind is not TopicKind.SYSTEM:
-            raise ExecutorPreferenceError("global models are only available in the System topic")
+            raise ExecutorPreferenceError("topic is not mapped") from error
+        if not topic.enabled or topic.kind not in GLOBAL_MODEL_TOPIC_KINDS:
+            raise ExecutorPreferenceError(
+                "global models are only available in the System or status dashboard topic"
+            )
         await apply_global_matrix(session, runtime=self._runtime, update=update, identity=action_id)
         return ModelCommandOutcome(project_id="", stage=ModelPickerStage.CONNECTION)
 

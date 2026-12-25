@@ -138,7 +138,7 @@ async def test_accept_message_rejects_model_outside_project(
     topic = TopicConfig(
         chat_id=-100,
         message_thread_id=5,
-        kind=TopicKind.TASK_DASHBOARD,
+        kind=TopicKind.APPROVALS,
         accepts_new_tasks=False,
         default_workflow="simple_model_task",
         enabled=True,

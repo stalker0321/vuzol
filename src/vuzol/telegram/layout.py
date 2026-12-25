@@ -208,7 +208,7 @@ def build_help_card(kind: TopicKind) -> str:
             )
         )
     elif kind is TopicKind.SYSTEM:
-        lines.append("<code>/model</code> — модели всех проектов сразу.")
+        lines.append("<code>/model</code> — модели всех проектов и ассистента.")
     elif kind is TopicKind.INBOX:
         lines.extend(
             (
@@ -217,7 +217,13 @@ def build_help_card(kind: TopicKind) -> str:
             )
         )
     elif kind is TopicKind.TASK_DASHBOARD:
-        lines.append("<code>/update</code> — обновить статусы проектов и лимиты.")
+        lines.extend(
+            (
+                "<code>/update</code> — обновить статусы проектов и лимиты.",
+                "<code>/stats</code> — лимиты, результаты и расход.",
+                "<code>/model</code> — модели всех проектов и ассистента.",
+            )
+        )
     elif kind is TopicKind.APPROVALS:
         lines.extend(
             (

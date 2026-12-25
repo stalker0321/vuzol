@@ -48,8 +48,10 @@ from vuzol.interpretation.service import InterpretationPipeline, transcription_k
 from vuzol.leadership.access import ProjectAccess, ProjectApplication, WorkRequest
 from vuzol.leadership.provenance import RequestOrigin
 from vuzol.model_calls.client import RelayedModel
+from vuzol.model_calls.system_role import SystemRoleModel
 from vuzol.monitor.service import MonitorWorker
 from vuzol.observability import configure_logging, get_logger
+from vuzol.providers.catalog import credential_access_policy
 from vuzol.storage import create_engine, create_session_factory, resolve_database_dsn
 from vuzol.storage.migration_preflight import require_migration_head
 from vuzol.telegram.adapter import PythonTelegramClient, resolve_bot_token
@@ -137,7 +139,14 @@ def build_model_chain(
     purpose: str = "inbox",
     web_search: bool = False,
     mcp_servers: dict[str, str] | None = None,
+    system_role: str | None = None,
 ) -> ModelChain:
+    """The first profile's model with its spares.
+
+    With ``system_role``, the owner's ``/model`` choice for that role replaces the first
+    profile; it is read again on every call.
+    """
+
     def build(profile_id: str) -> ChatModel:
         profile = runtime.registries.profiles.get(profile_id)
         if profile.launch_mode is LaunchMode.CLI and factory is not None:
@@ -166,21 +175,34 @@ def build_model_chain(
             ),
         )
 
-    models = [build(profile_id)]
-    for fallback in fallback_profile_ids:
-        try:
-            models.append(build(fallback))
-        except (LookupError, ValueError) as error:  # incl. a missing key file
-            # A spare account without its key yet must not stop the worker.
-            get_logger(__name__).warning(
-                "fallback profile unavailable",
-                extra={
-                    "event": "inbox.fallback_unavailable",
-                    "profile_id": fallback,
-                    "error": type(error).__name__,
-                },
-            )
-    return ModelChain(models)
+    def chain(first: str) -> ModelChain:
+        models = [build(first)]
+        for fallback in fallback_profile_ids:
+            if fallback == first:
+                continue
+            try:
+                models.append(build(fallback))
+            except (LookupError, ValueError) as error:  # incl. a missing key file
+                # A spare account without its key yet must not stop the worker.
+                get_logger(__name__).warning(
+                    "fallback profile unavailable",
+                    extra={
+                        "event": "inbox.fallback_unavailable",
+                        "profile_id": fallback,
+                        "error": type(error).__name__,
+                    },
+                )
+        return ModelChain(models)
+
+    if system_role is None or factory is None:
+        return chain(profile_id)
+    return SystemRoleModel(
+        factory,
+        runtime.registries,
+        role_key=system_role,
+        default_profile_id=profile_id,
+        build=chain,
+    )
 
 
 def _markup(buttons: list[list[list[str]]]) -> InlineKeyboardMarkup | None:
@@ -377,6 +399,7 @@ def build_assistant_worker(
             purpose="assistant_turn",
             web_search=config.native_search,
             mcp_servers=config.mcp_servers,
+            system_role="assistant",
         ),
         projects=projects,
         submit=submit,
@@ -443,6 +466,7 @@ def build_inbox_worker(
         org_ids=config.opencode_org_ids,
         timeout_seconds=config.timeout_seconds,
         factory=factory,
+        system_role="inbox",
     )
     client = PythonTelegramClient(bot)
     interpretation = runtime.settings.interpretation
@@ -529,6 +553,7 @@ def build_monitor_worker(
             timeout_seconds=assistant.timeout_seconds,
             factory=factory,
             purpose="monitor_classification",
+            system_role="monitor",
         ),
         timezone=assistant.timezone,
         send=send,
@@ -602,11 +627,7 @@ async def run() -> None:
     primary_profile = runtime.registries.profiles.get(config.profile_id)
     fallback_ids = config.fallback_profile_ids or primary_profile.fallback_profile_ids
     resolver = ScopedSecretResolver(
-        access_policy={
-            profile.credential_reference: frozenset({f"profile:{profile.id}"})
-            for profile in runtime.registries.profiles.items()
-            if profile.credential_reference is not None
-        },
+        access_policy=credential_access_policy(runtime.registries.profiles.items()),
         secret_file_root=settings.secret_file_root,
     )
 

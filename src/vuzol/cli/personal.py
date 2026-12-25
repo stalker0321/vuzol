@@ -27,6 +27,7 @@ from vuzol.cli.interpreter import (
 from vuzol.config import RuntimeConfiguration, ScopedSecretResolver, get_runtime_configuration
 from vuzol.interpretation.adapters import OpenAICompatibleTranscriber
 from vuzol.observability import configure_logging, get_logger
+from vuzol.providers.catalog import credential_access_policy
 from vuzol.storage import create_engine, create_session_factory, resolve_database_dsn
 from vuzol.storage.migration_preflight import require_migration_head
 from vuzol.telegram.adapter import resolve_bot_token
@@ -99,11 +100,7 @@ async def run() -> None:
     settings = runtime.settings
     configure_logging(service=f"{settings.service_name}-personal", level=settings.log_level)
     resolver = ScopedSecretResolver(
-        access_policy={
-            profile.credential_reference: frozenset({f"profile:{profile.id}"})
-            for profile in runtime.registries.profiles.items()
-            if profile.credential_reference is not None
-        },
+        access_policy=credential_access_policy(runtime.registries.profiles.items()),
         secret_file_root=settings.secret_file_root,
     )
     interpretation = settings.interpretation

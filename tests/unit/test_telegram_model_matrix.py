@@ -35,6 +35,7 @@ def picker(monkeypatch):
         "vuzol.telegram.model_command.enqueue_project_status_dashboard", AsyncMock()
     )
     monkeypatch.setattr("vuzol.telegram.model_command._enqueue_project_topic_refresh", AsyncMock())
+    monkeypatch.setattr("vuzol.telegram.model_matrix.profile_badges", AsyncMock(return_value={}))
     return profile, runtime, row, session
 
 
@@ -141,3 +142,26 @@ async def test_menu_displays_effective_defaults_and_transport_account_labels(pic
     assert profile.id in html and profile.runtime_identity in html
     assert profile.launch_mode.value in html
     assert "по умолчанию:" in html and ">auto<" not in html
+
+
+@pytest.mark.anyio
+async def test_project_buttons_edit_the_pressed_card_and_hide_installation_roles(
+    picker, monkeypatch
+):
+    profile, runtime, _row, session = picker
+    monkeypatch.setattr(
+        "vuzol.telegram.model_matrix.profile_badges",
+        AsyncMock(return_value={profile.id: "⏳ кулдаун"}),
+    )
+    update = control_update(_Update("v3:pm:s:7:lead"), "bot")
+    assert isinstance(update, ControlUpdate)
+    update = update.model_copy(update={"message_id": 77})
+    await ProjectModelController(runtime).apply(session, update, action_id=uuid.uuid4())
+    payload = session.add.call_args.args[0].payload
+    assert payload["message_id"] == 77
+    labels = [label for row in payload["callback_buttons"] for label, _ in row]
+    assert any(label.endswith(" · ⏳ кулдаун") for label in labels)
+    assert "Ассистент" not in payload["html"] and "Инбокс" not in payload["html"]
+    foreign = update.model_copy(update={"preference_slot": "assistant"})
+    with pytest.raises(ExecutorPreferenceError):
+        await ProjectModelController(runtime).apply(session, foreign, action_id=uuid.uuid4())

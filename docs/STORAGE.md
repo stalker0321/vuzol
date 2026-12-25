@@ -27,7 +27,7 @@ The committed credentials are local-development defaults only. Production suppli
 
 Alembic owns the schema; `alembic/versions` is the authority and `vuzol.storage.models`
 plus the subsystem `persistence` modules hold the mappings. As of December 2026 there are
-71 application tables, by owner:
+75 application tables, by owner:
 
 - workflow core: `tasks`, `runs`, `steps`, `events`, `task_spec_revisions`, `work_attempts`,
   `effects`, `input_bindings`;
@@ -52,8 +52,8 @@ plus the subsystem `persistence` modules hold the mappings. As of December 2026 
   `clarification_decisions`, `validation_results`, `review_outcome_history`;
 - execution and projects: `worktrees`, `supervised_processes`, `nodes`,
   `project_provisioning`, `project_environment_revisions`, `project_dependency_sources`,
-  `project_naming_requests`, `project_executor_preferences`, `capability_installations`,
-  `capability_run_pins`, `secret_ingress_requests`.
+  `project_naming_requests`, `project_executor_preferences`, `system_role_model_overrides`,
+  `capability_installations`, `capability_run_pins`, `secret_ingress_requests`.
 
 Stable searchable concepts are columns; provider-neutral envelopes use JSONB. All timestamps are
 timezone-aware. Telegram IDs use signed `BIGINT`. Foreign keys use `RESTRICT` (a few use no

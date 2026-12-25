@@ -268,6 +268,21 @@ for the goal's owner and the first press decides. If another run of the project 
 proposal stays and can be approved later. Afterwards the card shows the estimated spend and
 the stop button. See [External compute](CODING_RUNTIME.md#external-compute).
 
+### Statistics card (`/stats`)
+
+`/stats` works in the task dashboard topic. It removes the command message and posts one card
+with three tabs; switching a tab or pressing `🔄 Обновить` edits that card, and `❌` deletes it.
+
+- `📊 Лимиты`: subscription windows of the connected CLI accounts.
+- `🎯 Эффективность`: goals and tasks created in the last 7 and 30 days by state, what holds
+  goals now, why tasks failed (the last run counts), and the five busiest projects.
+- `⚡ Кэш и расход`: model calls of the last 7 days: input and output tokens, cache hits, errors,
+  and cost, overall, by role and by profile. A cost without a provider receipt is shown apart
+  as an estimate, and its reserved tokens are left out.
+
+Providers report cached input differently. `vuzol.providers.token_usage` adds it to the input
+for Claude, pi, Grok and Agy, and treats it as part of the input for all others.
+
 ### Project model assignments (`/model`)
 
 In a project topic, `/model` opens the durable project role matrix. Choose a role, then
@@ -287,6 +302,17 @@ and in-flight turns preserve their frozen assignment. Explicit selections never 
 fall back to another profile; a disabled/changed/unavailable selection blocks visibly.
 The coding executor slot does not change research/API executor steps. Interpretation,
 transcription, and synthesis retain their existing configuration paths.
+
+In the System and task dashboard topics, `/model` opens the matrix for all projects. It also
+sets the models of the assistant, inbox and monitor, which have no project; these choices live
+in `system_role_model_overrides` and apply from the next turn or run, without a restart. The
+assistant choice covers its main model, not research or mail. Inbox offers API profiles only,
+because it reads photos. If the chosen profile cannot be used in that process, the configured
+default answers and a warning is logged. `❌` deletes the card.
+
+Profile buttons show the weekly quota left (`· 72%`), an active cooldown (`· ⏳ кулдаун`) or an
+empty quota (`· 0%`). Without recent quota data there is no badge. Pressing a button edits the
+open card.
 
 Every callback uses the existing owner/project authorization, durable deduplication, and
 preference revision check. Old buttons ask for a fresh `/model` menu. Selecting a model does

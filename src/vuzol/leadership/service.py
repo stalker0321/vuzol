@@ -160,7 +160,9 @@ class LeadershipCommandService:
         repository_paths: Mapping[str, Path] | None = None,
         nodes: Sequence[ExecutionNode] = (),
         compute: ComputeSettings | None = None,
+        auto_start_plans: bool = False,
     ) -> None:
+        self._auto_start_plans = auto_start_plans
         self._factory = session_factory
         self._enabled = enabled
         self._branch_prefix = branch_prefix
@@ -637,8 +639,7 @@ class LeadershipCommandService:
             return await _resume_satisfied_wait(ctx, package)
         goal.lease_owner = None
         goal.lease_until = None
-        from vuzol.leadership.batches import revision_needs_owner
-        from vuzol.leadership.persistence import has_owner_mandate
+        from vuzol.leadership.batches import plan_needs_owner
         from vuzol.storage.models import PlanRevision
 
         revision = (
@@ -646,14 +647,7 @@ class LeadershipCommandService:
             if package.status is WorkPackageStatus.DRAFT and package.head_revision_id
             else None
         )
-        if revision is not None and (
-            not has_owner_mandate(goal)
-            or await revision_needs_owner(
-                session,
-                revision,
-                auto_approve_plan=bool(goal.constraints.get("auto_approve_plan")),
-            )
-        ):
+        if revision is not None and await plan_needs_owner(session, goal, revision):
             # Waiting on a draft only the owner can approve is a plan approval,
             # whatever the lead called it; the card and attention depend on it.
             goal.wakeup_condition = {"kind": "plan_approval", "revision_id": str(revision.id)}
@@ -674,6 +668,7 @@ class LeadershipCommandService:
                 goal,
                 claim,
                 repository=self._repository_paths.get(goal.project_id),
+                auto_start=self._auto_start_plans,
             )
         else:
             result = await queue_request(session, goal, ctx.command)
@@ -1613,6 +1608,13 @@ async def task_stop_text(session: AsyncSession, task_id: uuid.UUID) -> str | Non
     return None if step is None else step_stop_text(step)
 
 
+def _quoted_title(task: Task) -> str:
+    from vuzol.leadership.text import short_owner_text
+
+    title = short_owner_text(task.task_draft.get("task_summary") or task.original_text, 90)
+    return f" «{title}»" if title else ""
+
+
 async def _stopped_item_question(session: AsyncSession, goal: ManagedGoal) -> str | None:
     """Say which item stopped, why, and which button continues it."""
     from vuzol.leadership.text import short_owner_text
@@ -1655,8 +1657,8 @@ async def _stopped_item_question(session: AsyncSession, goal: ManagedGoal) -> st
     name = "пункт"
     if ordinal is not None:
         name = f"Пункт {ordinal} из {len(items)}" if items else f"Пункт {ordinal}"
-    if item is not None and item.get("goal"):
-        name += f" «{short_owner_text(item['goal'], 90)}»"
+    if item is not None and (item.get("summary") or item.get("goal")):
+        name += f" «{short_owner_text(item.get('summary') or item['goal'], 90)}»"
     why = "не завершился" if step is None else step_stop_text(step)
     if await package_retry_available(session, package):
         action = (
@@ -1743,8 +1745,8 @@ async def request_owner_recovery(
         question = stopped
     elif blocking_task is not None:
         question = (
-            "Новую задачу не запустить: в проекте не закрыта другая задача "
-            f"{str(blocking_task.id)[:8]} ({blocking_task.status.value}). "
+            "Новую задачу не запустить: в проекте не закрыта другая задача"
+            f"{_quoted_title(blocking_task)}. "
             "Закрой её, потом напиши «продолжай»."
         )
     elif reason == "continuation_without_progress":
@@ -1782,6 +1784,25 @@ async def request_owner_recovery(
     await _enqueue_owner_question(session, goal, question, goal.version)
 
 
+async def planning_queued(session: AsyncSession, goal: ManagedGoal) -> bool:
+    """A plan was just asked for. A leased request is being answered in this transaction."""
+    from vuzol.storage.models import TransactionalOutbox
+    from vuzol.storage.types import DeliveryStatus
+
+    return bool(
+        await session.scalar(
+            select(TransactionalOutbox.id)
+            .where(
+                TransactionalOutbox.destination == "project_lead",
+                TransactionalOutbox.linked_entity_id == goal.id,
+                TransactionalOutbox.payload["wakeup_kind"].as_string() == "plan_requested",
+                TransactionalOutbox.status == DeliveryStatus.PENDING,
+            )
+            .limit(1)
+        )
+    )
+
+
 async def _goal_projection(session: AsyncSession, goal: ManagedGoal) -> dict[str, Any]:
     from vuzol.leadership.card import open_question, owner_answer_text
     from vuzol.leadership.execution_view import execution_snapshot
@@ -1802,9 +1823,11 @@ async def _goal_projection(session: AsyncSession, goal: ManagedGoal) -> dict[str
     else:
         result = "доказательств нет"
     package_line = None if package is None else f"{package.status.value} {str(package.id)[:8]}"
-    from vuzol.storage.models import MaterializationLink, PlanRevisionItem, Task
+    from vuzol.storage.models import PlanRevisionItem
+    from vuzol.telegram.work_package_projections import item_statuses
 
     progress: list[dict[str, Any]] = []
+    revision_body: Mapping[str, Any] = {}
     if package is not None:
         from vuzol.storage.models import PlanRevision
 
@@ -1813,26 +1836,21 @@ async def _goal_projection(session: AsyncSession, goal: ManagedGoal) -> dict[str
             if package.head_revision_id
             else None
         )
+        revision_body = {} if revision is None else revision.immutable_body
         raw_by_ordinal = {
             int(item["ordinal"]): item
-            for item in ([] if revision is None else revision.immutable_body.get("items", []))
+            for item in revision_body.get("items", [])
             if isinstance(item, dict) and isinstance(item.get("ordinal"), int)
         }
         rows = await session.execute(
-            select(PlanRevisionItem.summary, Task.status, PlanRevisionItem.ordinal)
-            .outerjoin(
-                MaterializationLink,
-                (
-                    (MaterializationLink.plan_revision_id == PlanRevisionItem.plan_revision_id)
-                    & (MaterializationLink.ordinal == PlanRevisionItem.ordinal)
-                ),
-            )
-            .outerjoin(Task, Task.id == MaterializationLink.task_id)
+            select(PlanRevisionItem.summary, PlanRevisionItem.item_id, PlanRevisionItem.ordinal)
             .where(PlanRevisionItem.plan_revision_id == package.head_revision_id)
             .order_by(PlanRevisionItem.ordinal)
         )
         progress.clear()
-        for summary, status, ordinal in rows:
+        statuses = await item_statuses(session, package.id)
+        for summary, item_id, ordinal in rows:
+            status = statuses.get(item_id)
             raw_item = raw_by_ordinal.get(ordinal, {})
             entry: dict[str, Any] = {
                 "summary": summary,
@@ -1850,6 +1868,8 @@ async def _goal_projection(session: AsyncSession, goal: ManagedGoal) -> dict[str
                     entry[key] = raw_item[key]
             progress.append(entry)
     exec_defaults = goal.constraints.get("execution_defaults")
+    from vuzol.leadership.evidence import goal_outputs
+
     return {
         "request": current_request(goal),
         "scope": goal.scope_text,
@@ -1860,6 +1880,9 @@ async def _goal_projection(session: AsyncSession, goal: ManagedGoal) -> dict[str
         "current_package_status": None if package is None else package.status.value,
         "execution": await execution_snapshot(session, goal.current_package_id),
         "progress": progress,
+        "check": _final_check(goal, revision_body),
+        "planning": await planning_queued(session, goal),
+        "outputs": await goal_outputs(session, goal.id) if goal.lifecycle == "completed" else None,
         "result_commit": None if package is None else package.integration_head_commit,
         "completion_confirmed": assessment.satisfied,
         "next_operation": _next_operation(goal, package, question),
@@ -1875,6 +1898,22 @@ async def _goal_projection(session: AsyncSession, goal: ManagedGoal) -> dict[str
         "missing": list(assessment.missing),
         **({"execution_defaults": exec_defaults} if isinstance(exec_defaults, dict) else {}),
     }
+
+
+def _final_check(goal: ManagedGoal, body: Mapping[str, Any]) -> str | None:
+    """What the closing review looks at: the goal's own criterion, else the plan's last one."""
+    stated = [
+        str(item["description"])
+        for item in goal.criteria
+        if item.get("id") != "requested-outcome" and item.get("description")
+    ]
+    if stated:
+        return stated[0]
+    for item in reversed(body.get("items") or []):
+        criteria = item.get("completion_criteria") or []
+        if criteria:
+            return str(criteria[0])
+    return None
 
 
 def _next_operation(goal: ManagedGoal, package: WorkPackage | None, question: str | None) -> str:

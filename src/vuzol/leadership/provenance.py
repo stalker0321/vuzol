@@ -20,13 +20,13 @@ class RequestOrigin(BaseModel):
     request_id: str | None = Field(default=None, max_length=200)
 
 
-def literal_block(value: str) -> str:
-    # Request text cannot escape its code block and impersonate a system heading.
+def _quoted(value: str) -> str:
+    """Literal request text as one quote: no line of it can pose as a system heading."""
+    from vuzol.leadership.card import literal_markdown
+
     for pattern in BUILTIN_SECRET_PATTERNS:
         value = re.sub(pattern, "[REDACTED]", value)
-    longest = max((len(s) for s in re.findall(r"`+", value)), default=0)
-    fence = "`" * max(3, longest + 1)
-    return f"{fence}\n{value}\n{fence}"
+    return "\n".join(f"> {literal_markdown(line.strip())}" for line in value.splitlines())
 
 
 async def record_incoming_request(
@@ -63,6 +63,11 @@ async def record_incoming_request(
     criteria = "\n".join(
         f"{i}. {item.get('description', '')}" for i, item in enumerate(goal.criteria, 1)
     )
+    # The whole text is there, folded by Telegram when long.
+    details = [goal.original_request]
+    if goal.scope_text.strip() != goal.original_request.strip():
+        details.append(f"Область работы: {goal.scope_text}")
+    details.append(f"Критерии готовности:\n{criteria}")
     text = (
         (
             "📥 **ВОССТАНОВЛЕННОЕ ПОРУЧЕНИЕ**\n\n"
@@ -71,17 +76,7 @@ async def record_incoming_request(
             else "📥 **НОВОЕ ПОРУЧЕНИЕ**\n\n"
         )
         + f"**Источник:** {origin.display_name}\n"
-        f"**Канал:** {origin.channel}\n"
-        f"**Владелец:** `{goal.owner_user_id}`\n"
-        f"**Проект:** `{goal.project_id}`\n"
-        f"**Goal:** `{goal.id}`\n"
-        + (f"**Request:** `{origin.request_id}`\n" if origin.request_id else "")
-        + "\n**Что поступило в Вузол:**\n"
-        + literal_block(goal.original_request)
-        + "\n\n**Область работы и ограничения:**\n"
-        + literal_block(goal.scope_text)
-        + "\n\n**Критерии готовности:**\n"
-        + literal_block(criteria)
+        f"**Канал:** {origin.channel}\n\n" + _quoted("\n\n".join(details))
     )
     await enqueue_chat_notice(
         session,

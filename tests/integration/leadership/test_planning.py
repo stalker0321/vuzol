@@ -106,6 +106,12 @@ async def setup(factory, tmp_path, monkeypatch, transport, *, budget=False, fall
         )
     ).status == "applied"
     settings = _settings(monkeypatch, lead.id)
+    # These tests are about planning and the owner's approval of its result.
+    settings = settings.model_copy(
+        update={
+            "project_lead": settings.project_lead.model_copy(update={"auto_start_plans": False})
+        }
+    )
     if budget:
         settings = settings.model_copy(
             update={"limits": settings.limits.model_copy(update={"daily_cost_units": 0})}
@@ -146,7 +152,7 @@ async def test_planner_assignment_commit_reads_and_owner_approval(
         assert len(transport.requests) == 1
         request = transport.requests[0]
         assert request.role is ProviderRole.PLANNER
-        assert request.prompt_revision == "project-planner.v11"
+        assert request.prompt_revision == "project-planner.v12"
         assert "/data/outputs" in request.original_input
         assert "no open internet access" in request.original_input
         assert "requirements.txt" in request.original_input
@@ -471,7 +477,7 @@ async def test_strong_planner_receives_both_complete_notebooks(postgres_dsn, tmp
         assert result.status == "applied"
         assert await worker.process_one()
         request = transport.requests[0]
-        assert request.prompt_revision == "project-planner.v11"
+        assert request.prompt_revision == "project-planner.v12"
         notes = [*request.task_draft["project_notebook"], *request.task_draft["global_notebook"]]
         assert [(note["id"], note["text"]) for note in notes] == [
             (str(note_id), text) for note_id, text in expected

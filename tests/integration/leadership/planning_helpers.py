@@ -56,7 +56,8 @@ async def pin_planner(factory):
         }
 
 
-async def run_planner(factory, plan=None):
+async def run_planner(factory, plan=None, *, auto_start=False):
+    """``auto_start`` is off by default: most lifecycle tests drive the owner's approval."""
     from tests.integration.leadership.test_lead_surface import _Transport
     from tests.integration.leadership.test_managed_goal_flow import PROJECT, TEST_REPOSITORY_ROOT
 
@@ -83,7 +84,10 @@ async def run_planner(factory, plan=None):
     await pin_planner(factory)
     worker = build_project_lead_worker(
         factory,
-        settings=Settings(environment="test", project_lead=ProjectLeadSettings(enabled=True)),
+        settings=Settings(
+            environment="test",
+            project_lead=ProjectLeadSettings(enabled=True, auto_start_plans=auto_start),
+        ),
         profiles=ProfileRegistry((planner_profile(),)),
         owner="fixture-planner",
         planner_adapter=_Transport({"plan": plan or fixture_plan()}),

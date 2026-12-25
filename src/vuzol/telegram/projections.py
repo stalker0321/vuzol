@@ -10,11 +10,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
-from sqlalchemy import case, func, select
+from sqlalchemy import ColumnElement, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.config.models import ProviderProfileConfig
 from vuzol.execution.identity import step_execution_identity
+from vuzol.leadership.persistence import ManagedGoal
 from vuzol.projects.executor_preference import format_preference_label, load_preference
 from vuzol.providers.subscription_limits import (
     SubscriptionLimitSnapshot,
@@ -32,6 +33,7 @@ from vuzol.storage.models import (
     Step,
     Task,
     TelegramIntakeMessage,
+    TelegramMessageLink,
     TopicMapping,
     TransactionalOutbox,
     UsageRecord,
@@ -42,6 +44,7 @@ from vuzol.storage.types import (
     USER_REPORTABLE_TASK_STATUSES,
     USER_TERMINAL_TASK_STATUSES,
     ApprovalStatus,
+    DeliveryStatus,
     RunStatus,
     StepStatus,
     TaskStatus,
@@ -1510,6 +1513,60 @@ async def enqueue_chat_notice(
     await session.flush()
 
 
+async def retire_goal_status(session: AsyncSession, goal: ManagedGoal) -> None:
+    """Drop the goal's live card, so the next status goes out as a new message below."""
+    await _retire_messages(
+        session,
+        (
+            TelegramMessageLink.chat_id == goal.source_chat_id,
+            TelegramMessageLink.message_thread_id == goal.source_thread_id,
+            TelegramMessageLink.message_role == f"ls:{goal.id.hex}",
+        ),
+        entity=("managed_goal", goal.id),
+        key="lead:retire",
+    )
+
+
+async def retire_plan_cards(session: AsyncSession, package_id: uuid.UUID) -> None:
+    """One current plan card per package: older cards go away with their buttons."""
+    await _retire_messages(
+        session,
+        (
+            TelegramMessageLink.work_package_id == package_id,
+            TelegramMessageLink.message_role == "work_package_plan",
+        ),
+        entity=("work_package", package_id),
+        key="wp:retire",
+    )
+
+
+async def _retire_messages(
+    session: AsyncSession,
+    conditions: tuple[ColumnElement[bool], ...],
+    *,
+    entity: tuple[str, uuid.UUID],
+    key: str,
+) -> None:
+    for link in await session.scalars(select(TelegramMessageLink).where(*conditions)):
+        session.add(
+            TransactionalOutbox(
+                destination="telegram",
+                operation_type="delete_message",
+                linked_entity_type=entity[0],
+                linked_entity_id=entity[1],
+                idempotency_key=f"{key}:{link.chat_id}:{link.message_id}",
+                payload={
+                    "role": "user_command_delete",
+                    "chat_id": link.chat_id,
+                    "message_thread_id": link.message_thread_id,
+                    "message_id": link.message_id,
+                },
+                status=DeliveryStatus.PENDING,
+            )
+        )
+        await session.delete(link)
+
+
 async def enqueue_task_control_snapshot(
     session: AsyncSession,
     *,
@@ -1773,11 +1830,11 @@ async def build_status_card(
     # A lead task is one step of the owner's goal: show the step, not the machinery
     # (live pilot 2026-10-24: ids, accounts, tokens and delivery states were noise).
     lead_task = package is not None and package.managed_goal_id is not None
-    item_goal = None
+    item_summary = None
     if lead_task and revision is not None and materialization is not None:
-        item_goal = next(
+        item_summary = next(
             (
-                item.get("goal")
+                item.get("summary")
                 for item in revision.immutable_body.get("items", [])
                 if item.get("ordinal") == materialization.ordinal
             ),
@@ -1790,8 +1847,8 @@ async def build_status_card(
             else "Шаг плана"
         )
         lines = [f"<b>{heading}</b>"]
-        if isinstance(item_goal, str) and item_goal.strip():
-            lines.append(telegram_html(item_goal.strip()))
+        if isinstance(item_summary, str) and item_summary.strip():
+            lines.append(telegram_html(item_summary.strip()))
         else:
             lines.append(telegram_html(task_sense_sentence(task)))
     else:
@@ -1892,10 +1949,12 @@ async def build_status_card(
         agent_checks = tuple(
             check for check in agent_checks if check.get("status") not in {"not_run", "unavailable"}
         )
-        if agent_checks:
+        if agent_checks and not lead_task:
             lines.extend(("", "<b>Проверки агента (не доверенные)</b>"))
             lines.extend(_agent_check_html(check) for check in agent_checks)
-        if gates:
+        if gates and lead_task:
+            lines.append(f"Проверок пройдено: {len(gates)}.")
+        elif gates:
             lines.extend(("", "<b>Проверки Vuzol (доверенные)</b>"))
             lines.extend(f"✅ {telegram_html(gate)}" for gate in gates)
     elif (

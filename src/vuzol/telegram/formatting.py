@@ -13,6 +13,7 @@ from markdown_it.token import Token
 
 _MARKDOWN = MarkdownIt("commonmark")
 _RICH_MARKDOWN = MarkdownIt("commonmark").enable(["table", "strikethrough"])
+_FOLDED_QUOTE_CHARS = 400
 _RICH_BLOCK_TAGS = frozenset(
     {
         "p",
@@ -195,6 +196,7 @@ def telegram_markdown_html(markdown: str) -> str:
 
     output: list[str] = []
     lists: list[list[object]] = []
+    quotes: list[int] = []
     for token in _MARKDOWN.parse(markdown):
         kind = token.type
         if kind == "inline":
@@ -223,8 +225,13 @@ def telegram_markdown_html(markdown: str) -> str:
         elif kind == "list_item_close":
             output.append("\n")
         elif kind == "blockquote_open":
+            quotes.append(len(output))
             output.append("<blockquote>")
         elif kind == "blockquote_close":
+            opened = quotes.pop()
+            # A long quote is detail: Telegram shows its first lines and unfolds it on a tap.
+            if sum(map(len, output[opened + 1 :])) > _FOLDED_QUOTE_CHARS:
+                output[opened] = "<blockquote expandable>"
             output.append("</blockquote>\n")
         elif kind in {"fence", "code_block"}:
             language = token.info.strip().split(maxsplit=1)[0] if token.info.strip() else ""

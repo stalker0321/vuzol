@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from vuzol.discussion.sequencer import WorkPackageSequencer
 from vuzol.discussion.service import WorkPackageService
 from vuzol.execution.git import GitError, LocalGit
 from vuzol.leadership.actor import Actor
+from vuzol.leadership.auto_start import is_cleared, judge_start, mandate_is_policy
 from vuzol.leadership.commands import CommandStatus, LeadCommand
 from vuzol.leadership.evidence import evidence_token, package_has_unknown_effects
 from vuzol.leadership.limits import check_batch_limits
@@ -24,6 +26,7 @@ from vuzol.storage.types import (
     WorkPackageStatus,
 )
 from vuzol.storage.unit_of_work import UnitOfWork
+from vuzol.telegram.projections import retire_goal_status, retire_plan_cards
 
 
 async def propose_plan(
@@ -35,7 +38,14 @@ async def propose_plan(
     expected_source_commit: str | None = None,
     planner_profile: str | None = None,
     prompt_version: str | None = None,
+    auto_start: bool = False,
+    corrections: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Store the plan as a draft and decide who starts it.
+
+    With ``auto_start`` a plan of ordinary project work starts without the owner's button;
+    ``corrections`` is the owner message behind a replan.
+    """
     assert uow.session is not None
     current = (
         await uow.session.get(WorkPackage, goal.current_package_id)
@@ -91,12 +101,13 @@ async def propose_plan(
         goal.current_package_id = result.package_id
     revision = await uow.session.get(PlanRevision, result.revision_id)
     assert revision is not None
-    approval_required = not has_owner_mandate(goal) or await revision_needs_owner(
-        uow.session,
-        revision,
-        auto_approve_plan=bool(goal.constraints.get("auto_approve_plan")),
-    )
-    if approval_required and goal.lifecycle != "paused":
+    started = auto_start and await judge_start(uow.session, goal, revision, corrections=corrections)
+    approval_required = await plan_needs_owner(uow.session, goal, revision)
+    if started:
+        goal.lifecycle = "active"
+        goal.waiting_reason = None
+        goal.wakeup_condition = None
+    elif approval_required and goal.lifecycle != "paused":
         goal.lifecycle = "waiting"
         goal.waiting_reason = "plan_approval"
         goal.wakeup_condition = {"kind": "plan_approval", "revision_id": str(revision.id)}
@@ -108,10 +119,15 @@ async def propose_plan(
         "legacy_plan_revision_v1": {"status": "superseded"},
         **goal.constraints,
     }
-    # A new revision changes the decision card; an edit far up the topic goes unseen.
-    await service._enqueue_plan_projection(
-        result.package_id, result.status_generation, "proposal", repost=True
-    )
+    if started:
+        # The goal's live card, sent anew, says what is being done; there is no plan to approve.
+        await retire_goal_status(uow.session, goal)
+        await retire_plan_cards(uow.session, result.package_id)
+    else:
+        # A new revision changes the decision card; an edit far up the topic goes unseen.
+        await service._enqueue_plan_projection(
+            result.package_id, result.status_generation, "proposal", repost=True
+        )
     return {
         "package_id": str(result.package_id),
         "revision_id": str(result.revision_id),
@@ -120,6 +136,7 @@ async def propose_plan(
         "title": plan.title,
         "items": len(plan.items),
         "owner_approval_required": approval_required,
+        **({"started_without_approval": True} if started else {}),
     }
 
 
@@ -233,6 +250,22 @@ async def revision_needs_owner(
     )
 
 
+async def plan_needs_owner(
+    session: AsyncSession, goal: ManagedGoal, revision: PlanRevision
+) -> bool:
+    """The one answer to "does this plan wait for the owner", for every caller."""
+    if not has_owner_mandate(goal):
+        return True
+    if is_cleared(goal, revision.id):
+        return False
+    if mandate_is_policy(goal):
+        # The policy vouched for one revision; the owner has not approved anything yet.
+        return True
+    return await revision_needs_owner(
+        session, revision, auto_approve_plan=bool(goal.constraints.get("auto_approve_plan"))
+    )
+
+
 async def execute_batch(
     uow: UnitOfWork,
     *,
@@ -276,10 +309,8 @@ async def execute_batch(
     else:
         if package.status not in {WorkPackageStatus.DRAFT, WorkPackageStatus.APPROVED}:
             raise DomainError("package_still_live")
-        if package.status is WorkPackageStatus.DRAFT and await revision_needs_owner(
-            uow.session,
-            revision,
-            auto_approve_plan=bool(goal.constraints.get("auto_approve_plan")),
+        if package.status is WorkPackageStatus.DRAFT and await plan_needs_owner(
+            uow.session, goal, revision
         ):
             goal.lifecycle = "waiting"
             goal.waiting_reason = "plan_approval"

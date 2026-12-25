@@ -28,6 +28,7 @@ from vuzol.discussion.service import WorkPackageService
 from vuzol.leadership.legacy_plans import convert_legacy_plan
 from vuzol.leadership.model import LeadCommandDraft, LeadDecision
 from vuzol.leadership.persistence import ManagedGoal
+from vuzol.leadership.service import _goal_projection
 from vuzol.leadership.tasks import task_context
 from vuzol.storage.models import (
     MaterializationLink,
@@ -265,6 +266,10 @@ async def test_future_revision_keeps_materialized_contracts_and_accumulated_base
             assert package.integration_head_commit == "b" * 40
             assert package.integration_base_commit == "a" * 40
             assert (await session.get(Task, original_task_id)).status is TaskStatus.COMPLETED
+            # The owner's card counts the step finished under the earlier revision.
+            goal = await session.get(ManagedGoal, goal_id)
+            progress = (await _goal_projection(session, goal))["progress"]
+            assert progress[0]["status"] == "completed"
             assert await session.scalar(select(func.count()).select_from(Task)) == 3
 
 

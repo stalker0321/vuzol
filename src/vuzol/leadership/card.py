@@ -9,10 +9,13 @@ from datetime import UTC, datetime
 from string import punctuation
 from typing import cast
 
-from vuzol.leadership.text import owner_text, short_owner_text
+from vuzol.leadership.text import owner_sentence, owner_text, short_owner_text
 from vuzol.leadership.work_kind import LABELS, parse_work_kind
 from vuzol.storage.types import WorkKind
 
+_DONE_LINES = 3
+# Behind the current step: done, or skipped at the owner's word.
+_SETTLED = frozenset({"completed", "cancelled"})
 _ESCAPES = str.maketrans({character: "\\" + character for character in punctuation})
 _REASONS = {
     "owner": "Нужно твоё решение, чтобы продолжить.",
@@ -187,26 +190,27 @@ def render_goal_card(view: Mapping[str, object]) -> str:
     elif lifecycle == "completed" and isinstance(view.get("owner_acceptance"), dict):
         accepted = cast(Mapping[str, object], view["owner_acceptance"])
         heading = "✅ **ПРИНЯТО · Руководитель**"
-        now = (
-            f"Результат влит в {literal_markdown(accepted.get('branch', 'main'))}"
-            f" (коммит {literal_markdown(str(accepted.get('commit', ''))[:12])})."
-        )
+        now = f"Результат влит в {literal_markdown(accepted.get('branch', 'main'))}."
         action = "Можно дать новое поручение."
     elif lifecycle == "completed":
         confirmed = view.get("completion_confirmed") is True
         heading = (
             "✅ **ГОТОВО · Руководитель**" if confirmed else "🟡 **НУЖНА ПРОВЕРКА · Руководитель**"
         )
+        covered = view.get("covered")
+        checked = len(covered) if isinstance(covered, list) else 0
         now = (
-            "Независимая проверка подтвердила результат. Работа лежит на ветке цели."
+            "🔍 Независимая проверка подтвердила результат."
+            + (f" Условий проверено: {checked}." if checked else "")
             if confirmed
             else "Готовность результата пока не подтверждена."
         )
-        action = (
-            "Прими результат, чтобы влить его в main, или нажми «Доработать»."
-            if confirmed
-            else "Нужно проверить результат."
-        )
+        # The buttons under the finished card already name the owner's choice.
+        action = "" if confirmed else "Нужно проверить результат."
+    elif lifecycle == "draft" and view.get("planning"):
+        heading = "⏳ **ГОТОВЛЮ РАБОТУ · Руководитель**"
+        now = "Изучаю проект и решаю, как лучше сделать."
+        action = ""
     elif lifecycle == "draft":
         heading = "💬 **ОБСУЖДЕНИЕ · Руководитель**"
         now = "Обсуждаем запрос и уточняем следующий шаг."
@@ -251,14 +255,8 @@ def render_goal_card(view: Mapping[str, object]) -> str:
         action = "Нужно уточнить следующий шаг."
     else:
         heading = "⏳ **В РАБОТЕ · Руководитель**"
-        now = (
-            "Выполняю задачи по плану."
-            if view.get("current_package_status") == "running"
-            else "Проверяю результат и выбираю следующий шаг."
-            if view.get("current_package_status") in {"completed", "failed", "blocked", "stopped"}
-            else "Готовлю план работы."
-        )
-        action = "Сейчас от тебя ничего не требуется."
+        now = _work_line(view)
+        action = _check_line(view)
     # The planner's title names the goal; the owner's raw message is a stream of thought
     # (live pilot 2026-10-25). Before a plan exists the request is all there is.
     title = view.get("package_title")
@@ -267,21 +265,93 @@ def render_goal_card(view: Mapping[str, object]) -> str:
         if isinstance(title, str) and title.strip()
         else _preview(view.get("request")) or "Текущая цель"
     )
-    parts = [heading, subject, now]
+    if lifecycle == "completed":
+        lines = [subject, *_done_lines(view), *_figures_line(view.get("outputs")), now, action]
+    else:
+        lines = [subject, now, action]
+    return heading + "\n\n" + "\n".join(line for line in lines if line)
+
+
+def _work_line(view: Mapping[str, object]) -> str:
+    """The one thing happening now, not the plan."""
+    if view.get("planning"):
+        return "Решаю, как лучше сделать."
+    status = view.get("current_package_status")
+    if status in {"completed", "failed", "blocked", "stopped"}:
+        return "Проверяю результат и выбираю следующий шаг."
+    if status is None:
+        return "Готовлю план работы."
+    items = _progress(view)
+    if status != "running" or len(items) < 2:
+        return "Начинаю работу." if status != "running" else "Работаю."
+    position = next(
+        (n for n, item in enumerate(items, 1) if item.get("status") not in _SETTLED), len(items)
+    )
+    return f"Шаг {position} из {len(items)}: {_preview(items[position - 1].get('summary'), 120)}"
+
+
+def _check_line(view: Mapping[str, object]) -> str:
+    """How the result will be judged, in one sentence."""
+    check = owner_sentence(view.get("check"), 160)
+    return f"🔍 В конце отдельная проверка: {literal_markdown(check)}" if check else ""
+
+
+def _progress(view: Mapping[str, object]) -> list[Mapping[str, object]]:
     progress = view.get("progress")
-    if lifecycle == "completed" and isinstance(progress, list):
-        done = [item for item in progress if item.get("status") == "completed"][:6]
-        if done:
-            parts.append(
-                "Сделано:\n"
-                + "\n".join(
-                    "• " + _kind_prefix(item) + _preview(item.get("goal") or item["summary"], 160)
-                    for item in done
-                )
-            )
-    if action:
-        parts.append(action)
-    return "\n\n".join(parts)
+    return [item for item in progress if isinstance(item, Mapping)] if progress else []  # type: ignore[attr-defined]
+
+
+def _done_lines(view: Mapping[str, object]) -> list[str]:
+    """At most three lines on what was done; the rest is a count."""
+    done = [item for item in _progress(view) if item.get("status") == "completed"]
+    texts = [
+        _kind_prefix(item) + _preview(item.get("summary") or item.get("goal"), 140) for item in done
+    ]
+    if len(texts) == 1 and texts[0] == _preview(view.get("package_title"), 140):
+        return []
+    shown = texts if len(texts) <= _DONE_LINES else texts[: _DONE_LINES - 1]
+    lines = [f"• {text}" for text in shown]
+    if len(texts) > len(shown):
+        lines.append(f"• и ещё {len(texts) - len(shown)}")
+    return lines
+
+
+def _figures_line(outputs: object) -> list[str]:
+    """Key numbers of delivered data, from the system's own records."""
+    files: dict[str, int] = {}
+    processed = 0
+    for entry in outputs if isinstance(outputs, list) else []:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("source") == "detached_run":
+            processed += _count(entry.get("done"))
+        listed = entry.get("files")
+        for file in listed if isinstance(listed, list) else []:
+            if isinstance(file, Mapping) and file.get("change") != "removed":
+                files.setdefault(str(file.get("path")), _rows(file))
+    parts = []
+    if files:
+        parts.append(f"файлов с данными — {_thousands(len(files))}")
+    if rows := sum(files.values()):
+        parts.append(f"строк — {_thousands(rows)}")
+    if processed:
+        parts.append(f"обработано — {_thousands(processed)}")
+    return ["📊 В цифрах: " + ", ".join(parts) + "."] if parts else []
+
+
+def _rows(file: Mapping[str, object]) -> int:
+    tables = file.get("sqlite_rows")
+    if isinstance(tables, Mapping):
+        return sum(_count(value) for value in tables.values())
+    return _count(file.get("lines"))
+
+
+def _count(value: object) -> int:
+    return value if isinstance(value, int) and value > 0 else 0
+
+
+def _thousands(value: int) -> str:
+    return f"{value:,}".replace(",", " ")
 
 
 def _kind_prefix(item: Mapping[str, object]) -> str:

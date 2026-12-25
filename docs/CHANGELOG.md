@@ -4,6 +4,22 @@ This file records completed implementation changes, not plans or speculative ide
 
 ## 2026-12-25
 
+- A plan of ordinary project work starts without the owner's approval
+  (`leadership/auto_start.py`, on by default, `VUZOL_PROJECT_LEAD__AUTO_START_PLANS=false`
+  restores the old behaviour). The server decides, not the lead: high or privileged risk, an
+  approval flag, server operations, paid batch models, environment changes, outside effects
+  named in the plan, a question only the owner can answer, a request from outside without its
+  own grant and a wish to see the plan first still show the plan card, now with the reason it
+  asks. A start covers one plan revision and is recorded as the policy's, never the owner's.
+  Goal review and the owner's acceptance into `main` are unchanged.
+- The start is one card of at most four lines: what is being done, how it will be checked,
+  `⏸ Пауза` and `⏹ Остановить`. Either button works on an older copy of the card too.
+- Cards are written for a customer. The live card names only the current step; the final one
+  says what was done in up to three lines, the key figures and that the independent check
+  passed. An approved plan shrinks to a line per step, a finished plan sends no message of its
+  own, and commits, branches and ids are gone from closing and incoming-request notices.
+- Prompts: lead v32 keeps replies to three sentences on outcomes, planner v12 defines the risk
+  levels, because its flags are now what holds a risky plan.
 - `/model` also opens in the task dashboard topic, sets the models of the assistant, inbox and
   monitor (`system_role_model_overrides`, applied from the next turn or run), shows the weekly
   quota left or a cooldown on every profile, and edits its card in place. The command message

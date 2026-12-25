@@ -223,20 +223,18 @@ async def test_kind_is_stored_and_code_stays_the_default(bench):
         assert [item.work_kind for item in items] == ["code", "data", "experiment", "ops"]
         goal = await bench.goal(session)
         view = await _goal_projection(session, goal)
-        cards = [
-            (await build_work_package_plan_card(session, goal.current_package_id, page=page)).html
-            for page in (1, 2)
-        ]
+        card = (await build_work_package_plan_card(session, goal.current_package_id)).html
     assert [entry.get("work_kind") for entry in view["progress"]] == [
         None,
         "data",
         "experiment",
         "ops",
     ]
-    # Two items a page: ordinary code work is not labelled.
-    assert [card.count("<b>Тип:</b>") for card in cards] == [1, 2]
-    assert "📊 данные" in cards[0]
-    assert "🧪 эксперимент" in cards[1] and "🛠 операция на сервере" in cards[1]
+    # An approved plan is one line an item; ordinary code work is not labelled.
+    lines = [line for line in card.splitlines() if line.startswith("▫️ ")]
+    assert len(lines) == 4 and "Страница" not in card
+    labels = ("📊 данные: ", "🧪 эксперимент: ", "🛠 операция на сервере: ")
+    assert [sum(label in line for label in labels) for line in lines] == [0, 1, 1, 1]
 
 
 async def test_data_without_a_recorded_file_is_sent_back_until_it_exists(bench):

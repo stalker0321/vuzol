@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.discussion.domain import DomainError
 from vuzol.execution.detached_runs import goal_has_active_run
+from vuzol.leadership.auto_start import is_cleared
 from vuzol.leadership.evidence import new_effect_blocker, package_has_unknown_effects
 from vuzol.leadership.feedback import no_change_claim
 from vuzol.leadership.persistence import ManagedGoal
@@ -452,8 +453,10 @@ async def task_context(session: AsyncSession, goal: ManagedGoal) -> dict[str, An
         item = next(
             (item for item in revision.immutable_body["items"] if item["ordinal"] == ordinal), None
         )
-        if item is not None and package.approved_revision_id == revision.id:
-            # The owner approved this plan. A planner "needs approval" flag read as
+        if item is not None and (
+            package.approved_revision_id == revision.id or is_cleared(goal, revision.id)
+        ):
+            # Approved by the owner or cleared to start. A planner "needs approval" flag read as
             # "wait for the button" stalled the next item (live pilot 2026-10-24).
             item = {k: v for k, v in item.items() if k != "needs_approval"}
             item["plan_approved"] = True

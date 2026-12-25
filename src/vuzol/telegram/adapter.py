@@ -102,6 +102,8 @@ _TASK_DONE = {
     "uncertain": "✅ Записал.",
     "lead_resume": "▶️ Лид продолжает работу.",
     "lead_cancel": "⏹ Цель отменена.",
+    "lead_pause": "⏸ Поставил на паузу.",
+    "lead_stop": "⏹ Остановил работу.",
     "lead_fallback": "🔁 Собираю план на запасной модели.",
     "lead_answer": "✅ Ответ передан лиду.",
     "stats_tab": "🔄 Показываю свежие данные.",
@@ -153,6 +155,7 @@ def _callback_answer(result: IngressResult | None) -> tuple[str | None, bool]:
         "goal_live_blocks_return": (
             "В проекте уже идёт другая цель: сначала отложи или закрой её."  # noqa: RUF001
         ),
+        "goal_not_running": "Эта работа уже не идёт.",
         "goal_not_parked": "Цель уже не отложена.",
         "goal_not_parkable": "Эту цель нельзя отложить.",
         "goal_accept_queued": "⏳ Вливаю результат в main. Карточка обновится через пару секунд.",
@@ -596,7 +599,18 @@ def control_update(update: Update, bot_id: str) -> ControlUpdate | WorkPackageCo
     if (
         len(parts) == 4
         and parts[:2] == ["v1", "lg"]
-        and parts[3] in {"resume", "cancel", "accept", "rework", "fallback", "park", "unpark"}
+        and parts[3]
+        in {
+            "resume",
+            "cancel",
+            "pause",
+            "stop",
+            "accept",
+            "rework",
+            "fallback",
+            "park",
+            "unpark",
+        }
     ):
         try:
             version = int(parts[2])

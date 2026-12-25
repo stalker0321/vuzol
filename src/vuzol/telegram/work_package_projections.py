@@ -12,8 +12,10 @@ from html import unescape
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vuzol.leadership.text import owner_sentence, owner_text
-from vuzol.leadership.work_kind import card_label, parse_work_kind
+from vuzol.leadership.auto_start import blocker_line, recorded_blockers
+from vuzol.leadership.persistence import ManagedGoal
+from vuzol.leadership.text import owner_sentence, owner_text, short_owner_text
+from vuzol.leadership.work_kind import LABELS, card_label, parse_work_kind
 from vuzol.storage.models import (
     Approval,
     MaterializationLink,
@@ -35,6 +37,7 @@ from vuzol.storage.types import (
     DeliveryStatus,
     StepStatus,
     TaskStatus,
+    WorkKind,
     WorkPackagePauseReason,
     WorkPackageStatus,
 )
@@ -295,7 +298,12 @@ async def build_work_package_plan_card(
             )
         ).all()
     )
-    page_size = 2 if package.managed_goal_id is not None else PLAN_PAGE_SIZE
+    # The lead's plan is spelled out only while the owner decides on it.
+    led = package.managed_goal_id is not None
+    compact = led and package.status is not WorkPackageStatus.DRAFT
+    if compact:
+        page = 1
+    page_size = max(1, len(items)) if compact else 2 if led else PLAN_PAGE_SIZE
     page_count = max(1, math.ceil(len(items) / page_size))
     if page > page_count:
         raise WorkPackageProjectionError("page_out_of_range")
@@ -536,7 +544,14 @@ async def build_work_package_plan_card(
         and not package_result_complete
         and package_delivery_failure is None
     ):
-        if package.managed_goal_id is not None:
+        if compact:
+            statuses = await item_statuses(session, package.id)
+            lines.extend(_compact_line(item, statuses.get(item.item_id)) for item in items)
+        elif led:
+            goal = await session.get(ManagedGoal, package.managed_goal_id)
+            why = None if goal is None else blocker_line(recorded_blockers(goal, revision.id))
+            if why is not None:
+                lines.extend((f"❔ {telegram_html(why)}", ""))
             raw_items_by_ordinal = {
                 int(entry["ordinal"]): entry
                 for entry in (revision.immutable_body.get("items") or [])
@@ -741,6 +756,36 @@ async def build_work_package_plan_card(
         callback_buttons=tuple(buttons),
         page=page,
     )
+
+
+async def item_statuses(
+    session: AsyncSession, package_id: uuid.UUID
+) -> dict[uuid.UUID, TaskStatus]:
+    """The latest task state of each plan item, by its identity across revisions.
+
+    A finished step stays bound to the revision it ran in; a replan keeps the item.
+    """
+    rows = await session.execute(
+        select(MaterializationLink.work_item_draft_id, Task.status)
+        .join(Task, Task.id == MaterializationLink.task_id)
+        .where(MaterializationLink.work_package_id == package_id)
+        .order_by(MaterializationLink.materialized_at)
+    )
+    return {item_id: status for item_id, status in rows}
+
+
+def _compact_line(item: PlanRevisionItem, status: TaskStatus | None) -> str:
+    """One short line per step with its real state."""
+    mark = {
+        None: "▫️",
+        TaskStatus.COMPLETED: "✅",
+        TaskStatus.FAILED: "⚠️",
+        TaskStatus.BLOCKED: "⚠️",
+        TaskStatus.CANCELLED: "⏭",
+    }.get(status, "⏳")
+    kind = parse_work_kind(item.work_kind)
+    label = "" if kind is WorkKind.CODE else f"{LABELS[kind]}: "
+    return f"{mark} {item.ordinal}. {label}" + telegram_html(short_owner_text(item.summary, 110))
 
 
 async def build_work_package_status_card(

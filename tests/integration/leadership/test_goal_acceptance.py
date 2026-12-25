@@ -135,7 +135,7 @@ async def test_the_final_card_carries_the_decision_buttons(postgres_dsn, tmp_pat
                 )
             )
             assert card is not None
-            assert "Прими результат" in card.payload["html"]
+            assert "Независимая проверка подтвердила результат." in card.payload["html"]
             data = [data for row in card.payload["callback_buttons"] for _, data in row]
             assert data == [f"v1:lg:{goal.version}:accept", f"v1:lg:{goal.version}:rework"]
             session.add(

@@ -103,15 +103,15 @@ async def merge_closed_goal(goal: ManagedGoal, repository: Path) -> tuple[str, s
 
 
 _CLOSE_NOTICES = {
-    "merged": "✅ Цель закрыта, принятая работа влита в main ({commit}).",
+    "merged": "✅ Цель закрыта, принятая работа влита в main.",
     "nothing": "Цель закрыта. Вливать в main было нечего.",
     "target_moved": (
         "Цель закрыта, но в main не влил: main изменился с начала работы. "
-        "Работа осталась на ветке {branch}."
+        "Работа сохранена отдельно."
     ),
     "merge_failed": (
         "Цель закрыта, но в main не влил: репозиторий занят или изменён вручную. "
-        "Работа осталась на ветке {branch}."
+        "Работа сохранена отдельно."
     ),
 }
 
@@ -322,9 +322,7 @@ class GoalAcceptanceConsumer:
                     payload={"commit": commit},
                 )
             )
-        text = _CLOSE_NOTICES[outcome].format(
-            commit=(commit or "")[:8], branch=goal.integration_branch
-        )
+        text = _CLOSE_NOTICES[outcome]
         if goal.constraints.get("close_failed_applies"):
             text += " Последний принятый результат не попал в main: применение не завершилось."
         await enqueue_chat_notice(

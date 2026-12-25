@@ -108,6 +108,7 @@ def build_project_lead_worker(
         nodes=settings.execution.nodes,
         compute=settings.execution.compute,
         profiles=profiles,
+        auto_start_plans=settings.project_lead.auto_start_plans,
         job_runner=ResearchJobRunner(
             session_factory,
             owner=f"{owner}:jobs",

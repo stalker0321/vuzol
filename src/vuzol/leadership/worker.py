@@ -196,7 +196,9 @@ class ProjectLeadWorker:
         nodes: Sequence[ExecutionNode] = (),
         compute: ComputeSettings | None = None,
         profiles: ProfileRegistry | None = None,
+        auto_start_plans: bool = False,
     ) -> None:
+        self._auto_start_plans = auto_start_plans
         self._profiles = profiles
         self._data_root = data_root
         self._nodes = tuple(nodes)
@@ -1689,6 +1691,7 @@ class ProjectLeadWorker:
             repository_paths=self._repository_paths,
             nodes=self._nodes,
             compute=self._compute,
+            auto_start_plans=self._auto_start_plans,
         )
 
     async def _release_outbox(self, token: OutboxLeaseToken) -> None:

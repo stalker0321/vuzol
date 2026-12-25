@@ -28,7 +28,8 @@ retries. `allow_submit` and OAuth `vuzol:submit` remain required.
 
 New messages join the live goal, or create a draft conversation when none exists. The lead
 answers, clarifies or asks the strong planner for a plan; replies and plan cards arrive in the
-project topic. Execution requires the owner's plan approval. A message alone does not resume a paused goal or approve a plan. Poll status/result
+project topic. Execution of a request from here requires the owner's plan approval, unless the
+owner granted automatic execution. A message alone does not resume a paused goal or approve a plan. Poll status/result
 later; do not retry denials in a loop. If an accepted event is moved after its original goal
 finishes, its receipt still identifies the original admission; `get_project_status` shows the
 latest goal.

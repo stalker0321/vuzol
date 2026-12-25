@@ -440,6 +440,22 @@ async def test_replan_button_emits_lead_event_without_arming_legacy_planner(
     session_id = await _session(factory)
     goal_id = await _enable(factory, session_id)
     result, _ = await _seed(factory, session_id=session_id)
+    # The plan the owner approved is on screen; a lead's running plan sends no card anew.
+    client = FakeTelegramClient(next_message_id=901)
+    delivery = TelegramDeliveryService(
+        factory,
+        client,
+        owner="wp-replan-delivery",
+        lease_seconds=30,
+        max_attempts=3,
+        retry_min_seconds=1,
+        retry_max_seconds=10,
+    )
+    from vuzol.storage.models import TelegramMessageLink
+
+    for _ in range(10):
+        if not await delivery.deliver_one():
+            break
     async with factory.begin() as session:
         package = await session.get(WorkPackage, result.package_id, with_for_update=True)
         revision = await session.get(PlanRevision, result.revision_id, with_for_update=True)
@@ -457,21 +473,6 @@ async def test_replan_button_emits_lead_event_without_arming_legacy_planner(
         package = await session.get(WorkPackage, result.package_id)
         assert package is not None
         package.managed_goal_id = goal_id
-    client = FakeTelegramClient(next_message_id=901)
-    delivery = TelegramDeliveryService(
-        factory,
-        client,
-        owner="wp-replan-delivery",
-        lease_seconds=30,
-        max_attempts=3,
-        retry_min_seconds=1,
-        retry_max_seconds=10,
-    )
-    from vuzol.storage.models import TelegramMessageLink
-
-    for _ in range(10):
-        if not await delivery.deliver_one():
-            break
     async with factory() as session:
         link = await session.scalar(
             select(TelegramMessageLink).where(

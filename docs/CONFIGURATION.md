@@ -53,7 +53,7 @@ process must agree on `project_lead.enabled`.
 
 | Group | Runs in | Main fields |
 | --- | --- | --- |
-| `project_lead` | executor lanes | `enabled`, `profile_id`, `reviewer_profile_id`, `lead_fallback_profile_ids`, `planner_fallback_profile_ids`, `research_models`, `lead_parallelism`, `model_retry_delays_seconds`, `default_goal_max_cost`, `native_read_tools`, `dreaming_enabled`, `dreaming_hour` |
+| `project_lead` | executor lanes | `enabled`, `profile_id`, `reviewer_profile_id`, `lead_fallback_profile_ids`, `planner_fallback_profile_ids`, `research_models`, `lead_parallelism`, `model_retry_delays_seconds`, `default_goal_max_cost`, `native_read_tools`, `auto_start_plans` (default on: ordinary project work starts without a plan approval), `dreaming_enabled`, `dreaming_hour` |
 | `assistant` | interpreter | `enabled`, `chat_id`, `message_thread_id`, `profile_id`, `fallback_profile_ids`, `research_profile_ids`, `mcp_servers`, `native_search`, `timezone`, `timeout_seconds` |
 | `inbox` | interpreter | `enabled`, `profile_id`, `fallback_profile_ids`, `brave_key_file`, `searxng_url`, `settle_seconds` |
 | `monitor` | interpreter | `enabled`, `chat_id`, `message_thread_id`, `profile_ids`, `interests`, `digest_hours`, `sources` ([Monitor](MONITOR.md)) |

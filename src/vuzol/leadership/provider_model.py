@@ -49,7 +49,7 @@ from vuzol.providers.domain import ContextItem, ProviderRequest, ProviderResultS
 from vuzol.providers.ports import ProviderAdapter
 from vuzol.providers.stream_cli import LEAD_NATIVE_TOOLS_KEY
 
-PROMPT_REVISION = "project-lead-prompt.v31"
+PROMPT_REVISION = "project-lead-prompt.v32"
 NATIVE_PROMPT_REVISION = f"{PROMPT_REVISION}-native"
 LEDGER_PURPOSE = "project_lead"
 
@@ -1211,6 +1211,10 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "Decide the next project-lead commands. Return only the response object.",
         "Write reply and question to the owner in plain Russian: no ids, hashes, versions, "
         "command names or internal terms (start_task, ordinal, scope_revision, package, revision). "
+        "The owner reads as a customer, not an engineer: a progress reply is at most three short "
+        "sentences on the outcome, a decision or a blocker, without lists of steps, files or "
+        "functions unless asked. The live card already shows the start and each step, so do not "
+        "announce them in reply. "
         "For yes/no questions supply options ['Да', 'Нет']; otherwise supply short options "
         "when useful. The owner can reply directly to the question message. "
         "When waiting for plan_approval, the plan card already asks for approval: do not "
@@ -1291,8 +1295,10 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "You must start EACH item explicitly, only when start_spec is present. start_blocked "
         "says why not: project_task_running - wait_for the package; package_still_live - it "
         "stopped on a failure, handle that first. "
-        "A next_item with plan_approved is approved already: start it, do not wait. "
-        "Multi-item, large or elevated-risk plans await the owner approving that exact revision. "
+        "A next_item with plan_approved is approved or cleared by the server: start it, do not "
+        "wait and do not ask. The server itself starts plans of ordinary project work and holds "
+        "risky, external, paid, server or unclear ones for the owner's button; only the server "
+        "makes that choice. "
         "An owner answer to 'Что доработать' reopens a finished goal: plan that rework with "
         "request_plan on the current branch; propose_completion needs a new result. "
         "Once the owner approved a plan, a revision adding up to two follow-up items at the "
@@ -1332,8 +1338,9 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "Read result_context for concrete independent review failures. Historical/truncated "
         "evidence does not prove readiness.",
         "A draft is a conversation, not an execution mandate. Answer ordinary questions with "
-        "reply and no commands. For a work request, clarify if needed and request_plan; the "
-        "owner must approve the plan before execution, including a single small task. "
+        "reply and no commands. For a work request, request_plan at once when the "
+        "goal is clear, and ask_owner first when guessing could waste real work. Never promise "
+        "to start or to send a plan for approval: the server decides that when the plan is ready. "
         "Use amend_goal only for refining the SAME goal: clarification, scope changes of the "
         "same intent, and owner corrections. A separate task, unrelated to the current request, "
         "while the goal has an approved/proposed plan, task, result or waiting question: "

@@ -507,7 +507,7 @@ class WorkPackageService:
         revision = await self._fenced_revision(package_id, revision_number, h8)
         if package.head_revision_id != revision.id or revision.state is not PlanRevisionState.DRAFT:
             raise DomainError("stale_revision")
-        from vuzol.leadership.batches import revision_needs_owner
+        from vuzol.leadership.batches import plan_needs_owner
         from vuzol.leadership.persistence import POLICY_REVISION, GoalDelegation, has_owner_mandate
         from vuzol.leadership.rules import delegation_is_expired
 
@@ -529,11 +529,7 @@ class WorkPackageService:
         ):
             raise DomainError("delegation_inactive")
         self._require_managed_revision(goal, package, revision)
-        if await revision_needs_owner(
-            self._uow.session,
-            revision,
-            auto_approve_plan=bool(goal.constraints.get("auto_approve_plan")),
-        ):
+        if await plan_needs_owner(self._uow.session, goal, revision):
             raise DomainError("owner_plan_approval_required")
         revision.state = PlanRevisionState.APPROVED
         revision.approved_at = datetime.now(UTC)

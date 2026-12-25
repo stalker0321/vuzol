@@ -499,7 +499,8 @@ async def test_a_foreign_unfinished_task_asks_the_owner_instead_of_waiting(postg
             goal = await session.get(ManagedGoal, goal_id)
             assert goal.lifecycle == "waiting"
             assert goal.wakeup_condition["kind"] == "owner"
-            assert str(leftover.id)[:8] in goal.wakeup_condition["question"]
+            question = goal.wakeup_condition["question"]
+            assert "«voice»" in question and str(leftover.id)[:8] not in question
 
 
 async def test_lead_adds_and_removes_owner_vocabulary(postgres_dsn):

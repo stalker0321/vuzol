@@ -43,7 +43,7 @@ by workflow step type (`src/vuzol/providers/routing.py`):
 | `lead` | goal → next bounded command batch | project `/model` choice, then `VUZOL_PROJECT_LEAD__PROFILE_ID` |
 | `transcriber` | Telegram voice/audio → raw transcript text | `VUZOL_INTERPRETATION__TRANSCRIPTION_PROFILE_ID` |
 | `interpreter` | raw text plus bounded context → TaskDraft JSON | `VUZOL_INTERPRETATION__PROFILE_ID` |
-| `planner` | a goal → a plan revision the owner approves | the lead's `request_plan` (`planner_strong` slot) |
+| `planner` | a goal → a plan revision that starts by policy or waits for the owner | the lead's `request_plan` (`planner_strong` slot) |
 | `executor` | coding and agent work in sandboxes (`execute_code`, `execute_agent`) | those steps |
 | `reviewer` | independent read-only review of a finished result and of a goal | `review` step, goal verification |
 | `summarizer` | synthesis of legacy research runs | `synthesize` step of old workflows only |
@@ -367,7 +367,7 @@ host is the only refresh owner of its OAuth login (see the deployment guide).
 ### Planning and report tasks
 
 Planning runs only through `leadership/planning.py` and the `planner_strong` slot.
-Its result is a plan revision requiring owner approval. Per-task planner routing,
+Its result is a plan revision; the auto-start policy or the owner lets it run. Per-task planner routing,
 planner token settings and step-result handoff were removed in PR8. Workflow CLI
 read-only calls now cover review; leadership planning uses the turn transport.
 

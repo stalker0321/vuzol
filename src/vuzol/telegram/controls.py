@@ -204,6 +204,8 @@ class TelegramControlService:
             if update.action_kind in {
                 "lead_resume",
                 "lead_cancel",
+                "lead_pause",
+                "lead_stop",
                 "lead_accept",
                 "lead_rework",
                 "lead_fallback",

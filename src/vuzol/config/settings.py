@@ -625,6 +625,9 @@ class ProjectLeadSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     enabled: bool = False
+    # Owner 2026-12-25: ordinary project work starts without a plan approval; risky, paid,
+    # server and unclear work still asks (leadership/auto_start.py). Off asks as before.
+    auto_start_plans: bool = True
     dreaming_enabled: bool = False
     dreaming_hour: int = Field(default=4, ge=0, le=23)
     default_goal_max_cost: float | None = Field(default=None, ge=0, allow_inf_nan=False)

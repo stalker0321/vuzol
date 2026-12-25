@@ -43,6 +43,7 @@ from vuzol.storage.models import (
     Task,
     TransactionalOutbox,
     WorkItemDraft,
+    WorkPackage,
 )
 from vuzol.storage.types import (
     EstimatedComplexity,
@@ -769,8 +770,12 @@ class WorkPackageSequencer:
         return revision
 
     async def _projection(self, package_id: uuid.UUID, generation: int, reason: str) -> None:
-        if reason in {"completed", "terminal_pause"}:
+        assert self._uow.session is not None
+        package = await self._uow.session.get(WorkPackage, package_id)
+        led = package is not None and package.managed_goal_id is not None
+        if reason == "terminal_pause" or (reason == "completed" and not led):
             # Both need the owner: the card with its buttons moves where they look.
+            # A lead's goal ends with its own card, so its finished plan is only edited.
             await self._uow.outbox.enqueue(
                 destination="work_package_projection",
                 operation_type="repost_plan",

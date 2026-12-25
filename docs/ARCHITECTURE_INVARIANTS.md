@@ -82,7 +82,12 @@ These rules are non-negotiable unless explicitly changed through an ADR.
   unchanged completed prefix from an earlier revision.
 - Multi-item, large, elevated-risk, explicitly gated and environment-changing plans
   require the goal owner's exact revision/hash/scope approval. Delegation can approve
-  only a single low-risk item. Plan approval never grants deployment, installation,
+  only a single low-risk item. The one exception is the owner's standing policy
+  (`project_lead.auto_start_plans`): the server, never a model, clears one revision whose
+  every item is low or medium risk project work, with no approval flag, server operation,
+  paid batch model, environment change or outside effect, requested by the owner directly.
+  Unknown values ask. The clearance is not an owner signature, ends with its revision, and
+  leaves goal review and the owner's acceptance in place. Plan approval never grants deployment, installation,
   protected-ref or host permissions (invariants 14–18, 30, 35–36 still apply).
   A managed approval queues one durable lead wakeup; only the lead dispatches tasks.
 - Rolling revisions require dispatch stopped and the current task settled. All

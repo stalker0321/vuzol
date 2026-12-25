@@ -21,6 +21,8 @@ from vuzol.interpretation.discussion import (
     DISCUSSION_REPLY_DESTINATION,
     DISCUSSION_THINKING_ROLE,
 )
+from vuzol.leadership.auto_start import is_cleared
+from vuzol.leadership.persistence import ManagedGoal
 from vuzol.observability import get_logger
 from vuzol.projects.executor_preference import format_preference_label, load_preference
 from vuzol.storage.errors import LeaseLost
@@ -57,6 +59,7 @@ from vuzol.storage.types import (
     ConversationTurnSource,
     DeliveryStatus,
     TaskStatus,
+    WorkPackageStatus,
 )
 from vuzol.telegram.formatting import (
     telegram_answer_rich_html,
@@ -81,6 +84,7 @@ from vuzol.telegram.projections import (
     build_project_status_dashboard,
     build_status_card,
     build_task_history_report,
+    retire_plan_cards,
     telegram_html,
 )
 from vuzol.telegram.tracing import (
@@ -96,6 +100,7 @@ from vuzol.telegram.work_package_projections import (
     WORK_PACKAGE_PLAN_ROLE,
     WORK_PACKAGE_PROJECTION_DESTINATION,
     WORK_PACKAGE_STATUS_ROLE,
+    WorkPackageCard,
     WorkPackageProjectionError,
     build_work_package_action_card,
     build_work_package_detail_card,
@@ -979,6 +984,8 @@ async def _prepare_work_package_projection(
             card = await build_work_package_plan_card(session, package_id)
         except WorkPackageProjectionError as error:
             raise PermanentDeliveryError(str(error)) from error
+        if await _plan_card_unneeded(session, card):
+            return PreparedDelivery(DeliveryAction.NOOP, chat_id=0, thread_id=None)
         return PreparedDelivery(
             DeliveryAction.SEND_STATUS,
             chat_id=card.chat_id,
@@ -1090,6 +1097,12 @@ async def _prepare_work_package_projection(
                 TelegramMessageLink.message_role == WORK_PACKAGE_STATUS_ROLE,
             )
         )
+    if (
+        link is None
+        and role in {WORK_PACKAGE_PLAN_ROLE, WORK_PACKAGE_ACTION_ROLE}
+        and await _plan_card_unneeded(session, card)
+    ):
+        return PreparedDelivery(DeliveryAction.NOOP, chat_id=0, thread_id=None)
     action = DeliveryAction.SEND_STATUS if link is None else DeliveryAction.EDIT_STATUS
     return PreparedDelivery(
         action,
@@ -1108,32 +1121,27 @@ async def _prepare_work_package_projection(
     )
 
 
-async def _retire_plan_cards(session: AsyncSession, package_id: uuid.UUID) -> None:
-    """One current plan card per package: older cards go away with their buttons."""
-    stale_links = await session.scalars(
-        select(TelegramMessageLink).where(
-            TelegramMessageLink.work_package_id == package_id,
+async def _plan_card_unneeded(session: AsyncSession, card: WorkPackageCard) -> bool:
+    """A lead's plan is shown only while it needs the owner; the goal card tells the rest."""
+    package = await session.get(WorkPackage, card.package_id)
+    if package is None or package.managed_goal_id is None:
+        return False
+    if any(data.startswith("v1:approve:") for row in card.callback_buttons for _, data in row):
+        return False
+    if package.status is WorkPackageStatus.DRAFT:
+        goal = await session.get(ManagedGoal, package.managed_goal_id)
+        return goal is not None and is_cleared(goal, card.revision_id)
+    if package.status is WorkPackageStatus.PAUSED:
+        return False
+    # Already on screen: a requested or stale card is refreshed, never sent anew.
+    return not await session.scalar(
+        select(TelegramMessageLink.id)
+        .where(
+            TelegramMessageLink.work_package_id == card.package_id,
             TelegramMessageLink.message_role == WORK_PACKAGE_PLAN_ROLE,
         )
+        .limit(1)
     )
-    for stale_link in stale_links:
-        session.add(
-            TransactionalOutbox(
-                destination="telegram",
-                operation_type="delete_message",
-                linked_entity_type="work_package",
-                linked_entity_id=package_id,
-                idempotency_key=f"wp:retire:{stale_link.chat_id}:{stale_link.message_id}",
-                payload={
-                    "role": "user_command_delete",
-                    "chat_id": stale_link.chat_id,
-                    "message_thread_id": stale_link.message_thread_id,
-                    "message_id": stale_link.message_id,
-                },
-                status=DeliveryStatus.PENDING,
-            )
-        )
-        await session.delete(stale_link)
 
 
 async def _prepare_topic_line(session: AsyncSession, item: TransactionalOutbox) -> PreparedDelivery:
@@ -2044,7 +2052,7 @@ class TelegramDeliveryService:
                 ):
                     assert prepared.task_id is not None
                 if message_role == WORK_PACKAGE_PLAN_ROLE and prepared.work_package_id is not None:
-                    await _retire_plan_cards(session, prepared.work_package_id)
+                    await retire_plan_cards(session, prepared.work_package_id)
                 session.add(
                     TelegramMessageLink(
                         chat_id=prepared.chat_id,

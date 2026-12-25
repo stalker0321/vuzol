@@ -33,11 +33,19 @@ not an in-memory restart flag.
 
 Each goal has one live status message, edited in place. It says what is happening
 and whether the owner needs to act; profile, account and runtime details are omitted.
-Questions and terminal outcomes get separate messages. Plan approval is the plan card
-itself: full item summaries, short scope/checks, flagged risks, and **✅ Запускай**,
+While work runs the card has at most four lines (goal, current step, how the result will be
+checked) and the buttons **⏸ Пауза**, **⏹ Остановить** and **🅿️ Отложить**.
+Questions and terminal outcomes get separate messages.
+
+A plan of ordinary project work starts by itself and its card is never sent; the live card is
+sent anew as the start notice. A risky, external, paid, server or unclear plan, a request
+from an outside assistant without its own grant, and a request to see the plan first wait for
+the owner (`leadership/auto_start.py`; `project_lead.auto_start_plans=false` makes every
+plan wait). Plan approval is then the plan card itself: the reason it asks, full item
+summaries, short scope/checks, flagged risks, and **✅ Запускай**,
 **✏️ Изменить**, **❌ Отменить**. The lead does not repeat the approval question.
 Change prompts the owner to reply to that card; the lead receives the reply together
-with the card's saved plan revision. Only the owner approval button authorizes the plan.
+with the card's saved plan revision. Only the owner approval button authorizes a plan that waits.
 
 Other questions accept a Telegram reply to their message or a short inline choice.
 The delivered message binds the answer to the exact question version, even after
@@ -88,13 +96,14 @@ status text still identifies every state. These are rendered layout previews, no
 screenshots from a live Telegram client, and generate no external messages.
 With `project_lead.enabled=true`, plain project-topic text and `/lead <goal>` record the
 same owner event. Without a live goal this creates a draft conversation, with no Task card.
-The lead answers questions or requests a strong plan; the owner approves the plan card before
-execution. Later messages join the live goal without implicitly changing scope or resuming it.
+The lead answers questions or requests a strong plan; ordinary work then starts by itself, and any
+other plan waits for the owner on its card. Later messages join the live goal without
+implicitly changing scope or resuming it.
 `/think` sends new messages to the separate discussion model, never the lead. When a concrete
 task is agreed, Sol may show a short brief and **➡️ Передать лиду**. The owner's press sends
 that stored brief like an MCP request and returns the topic to the lead. The button becomes
-**✅ Передано лиду**; repeated presses do not create another event. The lead's plan still
-requires the owner's launch approval. No handoff is offered with the lead disabled.
+**✅ Передано лиду**; repeated presses do not create another event. The lead's plan
+starts or waits by the same rules as any other. No handoff is offered with the lead disabled.
 Alternatively, use `/lead` and «делай как обсудили»: the lead sees recent turns.
 Mode switches need `chat.enabled=true`; neither admission nor managed plan buttons require the legacy
 `project_discussion_enabled` flag. This text-entry change requires no schema migration.

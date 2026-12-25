@@ -409,12 +409,21 @@ async def answer_question_message(
         )
 
 
+RUNNING_LIFECYCLES = frozenset({"active", "waiting"})
+
+
 def goal_status_buttons(goal: ManagedGoal) -> tuple[tuple[tuple[str, str], ...], ...]:
     park = ("🅿️ Отложить", f"v1:lg:{goal.version}:park")
     if goal.lifecycle == "parked":
         return ((("▶️ Вернуться", f"v1:lg:{goal.version}:unpark"),),)
-    if goal.lifecycle in {"active", "waiting"}:
-        return ((park,),)
+    if goal.lifecycle in RUNNING_LIFECYCLES:
+        return (
+            (
+                ("⏸ Пауза", f"v1:lg:{goal.version}:pause"),
+                ("⏹ Остановить", f"v1:lg:{goal.version}:stop"),
+            ),
+            (park,),
+        )
     if goal.lifecycle != "paused":
         return ()
     return (
@@ -424,6 +433,14 @@ def goal_status_buttons(goal: ManagedGoal) -> tuple[tuple[tuple[str, str], ...],
         ),
         (park,),
     )
+
+
+_BUTTON_COMMANDS = {
+    "lead_resume": "resume_goal",
+    "lead_cancel": "cancel_goal",
+    "lead_pause": "pause_goal",
+    "lead_stop": "cancel_goal",
+}
 
 
 def final_card_buttons(
@@ -533,16 +550,28 @@ async def apply_goal_button(
                 await enqueue_goal_status(uow.session, goal)
                 return IngressResult(status=IngressStatus.HANDLED, reason="goal_rework_requested")
             return IngressResult(status=IngressStatus.REJECTED, reason=outcome)
+        expected_version = update.goal_version
+        if update.action_kind in {"lead_pause", "lead_stop"}:
+            from vuzol.leadership.fence import lock_project_admission
+
+            await lock_project_admission(uow.session, project_id)
+            goal = await uow.session.get(ManagedGoal, goal_id, with_for_update=True)
+            if goal is None or goal.project_id != project_id:
+                return IngressResult(status=IngressStatus.REJECTED, reason="goal_not_available")
+            if goal.lifecycle not in RUNNING_LIFECYCLES:
+                return IngressResult(status=IngressStatus.REJECTED, reason="goal_not_running")
+            # A running goal moves on by itself; stopping it must not lose to a newer card.
+            expected_version = goal.version
         result = await LeadershipCommandService(
             session_factory,
             enabled=settings.project_lead.enabled,
         ).apply_human(
             Principal(user_id=update.user_id, ingress_source="telegram"),
             LeadCommand(
-                name="resume_goal" if update.action_kind == "lead_resume" else "cancel_goal",
+                name=_BUTTON_COMMANDS[str(update.action_kind)],
                 project_id=project_id,
                 goal_id=goal_id,
-                expected_version=update.goal_version,
+                expected_version=expected_version,
                 idempotency_key=f"telegram:lead-control:{update.callback_query_id}",
                 payload={},
             ),

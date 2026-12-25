@@ -64,7 +64,7 @@ def _profile() -> ProviderProfileConfig:
         credential_reference="env:VUZOL_UNUSED_LEAD_TOKEN",
         capabilities=frozenset({Capability.REPOSITORY_READ}),
         concurrency_limit=1,
-        context_limit=8000,  # Room for the owner-facing language and button instructions.
+        context_limit=32_000,  # The lead prompt alone is ~8k estimated tokens.
         output_limit=1000,
         cost_class=CostClass.CHEAP,
         roles=frozenset({ProviderRole.LEAD}),

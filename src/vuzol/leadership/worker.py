@@ -875,7 +875,7 @@ class ProjectLeadWorker:
                     "queued_amendment": goal.constraints.get("queued_amendment"),
                     "task_queue": await queue_view(uow.session, goal.project_id),
                     "detached_runs": await runs_context(
-                        uow.session, goal.project_id, self._nodes, self._compute
+                        uow.session, goal.project_id, self._nodes, self._compute, goal
                     ),
                     INVENTORY_KEY: inventory,
                     "server_ops": await recent_server_ops(uow.session, goal.project_id),

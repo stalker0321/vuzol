@@ -20,7 +20,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from telegram.error import BadRequest, NetworkError, TimedOut
 
 from vuzol.assistant import ASSISTANT_DESTINATION
-from vuzol.assistant.browser import BrowserClient, BrowserError
+from vuzol.assistant.browser import (
+    BrowserClient,
+    BrowserError,
+    BrowserOutcomeUnknown,
+    BrowserPage,
+    BrowserRefused,
+    BrowserTarget,
+    take_page,
+)
 from vuzol.assistant.google import GoogleAccount, GoogleError
 from vuzol.assistant.ingress import schedule
 from vuzol.assistant.mail import (
@@ -58,6 +66,7 @@ from vuzol.assistant.memory_review import (
 )
 from vuzol.assistant.research import Researcher, look_up
 from vuzol.assistant.schemas import (
+    BROWSER_READ_ACTIONS,
     BROWSER_TOOLS,
     GOOGLE_TOOLS,
     RESEARCH_LOOKUP,
@@ -171,6 +180,34 @@ _OFFER_ICONS = {
 # Page snapshots the model keeps seeing; older ones are dropped, and so are screenshots.
 _BROWSER_SNAPSHOTS = 3
 _BROWSER_PHOTOS = 3
+# As many as a turn may put under its reply (Turn.browser_confirm).
+_BROWSER_OFFERS = 3
+# What the model is told about a step it may not take itself.
+_NEEDS_OWNER = (
+    "not done: this step needs the owner's button, put it in browser_confirm if the owner asked "
+    "for it"
+)
+_NO_TARGET = (
+    "Не могу предложить «{step}»: не вижу, что именно нажимать. Попроси открыть страницу ещё раз."
+)
+_BROWSER_VERBS = {
+    "click": "Нажать",
+    "fill": "Ввести в",
+    "select": "Выбрать в",
+    "press": "Клавиша в",
+}
+_NO_MARKUP = str.maketrans(dict.fromkeys("*`[]<>", " "))
+_BROWSER_REFUSALS = {
+    "page_changed": "страница уже другая",
+    "element_changed": "на странице уже нет такого элемента",
+    "element_ambiguous": "на странице несколько одинаковых элементов",
+    "element_not_clickable": "элемент сейчас нельзя нажать",
+    "value_changed": "текст не совпал с одобренным",
+}
+_BROWSER_UNKNOWN = (
+    "⚠️ Не знаю, сработало ли «{label}»: ответ браузера потерялся. Повторять не буду, чтобы не "
+    "сделать это дважды. Попроси меня посмотреть, что на странице."
+)
 _PROJECT_ACTION_ICONS = {"close": "📦", "delete": "🗑"}
 _BRIEFING_KEY = "assistant:briefing:"
 # A morning briefing that could not go out by noon is skipped for the day.
@@ -422,11 +459,12 @@ class AssistantWorker:
         owner = int(payload["user_id"])
         context = await self._context(entry, refs, owner)
         photos: list[bytes] = []
+        pages: list[BrowserPage] = []
         if self._browser is not None:
             context["browser_left"] = self._settings.browser_max_steps
         try:
             turn = await self._think(context)
-            turn = await self._investigate(context, turn, owner, photos)
+            turn = await self._investigate(context, turn, owner, photos, pages)
         except Exception:
             if not final:
                 raise
@@ -456,6 +494,7 @@ class AssistantWorker:
             new_project,
             turn=turn,
             owner=owner,
+            page=pages[-1] if pages else None,
         )
 
     async def _think(self, context: dict[str, Any]) -> Turn:
@@ -827,6 +866,7 @@ class AssistantWorker:
         *,
         turn: Turn | None = None,
         owner: int | None = None,
+        page: BrowserPage | None = None,
     ) -> None:
         planned = bool(dispatches or new_project)
         async with self._factory.begin() as session:
@@ -845,6 +885,8 @@ class AssistantWorker:
                 ):
                     await self._supersede(session, old)
             action_offers: list[Offer] = []
+            targets: dict[int, BrowserTarget] = {}
+            notices: list[str] = []
             if not planned and turn is not None and turn.project_actions:
                 for act in turn.project_actions:
                     if act.project_id in names:
@@ -858,6 +900,15 @@ class AssistantWorker:
                         )
             if not planned and turn is not None and self._browser is not None:
                 for step in turn.browser_confirm:
+                    target = page.target(step.ref, step.value) if page is not None else None
+                    if target is not None:
+                        targets[len(action_offers)] = target
+                    elif step.action not in BROWSER_READ_ACTIONS:
+                        # Without a fingerprint the button could press something else.
+                        notices.append(f"⚠️ {_NO_TARGET.format(step=step.label or step.action)}")
+                        continue
+                    # The model words the label; what will really be pressed is said by the server.
+                    notices.append(f"🌐 {_browser_notice(step, target)}")
                     label = (step.label or _browser_summary(step))[:40]
                     action_offers.append(
                         Offer(
@@ -867,6 +918,9 @@ class AssistantWorker:
                             browser=step,
                         )
                     )
+            if notices:
+                tail = "\n\n" + "\n".join(notices)
+                reply = _clipped(reply, max(0, _POST_CHARS - len(tail))) + tail
             answer = AssistantEntry(
                 id=uuid.uuid4(),
                 chat_id=entry.chat_id,
@@ -877,7 +931,18 @@ class AssistantWorker:
                 plan_status="pending" if planned else None,
                 new_project=new_project,
                 offers=(
-                    [{**o.model_dump(mode="json"), "state": "open"} for o in action_offers]
+                    [
+                        {
+                            **o.model_dump(mode="json"),
+                            "state": "open",
+                            **(
+                                {"target": targets[idx].model_dump(mode="json")}
+                                if idx in targets
+                                else {}
+                            ),
+                        }
+                        for idx, o in enumerate(action_offers)
+                    ]
                     if action_offers
                     else None
                 ),
@@ -936,9 +1001,18 @@ class AssistantWorker:
             )
 
     async def _investigate(
-        self, context: dict[str, Any], turn: Turn, owner: int, photos: list[bytes]
+        self,
+        context: dict[str, Any],
+        turn: Turn,
+        owner: int,
+        photos: list[bytes],
+        pages: list[BrowserPage] | None = None,
     ) -> Turn:
-        """Records, calendar and mail get one round; the browser up to browser_max_steps."""
+        """Records, calendar and mail get one round; the browser up to browser_max_steps.
+
+        ``pages`` receives the last page seen, for the steps that wait for the owner.
+        """
+        pages = pages if pages is not None else []
         steps = self._settings.browser_max_steps if self._browser is not None else 0
         used = 0
         looked = False
@@ -946,29 +1020,43 @@ class AssistantWorker:
             records = not looked and bool(turn.knowledge or turn.calendar or turn.mail)
             browse = bool(turn.browser) and used < steps
             if not (records or browse):
-                return turn
+                return _with_held_steps(turn) if self._browser is not None else turn
             if records:
                 await self._look_into(context, turn, owner)
                 looked = True
             if browse:
-                await self._browse(context, turn.browser, photos)
+                await self._browse(context, turn.browser, photos, pages)
                 used += 1
             if self._browser is not None:
                 context["browser_left"] = steps - used
             turn = await self._think(context)
 
     async def _browse(
-        self, context: dict[str, Any], actions: Sequence[BrowserAction], photos: list[bytes]
+        self,
+        context: dict[str, Any],
+        actions: Sequence[BrowserAction],
+        photos: list[bytes],
+        pages: list[BrowserPage],
     ) -> None:
-        """Run browser steps; page snapshots go to the model, screenshots only to the owner."""
+        """Run the steps that only read; snapshots go to the model, screenshots to the owner.
+
+        What a page says may steer the model, so nothing it returns here can change state.
+        """
         assert self._browser is not None
         seen: list[dict[str, Any]] = context.setdefault("browser", [])
         for step in actions:
+            if step.action not in BROWSER_READ_ACTIONS:
+                seen.append({"action": step.action, "error": _NEEDS_OWNER})
+                break
             try:
                 result = await self._browser.act(_browser_payload(step))
             except BrowserError as error:
+                # The page may have changed all the same, and its elements with it.
+                pages.clear()
                 seen.append({"action": step.action, "error": str(error)})
                 break
+            page = take_page(result)
+            pages[:] = [page] if page is not None else []
             shot = result.pop("screenshot_b64", None)
             view: dict[str, Any] = {"action": step.action, **result}
             if isinstance(shot, str) and shot:
@@ -1848,14 +1936,7 @@ class AssistantWorker:
                 offers[index]["state"] = "done"
                 await self._say(session, entry, line, key="offer")
             entry.offers = offers
-            actionable = [o for o in offers if o["kind"] in _OFFER_ICONS and o["state"] == "open"]
-            if not actionable and entry.telegram_message_id is not None:
-                await schedule(
-                    session,
-                    operation="reply",
-                    key=f"assistant:clear:{entry.id}",
-                    payload={"clear": entry.telegram_message_id, "chat_id": entry.chat_id},
-                )
+            await self._clear_taken(session, entry, offers)
 
     async def _take_browser(self, entry_id: uuid.UUID, index: int) -> None:
         """Run a browser step the owner confirmed. At most once: it is claimed before it runs."""
@@ -1864,28 +1945,60 @@ class AssistantWorker:
             if entry is None or not entry.offers:
                 return
             offers = [dict(offer) for offer in entry.offers]
-            if index >= len(offers) or offers[index]["state"] != "open":
-                await self._say(session, entry, "Это уже сделано.", key="offer")
+            if index >= len(offers):
                 return
-            taken = Offer.model_validate(offers[index])
-            if taken.browser is None:
+            offer = offers[index]
+            taken = Offer.model_validate(offer)
+            if offer["state"] != "open":
+                line = "Это уже сделано."
+                if offer["state"] in ("running", "unknown"):
+                    # Running: the worker that claimed it died before it wrote the outcome.
+                    offer["state"] = "unknown"
+                    entry.offers = offers
+                    line = _BROWSER_UNKNOWN.format(label=taken.label)
+                elif offer["state"] == "refused":
+                    line = "Это уже не актуально: попроси меня посмотреть страницу ещё раз."
+                await self._say(session, entry, line, key="offer")
+                return
+            step = taken.browser
+            if step is None:
                 return
             browser = self._browser
             if browser is None:
                 await self._say(session, entry, "⚠️ Браузер не подключён.", key="offer")
                 return
-            offers[index]["state"] = "running"
+            raw_target = offer.get("target")
+            target = BrowserTarget.model_validate(raw_target) if raw_target else None
+            if target is None and step.action not in BROWSER_READ_ACTIONS:
+                # Offered before fingerprints were kept: nobody knows what the number is now.
+                offer["state"] = "refused"
+                entry.offers = offers
+                line = f"⚠️ Не нажимаю «{taken.label}»: кнопка устарела. Попроси меня ещё раз."
+                await self._say(session, entry, line, key="offer")
+                await self._clear_taken(session, entry, offers)
+                return
+            offer["state"] = "running"
             entry.offers = offers
-            step = taken.browser
             chat_id, thread_id = entry.chat_id, entry.message_thread_id
-        assert browser is not None
         photos: list[bytes] = []
+        page: BrowserPage | None = None
         try:
-            result = await browser.act(_browser_payload(step))
+            result = await browser.confirm(_browser_payload(step), target)
+        except BrowserOutcomeUnknown:
+            state, line = "unknown", _BROWSER_UNKNOWN.format(label=taken.label)
+        except BrowserRefused as error:
+            why = next(
+                (text for code, text in _BROWSER_REFUSALS.items() if code in str(error)),
+                str(error),
+            )
+            state = "refused"
+            line = f"⚠️ «{taken.label}» не выполнено: {why}. Попроси меня посмотреть ещё раз."
         except BrowserError as error:
-            state, line = "open", f"⚠️ Браузер не справился ({error}). Можно нажать ещё раз."
+            # It never reached the browser, so another tap cannot do it twice.
+            state, line = "open", f"⚠️ Браузер недоступен ({error}). Можно нажать ещё раз."
         else:
             state = "done"
+            page = take_page(result)
             shot = result.get("screenshot_b64")
             if isinstance(shot, str) and shot:
                 with contextlib.suppress(binascii.Error, ValueError):
@@ -1898,16 +2011,15 @@ class AssistantWorker:
                 return
             offers = [dict(offer) for offer in entry.offers]
             offers[index]["state"] = state
+            if page is not None:
+                # A field filled on the owner's word must not make the form's button look changed.
+                for other in offers:
+                    if other["state"] == "open" and other.get("target"):
+                        known = BrowserTarget.model_validate(other["target"])
+                        other["target"] = page.refreshed(known).model_dump(mode="json")
             entry.offers = offers
             await self._say(session, entry, line, key="offer")
-            actionable = [o for o in offers if o["kind"] in _OFFER_ICONS and o["state"] == "open"]
-            if not actionable and entry.telegram_message_id is not None:
-                await schedule(
-                    session,
-                    operation="reply",
-                    key=f"assistant:clear:{entry.id}",
-                    payload={"clear": entry.telegram_message_id, "chat_id": entry.chat_id},
-                )
+            await self._clear_taken(session, entry, offers)
         if photos and self._send_photo is not None:
             with contextlib.suppress(Exception):
                 await self._send_photo(
@@ -1917,6 +2029,19 @@ class AssistantWorker:
                     caption=None,
                     reply_to=None,
                 )
+
+    async def _clear_taken(
+        self, session: AsyncSession, entry: AssistantEntry, offers: Sequence[dict[str, Any]]
+    ) -> None:
+        """Take the buttons away once none of the offers can be acted on."""
+        actionable = [o for o in offers if o["kind"] in _OFFER_ICONS and o["state"] == "open"]
+        if not actionable and entry.telegram_message_id is not None:
+            await schedule(
+                session,
+                operation="reply",
+                key=f"assistant:clear:{entry.id}",
+                payload={"clear": entry.telegram_message_id, "chat_id": entry.chat_id},
+            )
 
     async def _button(self, payload: dict[str, Any]) -> None:
         entry_id = uuid.UUID(payload["entry_id"])
@@ -2466,6 +2591,17 @@ def topic_link(chat_id: int, thread_id: int) -> str:
     return f"https://t.me/c/{internal}/{thread_id}"
 
 
+def _with_held_steps(turn: Turn) -> Turn:
+    """Steps the model still wants to take itself wait for the owner like the confirmed ones."""
+    held = [step for step in turn.browser if step.action not in BROWSER_READ_ACTIONS]
+    known = [_browser_payload(step) for step in turn.browser_confirm]
+    held = [step for step in held if _browser_payload(step) not in known]
+    if not held:
+        return turn
+    steps = [*turn.browser_confirm, *held][:_BROWSER_OFFERS]
+    return turn.model_copy(update={"browser_confirm": steps})
+
+
 def _browser_payload(step: BrowserAction) -> dict[str, Any]:
     return step.model_dump(exclude={"label"}, exclude_none=True)
 
@@ -2474,6 +2610,26 @@ def _browser_summary(step: BrowserAction) -> str:
     target = step.url or (f"#{step.ref}" if step.ref is not None else step.selector) or ""
     value = f" «{step.value}»" if step.value and step.action in ("fill", "select", "press") else ""
     return f"{step.action} {target}{value}".strip()[:300]
+
+
+def _browser_notice(step: BrowserAction, target: BrowserTarget | None) -> str:
+    """What the owner agrees to, from the page itself. Its words get no formatting."""
+    if target is None:
+        return _plain(_browser_summary(step), 300)
+    element = target.element
+    name = element.text or element.placeholder or element.name or element.href or element.tag
+    parts = [f"{_BROWSER_VERBS[step.action]} «{_plain(name, 80)}»"]
+    if step.action != "click":
+        parts[0] += f": {_plain(step.value or '', 200)}"
+    parts.append(_plain(target.page, 200))
+    form = element.form.partition(" ")[2]
+    if form and form.split("?", 1)[0] != target.page.split("?", 1)[0]:
+        parts.append(f"форма уходит на {_plain(form, 200)}")
+    return " · ".join(parts)
+
+
+def _plain(text: str, limit: int) -> str:
+    return _clipped(" ".join(text.translate(_NO_MARKUP).split()), limit)
 
 
 def _age(waited: timedelta) -> str:

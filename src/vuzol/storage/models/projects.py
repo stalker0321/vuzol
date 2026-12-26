@@ -372,6 +372,12 @@ class DetachedRun(IdentityMixin, TimestampMixin, Base):
             "AND approved_by_user_id IS NOT DISTINCT FROM owner_user_id)",
             name="detached_run_approval",
         ),
+        CheckConstraint(
+            "CASE WHEN batch_profile IS NULL THEN max_requests IS NULL "
+            "ELSE compute_target IS NULL AND max_requests IS NOT NULL "
+            "AND max_requests BETWEEN 1 AND 50000 END",
+            name="detached_run_batch",
+        ),
         Index("ix_detached_runs_recent", "project_id", "created_at"),
         # One writer of a project's /data/outputs at a time.
         Index(
@@ -442,6 +448,22 @@ class DetachedRun(IdentityMixin, TimestampMixin, Base):
         BigInteger, nullable=False, default=0, server_default="0"
     )
     error_base_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    # Model calls through the run's own proxy, which counts them; unset: no model access.
+    batch_profile: Mapped[str | None] = mapped_column(String(100))
+    max_requests: Mapped[int | None] = mapped_column(Integer)
+    batch_requests: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    batch_input_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    batch_output_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    # Answers that named no usage: the token counts miss them.
+    batch_unmetered: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default="0"
     )
     last_progress_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

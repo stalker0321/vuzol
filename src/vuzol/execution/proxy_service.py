@@ -818,7 +818,7 @@ def _render_policy(
     llm_bridge: dict[str, Any] | None = None,
 ) -> bytes:
     unique = sorted({(target.hostname, target.port) for target in targets})
-    if not unique:
+    if not unique and llm_bridge is None:
         raise ProxyServiceError("proxy policy cannot be empty")
     body: dict[str, Any] = {
         "version": 1,

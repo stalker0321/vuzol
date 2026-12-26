@@ -1242,7 +1242,9 @@ class ProviderStepHandler:
                         "When using httpx or openai AsyncOpenAI inside Python, passing "
                         "trust_env=False (or httpx.AsyncClient(trust_env=False)) avoids proxy env "
                         "conflicts with VUZOL_BATCH_BASE_URL, though both modes are supported. "
-                        "Handle HTTP 429 retries/backoff and checkpoint partial results to disk."
+                        "Handle HTTP 429 retries/backoff and checkpoint partial results to disk. "
+                        "HTTP 402 with code bridge_request_limit_exceeded means the request cap "
+                        "is used up: save and stop, a retry cannot succeed."
                     )
                     context = (
                         *context,

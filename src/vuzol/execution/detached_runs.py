@@ -188,6 +188,16 @@ def record_progress(run: DetachedRun, progress: Progress, now: datetime) -> RunE
 
 
 @dataclass(frozen=True, slots=True)
+class BatchUsage:
+    """What the run's proxy has counted since it started."""
+
+    requests: int
+    input_tokens: int
+    output_tokens: int
+    unmetered: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class Observation:
     status: Literal["running", "exited", "missing"]
     exit_code: int | None = None
@@ -197,6 +207,7 @@ class Observation:
     waiting: bool = False
     spent_usd: Decimal | None = None
     reason: str | None = None
+    batch: BatchUsage | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +231,36 @@ def duration_text(seconds: float) -> str:
 
 def usd(amount: Decimal) -> str:
     return f"${amount.quantize(Decimal('0.01'))}"
+
+
+def record_batch(run: DetachedRun, usage: BatchUsage | None) -> None:
+    """Take over the proxy's totals; they never go back."""
+    if usage is None:
+        return
+    run.batch_requests = max(run.batch_requests, usage.requests)
+    run.batch_input_tokens = max(run.batch_input_tokens, usage.input_tokens)
+    run.batch_output_tokens = max(run.batch_output_tokens, usage.output_tokens)
+    run.batch_unmetered = max(run.batch_unmetered, usage.unmetered)
+
+
+def tokens_text(count: int) -> str:
+    if count < 1_000:
+        return str(count)
+    if count < 1_000_000:
+        return f"{count // 1_000} тыс."
+    return f"{count / 1_000_000:.1f} млн".replace(".", ",")
+
+
+def batch_text(run: DetachedRun) -> str:
+    """Model calls in one line, for the card and the lead."""
+    text = (
+        f"запросов {run.batch_requests} из {run.max_requests}, "
+        f"токенов: {tokens_text(run.batch_input_tokens)} на входе, "
+        f"{tokens_text(run.batch_output_tokens)} на выходе"
+    )
+    if run.batch_unmetered:
+        text += f" (ещё {run.batch_unmetered} ответов без счёта токенов)"
+    return text
 
 
 def over_budget(run: DetachedRun) -> bool:
@@ -253,6 +294,7 @@ def observe(run: DetachedRun, seen: Observation, now: datetime) -> RunEvent | No
     run.last_seen_at = now
     if seen.spent_usd is not None:
         run.spent_usd = max(seen.spent_usd, run.spent_usd or Decimal(0))
+    record_batch(run, seen.batch)
     if seen.waiting:
         # Neither limit runs, and nothing is billed, until the target has a machine.
         run.started_at = run.last_progress_at = now
@@ -427,6 +469,7 @@ def record_state(session: AsyncSession, run: DetachedRun, previous: str | None, 
                     if run.compute_target is not None
                     else {}
                 ),
+                **({"batch": _batch_view(run)} if run.batch_profile is not None else {}),
             },
         )
     )
@@ -446,6 +489,8 @@ async def finish(session: AsyncSession, run: DetachedRun, now: datetime, *, acto
         summary += (
             f" Получено файлов: {files}. Потрачено примерно {usd(run.spent_usd or Decimal(0))}."
         )
+    if run.batch_profile is not None:
+        summary += f" Модель {run.batch_profile}: {batch_text(run)}."
     run.result_summary = f"{summary} {run.progress_note}" if run.progress_note else summary
     record_state(session, run, previous, actor)
     await enqueue_card(session, run)
@@ -709,6 +754,7 @@ class DetachedRunPoller:
                 # Stopped while we were looking; keep the last numbers.
                 if seen.progress is not None:
                     record_progress(row, seen.progress, self._clock())
+                record_batch(row, seen.batch)
                 return row
             before = _shown(row)
             band = row.last_milestone_percent
@@ -763,6 +809,7 @@ class DetachedRunPoller:
             row = await self._locked(session, run.id)
             if seen.progress is not None:
                 record_progress(row, seen.progress, self._clock())
+            record_batch(row, seen.batch)
             if seen.spent_usd is not None:
                 row.spent_usd = max(seen.spent_usd, row.spent_usd or Decimal(0))
             if tail:
@@ -817,7 +864,8 @@ class DetachedRunPoller:
 def _abandoned() -> ColumnElement[bool]:
     """Ended runs whose container may still be going: the node was away until the deadline."""
     return (
-        DetachedRun.container_id.is_not(None)
+        # A proxy may be left even where the program was never started.
+        (DetachedRun.container_id.is_not(None) | DetachedRun.batch_profile.is_not(None))
         & DetachedRun.outputs_collected_at.is_(None)
         & (DetachedRun.finished_at > func.now() - timedelta(days=30))
     )
@@ -834,7 +882,8 @@ def _joined(first: str | None, second: str) -> str:
 def _shown(run: DetachedRun) -> tuple[object, ...]:
     share = percent(run.done_count, run.total_count)
     spent = usd(run.spent_usd) if run.spent_usd is not None else None
-    return (run.done_count if share is None else share, run.error_count, run.progress_note, spent)
+    done = run.done_count if share is None else share
+    return (done, run.error_count, run.progress_note, spent, run.batch_requests)
 
 
 def _unseen(run: DetachedRun, now: datetime) -> bool:
@@ -852,6 +901,17 @@ def resumable(run: DetachedRun) -> bool:
         and run.checkpoint_path is not None
         and run.outputs_collected_at is not None
     )
+
+
+def _batch_view(run: DetachedRun) -> dict[str, Any]:
+    return {
+        "profile": run.batch_profile,
+        "requests": run.batch_requests,
+        "max_requests": run.max_requests,
+        "input_tokens": run.batch_input_tokens,
+        "output_tokens": run.batch_output_tokens,
+        "answers_without_usage": run.batch_unmetered,
+    }
 
 
 def run_view(run: DetachedRun, now: datetime) -> dict[str, Any]:
@@ -884,6 +944,8 @@ def run_view(run: DetachedRun, now: datetime) -> dict[str, Any]:
             "approved_by_owner": run.approved_at is not None,
         }
         view["artifacts"] = run.artifacts
+    if run.batch_profile is not None:
+        view["batch"] = _batch_view(run)
     if run.state in ACTIVE_STATES:
         view["ending_as"] = run.outcome
         view["eta_seconds"] = eta_seconds(run, now)

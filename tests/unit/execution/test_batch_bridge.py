@@ -27,9 +27,10 @@ from vuzol.execution.connect_proxy import (
     ConnectProxyPolicy,
     _BridgeState,
     _handle_client,
+    _UsageMeter,
 )
 from vuzol.execution.egress import AllowedConnectTarget
-from vuzol.execution.proxy_service import _render_policy
+from vuzol.execution.proxy_service import ProxyServiceError, _render_policy
 
 
 def _base_policy_dict() -> dict[str, object]:
@@ -215,6 +216,8 @@ def test_build_batch_bridge_spec_pi_and_openai_compatible(
     assert pi_spec.sandbox_env["VUZOL_BATCH_API_KEY"] == pi_spec.proxy_config["token"]
     assert pi_spec.sandbox_env["VUZOL_BATCH_MODEL"] == "deepseek-v4.1-flash"
     assert pi_spec.sandbox_env["VUZOL_BATCH_MAX_CONCURRENCY"] == "40"
+    assert pi_spec.sandbox_env["VUZOL_BATCH_MAX_REQUESTS"] == "1000"
+    assert "sk-go-test" not in json.dumps(pi_spec.sandbox_env)
 
     api_spec = build_batch_bridge_spec("inbox-flash-a", registries, resolver)
     assert api_spec.allowed_hosts == ("api.deepseek.com",)
@@ -349,14 +352,16 @@ async def test_connect_proxy_bridge_auth_model_limit_and_relay(tmp_path: Path) -
             )
             assert r200b.startswith(b"HTTP/1.1 200 OK")
 
-            r429 = await _raw_http(
+            capped = await _raw_http(
                 proxy_port,
                 b"POST /v1/chat/completions HTTP/1.1\r\nHost: vuzol-proxy:8888\r\n"
                 b"Authorization: Bearer ephemeral-secret\r\n"
                 + f"Content-Length: {len(good_body)}\r\n\r\n".encode("ascii")
                 + good_body,
             )
-            assert r429.startswith(b"HTTP/1.1 429 Too Many Requests")
+            # Not a rate limit: a client that retries 429 would never stop.
+            assert capped.startswith(b"HTTP/1.1 402 Payment Required")
+            assert b"bridge_request_limit_exceeded" in capped
     finally:
         proxy_srv.close()
         await proxy_srv.wait_closed()
@@ -398,7 +403,7 @@ async def test_a_request_still_sending_its_body_already_counts(tmp_path: Path, e
             while state.request_count == 0:  # noqa: ASYNC110
                 await asyncio.sleep(0.01)
         # The only slot is taken, although the first body has not arrived.
-        assert (await _raw_http(port, head + b"{}")).startswith(b"HTTP/1.1 429")
+        assert (await _raw_http(port, head + b"{}")).startswith(b"HTTP/1.1 402")
 
         # Nothing went upstream, so the slot comes back.
         if ending == "invalid_body":
@@ -412,3 +417,136 @@ async def test_a_request_still_sending_its_body_already_counts(tmp_path: Path, e
     finally:
         proxy.close()
         await proxy.wait_closed()
+
+
+JSON_HEAD = ["HTTP/1.1 200 OK", "Content-Type: application/json"]
+STREAM_HEAD = ["HTTP/1.1 200 OK", "Content-Type: text/event-stream"]
+USAGE = {"prompt_tokens": 1200, "completion_tokens": 34, "total_tokens": 1234}
+
+
+def _metered(head: list[str], body: bytes, step: int) -> tuple[int, int] | None:
+    meter = _UsageMeter(head)
+    for start in range(0, len(body), step):
+        meter.feed(body[start : start + step])
+    return meter.usage()
+
+
+@pytest.mark.parametrize("step", [1, 7, 100_000])
+def test_usage_is_read_from_every_kind_of_answer(step: int) -> None:
+    plain = json.dumps(
+        {"choices": [{"message": {"content": "a\r\n0\r\n"}}], "usage": USAGE}
+    ).encode()
+    assert _metered(JSON_HEAD, plain, step) == (1200, 34)
+    parts = [plain[:10], plain[10:]]
+    chunked = b"".join(b"%x;ext=1\r\n%s\r\n" % (len(part), part) for part in parts)
+    head = [*JSON_HEAD, "Transfer-Encoding: chunked"]
+    assert _metered(head, chunked + b"0\r\n\r\n", step) == (1200, 34)
+    early = json.dumps({"usage": {"prompt_tokens": 1200, "completion_tokens": 1}})
+    events = f"data: {early}\n\ndata: {json.dumps({'usage': USAGE})}\n\ndata: [DONE]\n\n"
+    # A stream repeats a growing total: the last one counts, not their sum.
+    assert _metered(STREAM_HEAD, events.encode(), step) == (1200, 34)
+
+
+def test_unreadable_usage_is_none_and_not_zero() -> None:
+    for body in (
+        b"",
+        b"[]",
+        b"not json",
+        b'{"choices": []}',
+        b'{"usage": null}',
+        b'{"usage": {"prompt_tokens": -1, "completion_tokens": 2}}',
+        b'{"usage": {"prompt_tokens": true, "completion_tokens": 2}}',
+        b'{"pad": "' + b"x" * 1_100_000 + b'", "usage": ' + json.dumps(USAGE).encode() + b"}",
+    ):
+        assert _metered(JSON_HEAD, body, 65_536) is None
+    assert _metered([*JSON_HEAD, "Transfer-Encoding: chunked"], b"zz\r\n", 10) is None
+
+
+@pytest.mark.anyio
+async def test_proxy_sums_usage_and_stops_at_the_cap_without_a_way_out(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bridge = {
+        "token": "ephemeral-secret",
+        "upstream_host": "opencode.ai",
+        "upstream_port": 443,
+        "upstream_path_prefix": "/v1",
+        "upstream_api_key": "real-upstream-key",
+        "allowed_models": ["m"],
+        "max_concurrency": 4,
+        "max_requests": 4,
+        "request_timeout_seconds": 10,
+    }
+    policy_path = tmp_path / "policy.json"
+    # A detached run's policy: no CONNECT target at all.
+    policy_path.write_bytes(_render_policy((), llm_bridge=bridge))
+    policy = ConnectProxyPolicy.load(policy_path)
+    assert policy.targets == frozenset() and policy.llm_bridge is not None
+    state = _BridgeState(policy.llm_bridge)
+    answers = [
+        (200, json.dumps({"usage": USAGE}).encode()),
+        (429, json.dumps({"usage": USAGE}).encode()),
+        (200, b'{"choices": []}'),
+        (200, json.dumps({"usage": USAGE}).encode()),
+    ]
+
+    async def upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        status, body = answers.pop(0)
+        writer.write(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\r\n".encode())
+        writer.write(body)
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+    target = server.sockets[0].getsockname()
+
+    async def fake_resolve(_host: str, _port: int) -> tuple[int, tuple[object, ...]]:
+        return 2, target
+
+    async def fake_open(
+        _family: int, sockaddr: tuple[object, ...], _seconds: float, **_kwargs: object
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        return await asyncio.open_connection(*sockaddr)  # type: ignore[arg-type]
+
+    proxy = await asyncio.start_server(
+        lambda reader, writer: _handle_client(reader, writer, policy, state), "127.0.0.1", 0
+    )
+    port = proxy.sockets[0].getsockname()[1]
+    ask = (
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: vuzol-proxy:8888\r\n"
+        b"Authorization: Bearer ephemeral-secret\r\nContent-Length: 2\r\n\r\n{}"
+    )
+    try:
+        with (
+            patch("vuzol.execution.connect_proxy._resolve_public", fake_resolve),
+            patch("vuzol.execution.connect_proxy._open_pinned_connection", fake_open),
+        ):
+            statuses = [(await _raw_http(port, ask)).split(b" ")[1] for _ in range(6)]
+            tunnel = b"CONNECT opencode.ai:443 HTTP/1.1\r\nHost: opencode.ai:443\r\n\r\n"
+            assert (await _raw_http(port, tunnel)).startswith(b"HTTP/1.1 403")
+    finally:
+        for listener in (proxy, server):
+            listener.close()
+            await listener.wait_closed()
+    # The upstream's own rate limit is passed on; the cap is told apart from it.
+    assert statuses == [b"200", b"429", b"200", b"200", b"402", b"402"]
+    lines = capsys.readouterr().out.splitlines()
+    assert json.loads(lines[-1]) == {
+        "vuzol_batch_usage": {
+            "requests": 4,
+            "input_tokens": 2400,
+            "output_tokens": 68,
+            "unmetered": 1,
+        }
+    }
+    assert "secret" not in "".join(lines) and "key" not in "".join(lines)
+
+
+def test_only_a_bridge_may_have_no_targets(tmp_path: Path) -> None:
+    with pytest.raises(ProxyServiceError):
+        _render_policy(())
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({**_base_policy_dict(), "targets": []}))
+    with pytest.raises(ConnectProxyError):
+        ConnectProxyPolicy.load(policy)

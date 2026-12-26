@@ -15,6 +15,7 @@ from vuzol.execution.detached_runs import (
     ACTIVE_STATES,
     LOCAL_NODE,
     UNSEEN_AFTER,
+    batch_text,
     duration_text,
     enqueue_card,
     eta_seconds,
@@ -169,6 +170,8 @@ def card_html(run: DetachedRun, now: datetime) -> str:
     if run.max_spend_usd is not None and run.approved_at is not None:
         spent = usd(run.spent_usd or Decimal(0))
         lines.append(f"Потрачено примерно {spent} из {usd(run.max_spend_usd)}")
+    if run.batch_profile is not None:
+        lines.append(f"Модель {telegram_html(run.batch_profile)}: {batch_text(run)}")
     if run.artifacts:
         lines.append(f"Получено файлов: {run.artifacts['total_files']}")
     if run.error_summary and (run.state in _FINAL_TEXT or run.outcome is not None):

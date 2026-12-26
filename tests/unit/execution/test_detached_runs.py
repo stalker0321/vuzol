@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from vuzol.execution import detached_containers
+from vuzol.execution.batch_bridge import BatchBridgeSpec
+from vuzol.execution.detached_bridge import DetachedBridge, parse_usage, proxy_name
 from vuzol.execution.detached_containers import (
     DetachedContainers,
     create_arguments,
@@ -21,6 +23,7 @@ from vuzol.execution.detached_containers import (
     run_labels,
 )
 from vuzol.execution.detached_runs import (
+    BatchUsage,
     DetachedRunPoller,
     LaunchRefused,
     Observation,
@@ -412,6 +415,7 @@ def docker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any, FakeDo
             data_root=tmp_path / "data",
             sandbox_seccomp_profile=SECCOMP,
             sandbox_seccomp_profile_sha256="0" * 64,
+            proxy_image=None,
         ),
     )
     registries = SimpleNamespace(
@@ -494,10 +498,220 @@ async def test_stop_and_cleanup_can_be_repeated(docker: Any) -> None:
     assert await containers.stop(fake.run) is False
 
 
+# --- the run's LLM proxy ---
+
+
+def batch_run(**changes: Any) -> DetachedRun:
+    return make_run(
+        **{
+            "batch_profile": "pi-opencode-go-a",
+            "max_requests": 10_000,
+            "batch_requests": 0,
+            "batch_input_tokens": 0,
+            "batch_output_tokens": 0,
+            "batch_unmetered": 0,
+            **changes,
+        }
+    )
+
+
+class BridgeDocker:
+    """A daemon with containers, networks and volumes, as the bridge and the run use it."""
+
+    def __init__(self) -> None:
+        self.containers: dict[str, str] = {}
+        self.networks: set[str] = set()
+        self.volumes: set[str] = set()
+        self.log = ""
+        self.exits_at_start = False
+        self.calls: list[tuple[str, ...]] = []
+
+    async def __call__(self, _socket: Path, *args: str, **_kwargs: Any) -> str:
+        self.calls.append(args)
+        text = " ".join(args)
+        match args[0]:
+            case "ps":
+                name = next(a for a in args if a.startswith("name=")).removeprefix("name=^/?")[:-1]
+                if name not in self.containers:
+                    return ""
+                return self.containers[name] if "{{.State}}" in args else name
+            case "create":
+                self.containers[args[2]] = "created"
+            case "start":
+                self.containers[args[1]] = "exited" if self.exits_at_start else "running"
+            case "stop":
+                self.containers[args[-1]] = "exited"
+            case "rm":
+                del self.containers[args[-1]]
+            case "exec" if self.containers[args[1]] != "running":
+                raise SandboxError("failed: exec")
+            case "logs":
+                return self.log
+            case "container":
+                return json.dumps(
+                    [
+                        {
+                            "Id": args[2],
+                            "State": {"Status": self.containers[args[2]], "ExitCode": 0},
+                            "Config": {"Labels": self.labels},
+                        }
+                    ]
+                )
+            case "network" if args[1] == "create":
+                self.networks.add(args[-1])
+            case "network" if args[1] == "ls":
+                assert all(f"label={key}={value}" in text for key, value in self.labels.items())
+                return "\n".join(self.networks)
+            case "network" if args[1] == "rm":
+                self.networks.remove(args[2])
+            case "volume" if args[1] == "create":
+                self.volumes.add(args[-1])
+            case "volume" if args[1] == "ls":
+                return "\n".join(self.volumes)
+            case "volume" if args[1] == "rm":
+                self.volumes.remove(args[-1])
+        return ""
+
+    labels: dict[str, str]
+
+
+@pytest.fixture
+def bridged(docker: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, BridgeDocker, DetachedRun]:
+    containers, _single = docker
+    run, fake = batch_run(container_id=None), BridgeDocker()
+    fake.labels = run_labels(run)
+    for module in ("detached_containers", "detached_bridge", "node"):
+        monkeypatch.setattr(f"vuzol.execution.{module}._docker", fake)
+    spec = BatchBridgeSpec(
+        proxy_config={"upstream_api_key": "sk-real", "token": "ephemeral"},
+        sandbox_env={"VUZOL_BATCH_API_KEY": "ephemeral"},
+        allowed_hosts=("opencode.ai",),
+    )
+    monkeypatch.setattr(DetachedBridge, "_spec", lambda _self, _run: spec)
+    monkeypatch.setattr(containers._bridge, "_image", "sha256:" + "b" * 64)
+    return containers, fake, run
+
+
+@pytest.mark.anyio
+async def test_the_key_goes_to_the_proxy_and_only_there(bridged: Any, tmp_path: Path) -> None:
+    containers, fake, run = bridged
+    volumes = containers._volumes(run)
+    written = AsyncMock()
+    volumes.write = written
+    spec = await containers._bridge.create(run, Path("/s"), volumes, IMAGE, run_labels(run))
+    policy = written.await_args_list[0].args[2]
+    assert b"sk-real" in policy and json.loads(policy)["targets"] == []
+    assert "sk-real" not in str(fake.calls)
+
+    name = proxy_name(run)
+    assert fake.containers == {name: "running"} and fake.volumes == {f"{name}-policy"}
+    inside, outside = f"{run.container_name}-internal", f"{run.container_name}-egress"
+    creates = {call[-1]: call for call in fake.calls if call[:2] == ("network", "create")}
+    assert "--internal" in creates[inside] and "--internal" not in creates[outside]
+    assert ("network", "connect", "--alias", "vuzol-proxy", inside, name) in fake.calls
+    proxy = " ".join(next(call for call in fake.calls if call[0] == "create"))
+    assert f"--network {outside}" in proxy and "--restart" not in proxy
+    assert "--read-only" in proxy and "--cap-drop ALL" in proxy
+
+    # The program joins the internal network alone, with nothing but the ephemeral token.
+    environment = run_environment(run, {}, spec.sandbox_env)
+    profile = tmp_path / "seccomp.json"
+    profile.write_text("{}")
+    profile.chmod(0o600)
+    sandbox = _spec(run, profile).model_copy(
+        update={
+            "network_disabled": False,
+            "proxy_network": inside,
+            "https_proxy_url": "http://vuzol-proxy:8888",
+            "environment": environment,
+        }
+    )
+    program = " ".join(create_arguments(run, sandbox, {}))
+    assert f"--network {inside}" in program and outside not in program
+    assert "VUZOL_BATCH_API_KEY=ephemeral" in program and "sk-real" not in program
+
+
+@pytest.mark.anyio
+async def test_a_restarted_executor_finds_the_proxy_and_the_end_removes_it(bridged: Any) -> None:
+    containers, fake, run = bridged
+    name = proxy_name(run)
+    await containers._bridge.create(run, Path("/s"), AsyncMock(), IMAGE, run_labels(run))
+    fake.volumes = {f"{name}-policy"}
+    fake.containers[run.container_name] = "running"
+    fake.log = (
+        '{"vuzol_batch_usage":{"requests":7,"input_tokens":9,"output_tokens":3,"unmetered":1}}\n'
+    )
+    before = len(fake.calls)
+
+    # Nothing about the proxy is in memory: another instance sees the same.
+    containers._bridge = DetachedBridge(None, None, None)  # type: ignore[arg-type]
+    assert await containers.launch(run) == run.container_name
+    seen = await containers.observe(run)
+    assert (seen.status, seen.batch) == ("running", BatchUsage(7, 9, 3, 1))
+    assert not [call for call in fake.calls[before:] if call[0] in {"create", "start", "rm"}]
+
+    assert await containers.stop(run) is True
+    assert set(fake.containers.values()) == {"exited"}
+    assert (await containers.observe(run)).batch == BatchUsage(7, 9, 3, 1)
+    for _again in range(2):
+        await containers.cleanup(run)
+        assert (fake.containers, fake.networks, fake.volumes) == ({}, set(), set())
+
+
+@pytest.mark.anyio
+async def test_a_dead_proxy_ends_the_run(bridged: Any) -> None:
+    containers, fake, run = bridged
+    fake.containers = {run.container_name: "running", proxy_name(run): "exited"}
+    seen = await containers.observe(run)
+    assert observe(run, seen, START) is None
+    assert run.outcome == "failed" and "Посредник модели" in (run.error_summary or "")
+    # The program's own end is not blamed on the proxy.
+    fake.containers[run.container_name] = "exited"
+    assert (await containers.observe(run)).status == "exited"
+
+
+@pytest.mark.anyio
+async def test_a_run_given_up_on_leaves_no_key_behind(bridged: Any) -> None:
+    containers, fake, run = bridged
+    name = proxy_name(run)
+    fake.containers = {run.container_name: "running", name: "running"}
+    fake.volumes = {f"{name}-policy", f"{run.container_name}-outputs"}
+    run.finished_at = START
+    assert await containers.stop(run) is True
+    assert fake.containers == {run.container_name: "exited"}
+    assert fake.volumes == {f"{run.container_name}-outputs"}
+
+
+@pytest.mark.anyio
+async def test_a_proxy_that_refuses_its_policy_is_final(bridged: Any) -> None:
+    containers, fake, run = bridged
+    fake.exits_at_start = True
+    with pytest.raises(LaunchRefused, match="обнови его образ"):
+        await containers._bridge.create(run, Path("/s"), AsyncMock(), IMAGE, run_labels(run))
+    containers._bridge._image = None
+    with pytest.raises(LaunchRefused, match="посредник"):
+        await containers._bridge.create(run, Path("/s"), AsyncMock(), IMAGE, run_labels(run))
+
+
+def test_usage_totals_only_grow() -> None:
+    assert parse_usage("") is None and parse_usage("Traceback\n") is None
+    run = batch_run()
+    for usage in (BatchUsage(9, 900, 90, 1), None, BatchUsage(2, 200, 20)):
+        observe(run, Observation("running", batch=usage), START)
+    assert (run.batch_requests, run.batch_input_tokens, run.batch_output_tokens) == (9, 900, 90)
+    assert run.batch_unmetered == 1
+
+
 def test_deployed_runner_does_not_wait_for_detached_runs() -> None:
     script = (REPO / "deploy/production/vuzol-deploy-runner.sh").read_text()
     pattern = script.split("grep -v -E '", 1)[1].split("'", 1)[0]
-    names = [container_name(uuid.uuid4()), "vuzol-browser", "vuzol-browser-2", "vuzol-step-1"]
+    names = [
+        container_name(uuid.uuid4()),
+        proxy_name(make_run()),
+        "vuzol-browser",
+        "vuzol-browser-2",
+        "vuzol-step-1",
+    ]
     left = subprocess.run(
         ["grep", "-v", "-E", pattern],
         input="\n".join(names),

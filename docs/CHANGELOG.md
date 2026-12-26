@@ -4,6 +4,16 @@ This file records completed implementation changes, not plans or speculative ide
 
 ## 2026-12-26
 
+- The browser service itself refuses to click, type or press without an approved step. `/action` only
+  reads and opens; `/confirm` takes the step the owner pressed a button for and checks the page
+  address, the element's role, name, text and form target, and the values already typed. A changed or
+  ambiguous element is refused with 409. A step whose answer was lost becomes `unknown` and is never
+  offered again as if it had not run. `vuzol-browser` must be rebuilt; an old one refuses confirmed
+  steps.
+- A detached run can call a batch model (migration `d8f0b2c4e6a9`): `batch_profile` must be named in
+  the approved plan, `max_requests` goes up to 50,000. A proxy container of its own holds the key and
+  is the program's only network. Requests and tokens are in the row and on the card. The LLM bridge
+  now answers 402 instead of 429 when its request cap is used up. The proxy image must be rebuilt.
 - A Telegram deploy needs an approved database row (migration `c6e8a0b2d4f7`, `deploy_requests`),
   which the host runner claims once, and only a full SHA is accepted. The `worker` container no
   longer sees the deploy queue. A deploy is cut off after 45 minutes and reported, never repeated.

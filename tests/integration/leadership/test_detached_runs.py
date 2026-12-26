@@ -7,12 +7,16 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
+import psycopg
 import pytest
+from alembic import command as alembic
+from alembic.config import Config
 from sqlalchemy import func, select
 from tests.integration.leadership.test_managed_goal_flow import (
     CHAT,
     OWNER,
     PROJECT,
+    TEST_REPOSITORY_ROOT,
     THREAD,
     _enable,
     _factory,
@@ -20,9 +24,12 @@ from tests.integration.leadership.test_managed_goal_flow import (
     _session,
     _worker,
 )
+from tests.integration.leadership.test_plan_revisions import approve_plan, plan_items
 from tests.integration.leadership.test_task_control import command
 
+from vuzol.config import get_settings
 from vuzol.execution.detached_runs import (
+    BatchUsage,
     Collected,
     DetachedRunPoller,
     LaunchRefused,
@@ -33,11 +40,16 @@ from vuzol.execution.detached_runs import (
     recent_runs,
 )
 from vuzol.execution.sandbox import SandboxError
+from vuzol.leadership.batches import propose_plan
+from vuzol.leadership.detached_runs import runs_context
 from vuzol.leadership.model import LeadDecision
 from vuzol.leadership.persistence import ManagedGoal
+from vuzol.leadership.service import plan_draft_from_payload
 from vuzol.storage.models import DetachedRun, Event, TransactionalOutbox
+from vuzol.storage.unit_of_work import UnitOfWork
 from vuzol.telegram.controls import TelegramControlService
 from vuzol.telegram.delivery import TelegramDeliveryService
+from vuzol.telegram.detached_runs import card_html
 from vuzol.telegram.domain import ControlUpdate, IngressStatus
 
 pytestmark = [pytest.mark.postgresql, pytest.mark.anyio]
@@ -56,6 +68,7 @@ class Containers:
     def __init__(self):
         self.status, self.exit_code = "missing", None
         self.progress = None
+        self.batch = None
         self.away = False
         self.refuse = None
         self.has_data = True
@@ -82,7 +95,7 @@ class Containers:
 
     async def observe(self, run):
         self._reach()
-        return Observation(self.status, self.exit_code, progress=self.progress)
+        return Observation(self.status, self.exit_code, progress=self.progress, batch=self.batch)
 
     async def stop(self, run):
         self._reach()
@@ -530,3 +543,147 @@ async def test_cancelling_the_goal_stops_its_run_but_a_pause_does_not(postgres_d
             (view,) = await recent_runs(session, PROJECT)
             assert (view["state"], view["resumable"]) == ("cancelled", False)
             assert await recent_runs(session, "other") == []
+
+
+# --- model access ---
+
+BATCH = {"batch_profile": "pi-opencode-go-a", "max_requests": 10_000}
+
+
+async def propose(bench, *profiles):
+    """A plan whose items name these batch profiles; it still waits for the owner."""
+    plan = plan_items(len(profiles))
+    for item, profile in zip(plan["items"], profiles, strict=True):
+        item["batch_profile"] = profile
+    async with UnitOfWork(bench.factory) as uow:
+        goal = await uow.session.get(ManagedGoal, bench.goal_id, with_for_update=True)
+        await propose_plan(
+            uow, goal, plan_draft_from_payload({"plan": plan}), repository_path=TEST_REPOSITORY_ROOT
+        )
+
+
+async def test_model_access_needs_an_approved_item_with_the_same_profile(postgres_dsn):
+    async with bench_on(postgres_dsn) as bench:
+
+        async def denied(**changes):
+            result = await command(
+                bench.factory, bench.goal_id, "start_detached_run", {**START, **changes}
+            )
+            assert result.status == "denied"
+            return result.reason
+
+        assert await denied(**BATCH) == "detached_run_batch_not_approved"
+        await propose(bench, None, "pi-opencode-go-a")
+        # Proposed is not approved.
+        assert await denied(**BATCH) == "detached_run_batch_not_approved"
+        assert (await approve_plan(bench.factory, bench.goal_id)).code == "applied"
+        for changes, reason in (
+            ({**BATCH, "batch_profile": "inbox-flash-a"}, "detached_run_batch_not_approved"),
+            ({**BATCH, "max_requests": 50_001}, "detached_run_invalid"),
+            ({**BATCH, "max_requests": 0}, "detached_run_invalid"),
+            ({"max_requests": 100}, "detached_run_invalid"),
+        ):
+            assert await denied(**changes) == reason
+        async with bench.factory() as session:
+            goal = await session.get(ManagedGoal, bench.goal_id)
+            view = await runs_context(session, PROJECT, (), goal=goal)
+        assert view["batch_profiles"] == ["pi-opencode-go-a"]
+
+        await bench.start(**{**BATCH, "max_requests": 50_000})
+        run = await bench.run()
+        assert (run.batch_profile, run.max_requests) == ("pi-opencode-go-a", 50_000)
+
+
+async def test_an_offline_run_needs_no_plan_and_gets_no_model(postgres_dsn):
+    async with bench_on(postgres_dsn) as bench:
+        await bench.start()
+        run = await bench.run()
+        assert (run.batch_profile, run.max_requests, run.batch_requests) == (None, None, 0)
+
+
+async def test_usage_reaches_the_record_the_card_and_the_lead(postgres_dsn):
+    async with bench_on(postgres_dsn) as bench:
+        await propose(bench, None, "pi-opencode-go-a")
+        await approve_plan(bench.factory, bench.goal_id)
+        await bench.start(batch_profile="pi-opencode-go-a")
+        assert (await bench.run()).max_requests == 5_000
+        await bench.poll()
+        bench.docker.batch = BatchUsage(4_000, 9_000_000, 700_000)
+        await bench.poll(minutes=1)
+        # A new executor starts from the row; a look without totals takes nothing away.
+        bench.restart()
+        bench.docker.batch = None
+        run = await bench.poll(minutes=1)
+        assert (run.batch_requests, run.batch_input_tokens) == (4_000, 9_000_000)
+
+        # The cap is used up: the program saves its place and gives up.
+        bench.docker.report(60, checkpoint="ck.json")
+        bench.docker.batch = BatchUsage(5_000, 11_000_000, 900_000, 2)
+        bench.docker.status, bench.docker.exit_code = "exited", 1
+        run = await bench.poll(minutes=1)
+        assert run.state == "failed" and bench.docker.log == ["stop", "collect", "cleanup"]
+        assert (run.batch_requests, run.batch_output_tokens, run.batch_unmetered) == (
+            5_000,
+            900_000,
+            2,
+        )
+        assert "запросов 5000 из 5000, токенов: 11,0 млн на входе" in run.result_summary
+        assert "запросов 5000 из 5000" in card_html(run, bench.now)
+        async with bench.factory() as session:
+            (view,) = await recent_runs(session, PROJECT)
+        assert view["batch"] == {
+            "profile": "pi-opencode-go-a",
+            "requests": 5_000,
+            "max_requests": 5_000,
+            "input_tokens": 11_000_000,
+            "output_tokens": 900_000,
+            "answers_without_usage": 2,
+        }
+
+        resumed = await command(
+            bench.factory, bench.goal_id, "resume_detached_run", {"run_id": str(run.id)}
+        )
+        assert resumed.status == "applied"
+        again = await bench.run(uuid.UUID(resumed.result["detached_run_id"]))
+        assert (again.batch_profile, again.max_requests, again.batch_requests) == (
+            "pi-opencode-go-a",
+            5_000,
+            0,
+        )
+
+
+def test_batch_migration_round_trip(postgres_dsn, monkeypatch):
+    monkeypatch.setenv("VUZOL_DATABASE_DSN_REFERENCE", "env:VUZOL_DATABASE_DSN")
+    monkeypatch.setenv("VUZOL_DATABASE_DSN", postgres_dsn)
+    get_settings.cache_clear()
+    config = Config("alembic.ini")
+    dsn = postgres_dsn.replace("+psycopg", "", 1)
+    insert = (
+        "INSERT INTO detached_runs (id, project_id, goal_id, owner_user_id, chat_id, thread_id, "
+        "title, command, node, container_name, code_commit, progress_path, state, "
+        "stall_timeout_seconds, max_duration_seconds{columns}) VALUES (gen_random_uuid(), 'p', "
+        "gen_random_uuid(), 1, 1, 1, 't', '[]', 'local', 'c', 'x', 'p', 'completed', 60, 60"
+        "{values})"
+    )
+    batch = ", batch_profile, max_requests"
+    try:
+        alembic.downgrade(config, "c6e8a0b2d4f7")  # pragma: allowlist secret
+        with psycopg.connect(dsn) as connection:
+            connection.execute(insert.format(columns="", values=""))
+        alembic.upgrade(config, "head")
+        with psycopg.connect(dsn) as connection:
+            old = connection.execute(
+                "SELECT batch_profile, max_requests, batch_requests, batch_unmetered "
+                "FROM detached_runs"
+            ).fetchall()
+            assert old == [(None, None, 0, 0)]
+            connection.execute(insert.format(columns=batch, values=", 'm', 50000"))
+            for values in (", 'm', NULL", ", NULL, 5", ", 'm', 0", ", 'm', 50001"):
+                with pytest.raises(psycopg.errors.CheckViolation), connection.transaction():
+                    connection.execute(insert.format(columns=batch, values=values))
+        alembic.downgrade(config, "c6e8a0b2d4f7")  # pragma: allowlist secret
+        with psycopg.connect(dsn) as connection:
+            assert connection.execute("SELECT count(*) FROM detached_runs").fetchone() == (2,)
+    finally:
+        alembic.upgrade(config, "head")
+        get_settings.cache_clear()

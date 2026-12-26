@@ -34,7 +34,8 @@ A job of hours or days is not an agent step. The lead starts it with `start_deta
 row in `detached_runs` and a container named `vuzol-detached-<id>` on the chosen machine's
 Docker carry it from there (`vuzol.execution.detached_runs`, `detached_containers`).
 
-- **Container**: the project's sandbox image, limits and hardening, no network. The code is a
+- **Container**: the project's sandbox image, limits and hardening, no network unless the run
+  has a batch profile. The code is a
   read-only export of the integration branch's commit, `/data/inputs` is read-only and
   `/data/outputs` writable. On a node the outputs are copied there first and back at the end,
   within the node's `max_copy_back_bytes`.
@@ -46,6 +47,15 @@ Docker carry it from there (`vuzol.execution.detached_runs`, `detached_container
 - **Limits**: a run stalls when the content of the progress file does not change for
   `stall_timeout_seconds`, and fails at `max_duration_seconds` however well it goes. Neither
   is judged from an unreachable node except the total limit.
+- **Batch model** (`vuzol.execution.detached_bridge`): `batch_profile` is accepted only when an
+  unfinished item of the approved plan names the same profile. The run then gets its own proxy
+  container `<container>-llm` and an internal network where that proxy is the only other host.
+  The program sees `VUZOL_BATCH_*` with a one-run token; the API key exists only in the proxy.
+  `max_requests` (5,000 by default, at most 50,000) counts retries too. Past it the proxy answers
+  402 `bridge_request_limit_exceeded`, which a program must not retry; 429 still means "slow
+  down". The proxy adds up `usage` from the answers; the row and the card show requests and
+  tokens, and answers without `usage` are counted apart. The proxy outlives an executor restart
+  and goes with the run's container. If it dies while the program runs, the run fails.
 - **Lead wakeups**: at 25, 50 and 75%, on an error spike (at least 20 new errors and 20% of the
   work since the last milestone, once per milestone band) and at the end. Never on a poll.
 - **One writer**: a project has one active run. It waits until the project's coding sandboxes

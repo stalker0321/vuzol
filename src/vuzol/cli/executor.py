@@ -545,7 +545,8 @@ async def run() -> None:
         detached_runs = DetachedRunPoller(
             factory,
             build_run_lane(
-                settings, DetachedContainers(settings, runtime.registries, envelope_factory)
+                settings,
+                DetachedContainers(settings, runtime.registries, envelope_factory, resolver),
             ),
             owner=f"{owner}:detached-runs",
             poll_seconds=settings.execution.detached_run_poll_seconds,

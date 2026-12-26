@@ -45,6 +45,22 @@ def test_running_card_shows_progress_errors_and_eta() -> None:
     assert len(stop_buttons(run)[0][0][1].encode()) <= 64
 
 
+def test_card_shows_what_the_model_was_used_for() -> None:
+    usage = {
+        "batch_requests": 7520,
+        "batch_input_tokens": 17_240_000,
+        "batch_output_tokens": 2_400,
+        "batch_unmetered": 3,
+    }
+    run = make_run(batch_profile="pi-opencode-go-a", max_requests=10_000, last_seen_at=NOW, **usage)
+    line = (
+        "Модель pi-opencode-go-a: запросов 7520 из 10000, токенов: 17,2 млн на входе, "
+        "2 тыс. на выходе (ещё 3 ответов без счёта токенов)"
+    )
+    assert line in card_html(run, NOW).splitlines()
+    assert "Модель" not in card_html(make_run(), NOW)
+
+
 @pytest.mark.parametrize(
     ("changes", "status"),
     [

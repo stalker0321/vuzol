@@ -118,6 +118,7 @@ def build_batch_bridge_spec(
         "VUZOL_BATCH_API_KEY": ephemeral_token,
         "VUZOL_BATCH_MODEL": profile.model,
         "VUZOL_BATCH_MAX_CONCURRENCY": str(bounded_concurrency),
+        "VUZOL_BATCH_MAX_REQUESTS": str(bounded_requests),
     }
     return BatchBridgeSpec(
         proxy_config=proxy_config,

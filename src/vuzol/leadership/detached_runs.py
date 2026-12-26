@@ -7,7 +7,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,10 +34,14 @@ from vuzol.execution.detached_runs import (
 from vuzol.execution.git import GitError
 from vuzol.leadership.overrides import resolve_node_selector
 from vuzol.leadership.persistence import ManagedGoal
-from vuzol.storage.models import DetachedRun
+from vuzol.storage.models import DetachedRun, PlanRevision, PlanRevisionItem, WorkPackage
+from vuzol.storage.types import PlanRevisionState, TaskStatus
 
 COMMAND_CHARS = 8_000
 MAX_DURATION_SECONDS = 7 * 24 * 3600
+# Requests to the model, retries included.
+DEFAULT_MAX_REQUESTS = 5_000
+MAX_REQUESTS = 50_000
 
 
 class _Payload(BaseModel):
@@ -66,6 +77,15 @@ class StartDetachedRunPayload(LaunchRequest):
     # Longer than the slowest single step between two progress writes.
     stall_timeout_seconds: int = Field(default=1800, ge=60, le=24 * 3600)
     max_duration_seconds: int = Field(default=24 * 3600, ge=60, le=MAX_DURATION_SECONDS)
+    # Model access through the run's own proxy: the profile an approved plan item names.
+    batch_profile: str | None = Field(default=None, min_length=1, max_length=100)
+    max_requests: int | None = Field(default=None, ge=1, le=MAX_REQUESTS)
+
+    @model_validator(mode="after")
+    def requests_need_a_model(self) -> StartDetachedRunPayload:
+        if self.max_requests is not None and self.batch_profile is None:
+            raise ValueError("max_requests needs batch_profile")
+        return self
 
 
 class DetachedRunPayload(_Payload):
@@ -89,6 +109,7 @@ async def start_run(
         node = resolve_node_selector(request.node, nodes) or LOCAL_NODE
     except ValueError as error:
         raise DomainError("detached_run_node_unknown") from error
+    await _require_approved_batch(session, goal, request.batch_profile)
     run = new_run(
         goal,
         title=request.title,
@@ -98,6 +119,9 @@ async def start_run(
         stall_timeout_seconds=request.stall_timeout_seconds,
         max_duration_seconds=request.max_duration_seconds,
     )
+    if request.batch_profile is not None:
+        run.batch_profile = request.batch_profile
+        run.max_requests = request.max_requests or DEFAULT_MAX_REQUESTS
     return await _queue(session, run)
 
 
@@ -123,6 +147,8 @@ async def resume_run(
         raise DomainError("detached_run_not_resumable")
     if previous.node != LOCAL_NODE and previous.node not in {node.id for node in nodes}:
         raise DomainError("detached_run_node_unknown")
+    # The plan may have changed since; the continuation gets a request cap of its own.
+    await _require_approved_batch(session, goal, previous.batch_profile)
     run = new_run(
         goal,
         title=previous.title,
@@ -133,6 +159,7 @@ async def resume_run(
         max_duration_seconds=previous.max_duration_seconds,
     )
     run.resumed_from_id = previous.id
+    run.batch_profile, run.max_requests = previous.batch_profile, previous.max_requests
     run.checkpoint_path = previous.checkpoint_path
     run.done_count = run.base_count = run.error_base_done = previous.done_count
     run.total_count = previous.total_count
@@ -157,14 +184,17 @@ async def runs_context(
     project_id: str,
     nodes: Sequence[ExecutionNode],
     compute: ComputeSettings | None = None,
+    goal: ManagedGoal | None = None,
 ) -> dict[str, Any]:
     """The project's runs for a lead turn, including those another goal left behind."""
     from vuzol.leadership.compute_jobs import compute_context
 
     external = compute_context(compute)
+    batch = await approved_batch_profiles(session, goal) if goal is not None else set()
     return {
         "nodes": [LOCAL_NODE, *(node.id for node in nodes)],
         **({"compute": external} if external is not None else {}),
+        **({"batch_profiles": sorted(batch)} if batch else {}),
         "runs": await recent_runs(session, project_id, limit=4),
     }
 
@@ -205,8 +235,58 @@ def new_run(
         error_base_done=0,
         error_base_count=0,
         last_milestone_percent=0,
+        batch_requests=0,
+        batch_input_tokens=0,
+        batch_output_tokens=0,
+        batch_unmetered=0,
         card_revision=0,
     )
+
+
+async def approved_batch_profiles(session: AsyncSession, goal: ManagedGoal) -> set[str]:
+    """Batch profiles of the unfinished items of the plan as the owner approved it."""
+    from vuzol.telegram.work_package_projections import item_statuses
+
+    if goal.current_package_id is None:
+        return set()
+    revision = await session.scalar(
+        select(PlanRevision)
+        .join(WorkPackage, WorkPackage.approved_revision_id == PlanRevision.id)
+        .where(
+            WorkPackage.id == goal.current_package_id,
+            WorkPackage.head_revision_id == PlanRevision.id,
+            PlanRevision.state == PlanRevisionState.APPROVED,
+        )
+    )
+    if revision is None:
+        return set()
+    named = {
+        item.get("ordinal"): item["batch_profile"]
+        for item in revision.immutable_body.get("items", [])
+        if isinstance(item, dict) and isinstance(item.get("batch_profile"), str)
+    }
+    if not named:
+        return set()
+    statuses = await item_statuses(session, goal.current_package_id)
+    rows = await session.execute(
+        select(PlanRevisionItem.ordinal, PlanRevisionItem.item_id).where(
+            PlanRevisionItem.plan_revision_id == revision.id
+        )
+    )
+    return {
+        named[ordinal]
+        for ordinal, item_id in rows
+        if ordinal in named
+        and statuses.get(item_id) not in {TaskStatus.COMPLETED, TaskStatus.CANCELLED}
+    }
+
+
+async def _require_approved_batch(
+    session: AsyncSession, goal: ManagedGoal, profile: str | None
+) -> None:
+    """Paid model calls need the owner's word: the plan they approved names this profile."""
+    if profile is not None and profile not in await approved_batch_profiles(session, goal):
+        raise DomainError("detached_run_batch_not_approved")
 
 
 async def _commit(repository: Path | None, goal: ManagedGoal) -> str:

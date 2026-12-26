@@ -47,6 +47,7 @@ _REASONS = {
     "server_op_pending": "такая операция уже одобрена и выполняется",
     "ops_proof_missing": "операция на сервере для этого шага ещё не выполнена",
     "detached_run_active": "в проекте уже идёт длинный прогон",
+    "detached_run_batch_not_approved": "в одобренном плане нет шага с этой моделью для прогона",
     "detached_run_finished": "этот прогон уже закончился",
     "detached_run_invalid": "для прогона указаны недопустимые параметры",
     "detached_run_node_unknown": "такого узла нет",

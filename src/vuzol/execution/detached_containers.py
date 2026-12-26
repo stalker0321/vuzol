@@ -1,6 +1,7 @@
 """The Docker side of detached runs, on this host or on a node behind a forwarded socket.
 
-A detached container gets the same hardening as a coding sandbox and no network. Its code is a
+A detached container gets the same hardening as a coding sandbox and no network, or, for a run
+with a batch profile, one that reaches only its LLM proxy (``detached_bridge``). Its code is a
 commit exported into a volume, so later work in the checkout cannot change a running job.
 On a node the project's outputs are a volume as well: seeded before the run, brought home after.
 """
@@ -16,8 +17,10 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from vuzol.config.registries import ConfigurationBundle, RegistryError
+from vuzol.config.secrets import ScopedSecretResolver
 from vuzol.config.settings import Settings
 from vuzol.execution.data_outputs import prepare_outputs_root
+from vuzol.execution.detached_bridge import DetachedBridge, internal_network
 from vuzol.execution.detached_runs import (
     LOCAL_NODE,
     Collected,
@@ -28,6 +31,7 @@ from vuzol.execution.detached_runs import (
 from vuzol.execution.domain import OUTPUTS_MOUNT_PURPOSE, MountMode, SandboxMount, SandboxSpec
 from vuzol.execution.git import GitError
 from vuzol.execution.node import DEFAULT_MAX_COPY_BACK_BYTES, NodeVolumes, _docker
+from vuzol.execution.proxy_service import PROXY_ALIAS, PROXY_PORT
 from vuzol.execution.repo_snapshot import build_snapshot, cleanup_snapshot, snapshot_path
 from vuzol.execution.sandbox import (
     RootlessDockerRuntime,
@@ -66,13 +70,16 @@ def run_labels(run: DetachedRun) -> dict[str, str]:
     }
 
 
-def run_environment(run: DetachedRun, dependencies: Mapping[str, str]) -> dict[str, str]:
+def run_environment(
+    run: DetachedRun, dependencies: Mapping[str, str], batch: Mapping[str, str] | None = None
+) -> dict[str, str]:
     environment = {
         "HOME": "/tmp",  # noqa: S108 - container-scoped tmpfs
         "PYTHONUNBUFFERED": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPATH": "/workspace/src",
         **dependencies,
+        **(batch or {}),
         "VUZOL_RUN_ID": str(run.id),
         "VUZOL_PROGRESS_FILE": run.progress_path,
     }
@@ -87,10 +94,12 @@ class DetachedContainers:
         settings: Settings,
         registries: ConfigurationBundle,
         dependencies: DependencyRuntime,
+        resolver: ScopedSecretResolver | None = None,
     ) -> None:
         self._settings = settings
         self._registries = registries
         self._dependencies = dependencies
+        self._bridge = DetachedBridge(registries, resolver, settings.execution.proxy_image)
         self._local = settings.execution.rootless_docker_socket
         self._nodes = {
             LOCAL_NODE: _Node(self._local, DEFAULT_MAX_COPY_BACK_BYTES),
@@ -111,6 +120,9 @@ class DetachedContainers:
             if container is None:
                 raise SandboxError("detached container disappeared after creation")
         if container["State"]["Status"] == "created":
+            if run.batch_profile is not None:
+                # Its program has not run yet, so a proxy that went down has counted nothing.
+                await self._bridge.start(run, self._node(run).socket)
             try:
                 await self._docker(run, "start", container["Id"])
             except SandboxError:
@@ -131,22 +143,42 @@ class DetachedContainers:
         )
         state = container["State"]
         exited = state["Status"] in {"exited", "dead"}
+        batch = None
+        if run.batch_profile is not None:
+            bridge = await self._bridge.look(run, self._node(run).socket)
+            batch = bridge.usage
+            if not (exited or bridge.alive):
+                return Observation(
+                    "missing",
+                    progress=parse_progress(raw),
+                    reason="Посредник модели остановился раньше программы",
+                    batch=batch,
+                )
         return Observation(
             "exited" if exited else "running",
             exit_code=state.get("ExitCode") if exited else None,
             oom_killed=bool(state.get("OOMKilled")),
             progress=parse_progress(raw),
+            batch=batch,
         )
 
     async def stop(self, run: DetachedRun) -> bool:
         if run.node not in self._nodes:
             return False
         container = await self._inspect(run)
-        if container is None:
-            return False
-        if container["State"]["Status"] not in {"created", "exited", "dead"}:
+        if container is not None and container["State"]["Status"] not in {
+            "created",
+            "exited",
+            "dead",
+        }:
             await self._docker(run, "stop", "--time", str(STOP_GRACE_SECONDS), container["Id"])
-        return True
+        if run.batch_profile is not None:
+            if run.finished_at is None:
+                await self._bridge.stop(run, self._node(run).socket)
+            else:
+                # Given up on while its node was away: no cleanup follows, and a key is in there.
+                await self._remove_bridge(run)
+        return container is not None
 
     async def log_tail(self, run: DetachedRun) -> str:
         # Both streams in order: a traceback goes to stderr, prints to stdout.
@@ -195,10 +227,15 @@ class DetachedContainers:
             container = await self._inspect(run)
             if container is not None:
                 await self._docker(run, "rm", "--force", container["Id"])
+            if run.batch_profile is not None:
+                await self._remove_bridge(run)
             await self._volumes(run).remove_owned(run_labels(run))
         await asyncio.to_thread(
             cleanup_snapshot, snapshot_path(run.id, self._settings.worktree_root)
         )
+
+    async def _remove_bridge(self, run: DetachedRun) -> None:
+        await self._bridge.remove(run, self._node(run).socket, self._volumes(run), run_labels(run))
 
     # --- launch -----------------------------------------------------------------------------
 
@@ -228,6 +265,8 @@ class DetachedContainers:
 
         volumes = self._volumes(run)
         # A launch cut short leaves volumes and a snapshot nobody can vouch for.
+        if run.batch_profile is not None:
+            await self._remove_bridge(run)
         await volumes.remove_owned(run_labels(run))
         root = self._settings.worktree_root
         checkout = snapshot_path(run.id, root)
@@ -245,6 +284,17 @@ class DetachedContainers:
                 )
             except ValueError as error:
                 raise LaunchRefused("зависимости проекта не подготовлены") from error
+            batch = None
+            network: dict[str, Any] = {}
+            if run.batch_profile is not None:
+                batch = await self._bridge.create(
+                    run, self._node(run).socket, volumes, sandbox.image, run_labels(run)
+                )
+                network = {
+                    "network_disabled": False,
+                    "proxy_network": internal_network(run),
+                    "https_proxy_url": f"http://{PROXY_ALIAS}:{PROXY_PORT}",
+                }
             spec = SandboxSpec(
                 image=sandbox.image,
                 uid=sandbox.uid,
@@ -261,7 +311,10 @@ class DetachedContainers:
                 output_bytes=sandbox.output_bytes,
                 timeout_seconds=run.max_duration_seconds,
                 stop_grace_seconds=STOP_GRACE_SECONDS,
-                environment=run_environment(run, environment),
+                environment=run_environment(
+                    run, environment, batch.sandbox_env if batch is not None else None
+                ),
+                **network,
             )
             staged = await self._stage(run, spec)
             await self._docker(run, *create_arguments(run, spec, staged))

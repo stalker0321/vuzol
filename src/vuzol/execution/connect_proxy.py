@@ -22,6 +22,10 @@ from urllib.parse import urlsplit
 
 MAX_HEADER_BYTES = 8192
 MAX_BRIDGE_BODY_BYTES = 4 * 1024 * 1024
+# Longer answers are passed on, but their token usage is not read.
+MAX_METERED_BYTES = 1024 * 1024
+# The key of the line with running totals that the proxy prints after every answer.
+USAGE_KEY = "vuzol_batch_usage"
 MAX_DNS_RESULTS = 16
 MAX_UPSTREAM_HEADERS = 16
 _LOCAL_BRIDGE_HOSTS = frozenset({"vuzol-proxy", "127.0.0.1", "localhost"})
@@ -160,7 +164,12 @@ class ConnectProxyPolicy:
         }
         if not isinstance(raw, dict) or set(raw) not in (base_keys, base_keys | {"llm_bridge"}):
             raise ConnectProxyError("proxy policy has an unexpected shape")
-        if raw["version"] != 1 or not isinstance(raw["targets"], list) or not raw["targets"]:
+        # A bridge alone needs no CONNECT targets: then nothing but model requests gets out.
+        if (
+            raw["version"] != 1
+            or not isinstance(raw["targets"], list)
+            or not (raw["targets"] or raw.get("llm_bridge"))
+        ):
             raise ConnectProxyError("proxy policy version or targets are invalid")
         targets: set[tuple[str, int]] = set()
         for item in raw["targets"]:
@@ -197,6 +206,92 @@ class _BridgeState:
         self.semaphore = asyncio.Semaphore(config.max_concurrency)
         self.request_count = 0
         self.ssl_context = ssl.create_default_context()
+        # Requests that went upstream; request_count also holds those still being read.
+        self.sent = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
+        # Answers without a readable usage: the token totals miss them.
+        self.unmetered = 0
+
+    def report(self) -> None:
+        totals = {
+            "requests": self.sent,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "unmetered": self.unmetered,
+        }
+        print(json.dumps({USAGE_KEY: totals}, separators=(",", ":")), flush=True)
+
+
+class _UsageMeter:
+    """Finds the token usage in an answer that is passed on unchanged."""
+
+    def __init__(self, head: list[str]) -> None:
+        headers = {
+            name.strip().lower(): value.strip().lower()
+            for name, _, value in (line.partition(":") for line in head[1:])
+        }
+        status = head[0].split(" ")
+        self.succeeded = len(status) > 1 and status[1].startswith("2")
+        self._chunked = "chunked" in headers.get("transfer-encoding", "")
+        self._stream = headers.get("content-type", "").startswith("text/event-stream")
+        self._framed = bytearray()
+        self._left = 0
+        self._body = bytearray()
+        self._usage: tuple[int, int] | None = None
+        self._readable = True
+
+    def feed(self, data: bytes) -> None:
+        if not self._readable:
+            return
+        if not self._chunked:
+            self._take(data)
+            return
+        self._framed += data
+        while self._framed and self._readable:
+            if self._left:
+                part = bytes(self._framed[: self._left])
+                del self._framed[: len(part)]
+                self._left -= len(part)
+                self._take(part)
+                continue
+            line, found, rest = self._framed.partition(b"\r\n")
+            if not found:
+                self._readable = len(self._framed) <= MAX_HEADER_BYTES
+                return
+            self._framed = rest
+            if line:  # An empty one ends the previous chunk.
+                try:
+                    self._left = int(line.split(b";", 1)[0], 16)
+                except ValueError:
+                    self._readable = False
+
+    def usage(self) -> tuple[int, int] | None:
+        if not self._stream and self._readable:
+            self._read(bytes(self._body))
+        return self._usage
+
+    def _take(self, data: bytes) -> None:
+        self._body += data
+        if self._stream:
+            *lines, rest = self._body.split(b"\n")
+            self._body = rest
+            for line in lines:
+                if line.startswith(b"data:") and b'"usage"' in line:
+                    self._read(bytes(line[5:]))
+        if len(self._body) > MAX_METERED_BYTES:
+            self._readable = False
+            self._body.clear()
+
+    def _read(self, raw: bytes) -> None:
+        try:
+            usage = json.loads(raw)["usage"]
+            tokens = usage["prompt_tokens"], usage["completion_tokens"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return
+        # Streams repeat a growing usage, so the last one is the total.
+        if all(type(count) is int and 0 <= count < 2**40 for count in tokens):
+            self._usage = tokens
 
 
 def _bounded_number(raw: dict[str, Any], key: str, minimum: float, maximum: float) -> float:
@@ -480,7 +575,8 @@ async def _handle_bridge_request(
         return
 
     if state.request_count >= bridge.max_requests:
-        await _send_json_error(writer, 429, "Too Many Requests", "bridge_request_limit_exceeded")
+        # Not 429: clients retry that, and no retry can succeed after the cap.
+        await _send_json_error(writer, 402, "Payment Required", "bridge_request_limit_exceeded")
         return
 
     # Counted before the first await, so parallel requests cannot all pass the check above.
@@ -496,6 +592,8 @@ async def _handle_bridge_request(
         return
 
     upstream_writer: asyncio.StreamWriter | None = None
+    meter: _UsageMeter | None = None
+    state.sent += 1
     try:
         async with state.semaphore, asyncio.timeout(bridge.request_timeout_seconds):
             family, sockaddr = await asyncio.wait_for(
@@ -530,6 +628,7 @@ async def _handle_bridge_request(
 
             resp_head = await upstream_reader.readuntil(b"\r\n\r\n")
             resp_lines = resp_head.decode("latin-1").split("\r\n")
+            meter = _UsageMeter(resp_lines[:-2])
             status_line = resp_lines[0]
             forwarded_headers = [status_line]
             skip_headers = {
@@ -555,6 +654,7 @@ async def _handle_bridge_request(
                 total_resp += len(chunk)
                 if total_resp > policy.maximum_bytes_per_direction:
                     raise ConnectProxyError("bridge response exceeded byte limit")
+                meter.feed(chunk)
                 writer.write(chunk)
                 await writer.drain()
     except TimeoutError:
@@ -562,6 +662,14 @@ async def _handle_bridge_request(
     except (ConnectProxyError, asyncio.IncompleteReadError, OSError, ssl.SSLError):
         await _send_json_error(writer, 502, "Bad Gateway", "upstream_connection_failed")
     finally:
+        if method == "POST" and meter is not None and meter.succeeded:
+            usage = meter.usage()
+            if usage is None:
+                state.unmetered += 1
+            else:
+                state.input_tokens += usage[0]
+                state.output_tokens += usage[1]
+        state.report()
         if upstream_writer is not None:
             upstream_writer.close()
             with contextlib.suppress(OSError):

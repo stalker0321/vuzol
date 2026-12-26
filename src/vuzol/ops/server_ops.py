@@ -48,7 +48,7 @@ ServerOpId = Literal[
     "remote_firewall_preview",
     "remote_restart_service",
 ]
-NodeName = Literal["gcp", "vps-ua"]
+NodeName = Literal["gcp", "vps-ua", "vuzol-main"]
 # postgres is left out on purpose: the queue and the result delivery depend on it.
 ComposeService = Literal[
     "personal",
@@ -130,7 +130,7 @@ _CATALOG: dict[str, _Spec] = {
     ),
     "node_health": _Spec(
         "Проверка узлов",
-        "Только чтение: отвечает ли Docker на узлах gcp и vps-ua.",
+        "Только чтение: отвечает ли Docker на узлах gcp, vps-ua и vuzol-main.",
         "read_only",
         "Docker ответил на каждом узле.",
     ),

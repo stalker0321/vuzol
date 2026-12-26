@@ -74,7 +74,7 @@ class Host:
             stub = self.stubs / name
             stub.write_text(_STUB)
             stub.chmod(0o755)
-        for node in ("gcp", "vps-ua"):
+        for node in ("gcp", "vps-ua", "vuzol-main"):
             (nodes / f"{node}.env").write_text(
                 f"VUZOL_NODE_SSH=tunnel@{node}.test\n"
                 f"VUZOL_NODE_LOCAL_SOCKET=/sock/{node}.sock\n"
@@ -157,6 +157,7 @@ def host(tmp_path: Path) -> Host:
             [
                 "docker -H unix:///sock/gcp.sock version",
                 "docker -H unix:///sock/vps-ua.sock version",
+                "docker -H unix:///sock/vuzol-main.sock version",
             ],
         ),
         (
@@ -168,6 +169,11 @@ def host(tmp_path: Path) -> Host:
         (
             "remote_node_status",
             {"node": "gcp"},
+            ["ssh ", "uptime", "free -h", "df -h -l", "docker ps"],
+        ),
+        (
+            "remote_node_status",
+            {"node": "vuzol-main"},
             ["ssh ", "uptime", "free -h", "df -h -l", "docker ps"],
         ),
         (
@@ -234,7 +240,7 @@ def test_restart_touches_only_the_named_target(host: Host) -> None:
         ("shell", {}),
         ("disk_status", {"node": "gcp"}),
         ("restart_tunnel", {}),
-        ("restart_tunnel", {"node": "vuzol-main"}),
+        ("restart_tunnel", {"node": "vuzol-main2"}),
         ("restart_tunnel", {"service": "personal"}),
         ("restart_compose_service", {"service": "postgres"}),
         ("restart_tunnel", {"node": "gcp", "service": "personal"}),

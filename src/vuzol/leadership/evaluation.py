@@ -41,6 +41,8 @@ from vuzol.leadership.provider_model import (
 from vuzol.leadership.provider_model import (
     PROMPT_REVISION as LEAD_PROMPT_REVISION,
 )
+from vuzol.leadership.work_kind import WorkKindName, available_work_kinds
+from vuzol.ops.server_ops import ServerOpId, server_op_ids
 from vuzol.providers.domain import ProviderRequest, ProviderResultStatus
 from vuzol.providers.errors import ProviderFailure
 from vuzol.providers.ports import ProviderAdapter
@@ -267,6 +269,11 @@ class _PlannerContext(_Strict):
     immutable_prefix: list[dict[str, Any]] = Field(default_factory=list)
     results: dict[str, Any] = Field(default_factory=dict)
     project_notebook: list[_Note] = Field(default_factory=list)
+    # Unset, these two follow the production rules for the project and its nodes.
+    work_kinds: list[WorkKindName] | None = Field(default=None, min_length=1)
+    server_ops: list[ServerOpId] | None = None
+    execution_targets: dict[str, Any] | None = None
+    data_inputs: list[dict[str, Any]] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _revision(self) -> _PlannerContext:
@@ -274,6 +281,11 @@ class _PlannerContext(_Strict):
             raise ValueError("revise_plan needs previous_revision")
         if self.immutable_prefix and self.previous_revision is None:
             raise ValueError("immutable_prefix needs previous_revision")
+        nodes = (self.execution_targets or {}).get("nodes", [])
+        if not isinstance(nodes, list) or not all(
+            isinstance(node, dict) and isinstance(node.get("id"), str) for node in nodes
+        ):
+            raise ValueError("execution_targets nodes need an id")
         return self
 
 
@@ -412,6 +424,8 @@ def planner_data(case: EvalCase) -> dict[str, Any]:
     if context.immutable_prefix:
         parse_plan_response({"plan": {"title": "prefix", "items": context.immutable_prefix}}, [])
     revised = context.previous_revision is not None
+    targets = context.execution_targets
+    node_ids = [node["id"] for node in (targets or {}).get("nodes", ())]
     return {
         "package_id": str(_case_uuid(case, "package")) if revised else None,
         "revision_id": str(_case_uuid(case, "revision")) if revised else None,
@@ -427,8 +441,15 @@ def planner_data(case: EvalCase) -> dict[str, Any]:
         "constraints": context.constraints,
         "request": request,
         "results": context.results,
+        "work_kinds": context.work_kinds
+        or [kind.value for kind in available_work_kinds(context.project_id, node_ids)],
+        "server_ops": server_op_ids(context.project_id)
+        if context.server_ops is None
+        else context.server_ops,
         "project_notebook": _notes(context.project_notebook),
         "global_notebook": (),
+        **({"execution_targets": targets} if targets else {}),
+        **({"data_inputs": context.data_inputs} if context.data_inputs else {}),
     }
 
 

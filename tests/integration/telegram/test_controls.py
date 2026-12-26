@@ -20,6 +20,7 @@ from vuzol.storage.models import (
     Task,
     TelegramControlAction,
     TelegramIntakeMessage,
+    TelegramMessageLink,
     TransactionalOutbox,
 )
 from vuzol.storage.types import IntakeStatus, ProjectNamingStatus, RiskLevel, TaskStatus
@@ -122,16 +123,38 @@ def test_callback_is_persisted_idempotently_without_executing_action(
                 original_text="task",
                 task_type="general",
             )
+        async with factory.begin() as session:
+            session.add(
+                TelegramMessageLink(
+                    chat_id=-100,
+                    message_thread_id=10,
+                    message_id=77,
+                    task_id=task.id,
+                    message_role="task_status",
+                    projection_revision=task.version,
+                )
+            )
         update = ControlUpdate(
             bot_id="main",
             update_id=20,
             callback_query_id="callback-1",
             chat_id=-100,
             user_id=42,
+            message_thread_id=10,
+            message_id=77,
             action_kind="cancel",
             task_id=task.id,
         )
         service = TelegramControlService(telegram_runtime(tmp_path), factory)
+        changes: tuple[dict[str, int | None], ...] = (
+            {"message_id": None},
+            {"message_id": 78},
+            {"message_thread_id": 11},
+        )
+        for number, change in enumerate(changes):
+            unbound = {"update_id": 10 + number, "callback_query_id": f"unbound-{number}"}
+            refused = await service.accept(update.model_copy(update=unbound | change))
+            assert refused.status is IngressStatus.REJECTED
         first = await service.accept(update)
         duplicate = await service.accept(update)
         assert first.status is IngressStatus.CREATED

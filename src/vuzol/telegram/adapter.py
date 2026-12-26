@@ -128,6 +128,7 @@ def _callback_answer(result: IngressResult | None) -> tuple[str | None, bool]:
         "server_op_cancelled": server_ops.CANCELLED_TEXT,
         "server_op_decided": server_ops.DECIDED_TEXT,
         "server_op_unavailable": server_ops.UNAVAILABLE_TEXT,
+        "server_op_expired": server_ops.EXPIRED_TEXT,
         "detached_run_stopping": detached_runs.STOPPING_TEXT,
         "detached_run_ended": detached_runs.STOPPED_TEXT,
         "compute_job_approved": detached_runs.APPROVED_TEXT,
@@ -959,7 +960,7 @@ def control_update(update: Update, bot_id: str) -> ControlUpdate | WorkPackageCo
         user_id=user.id,
         message_thread_id=message_thread_id,
         action_kind=parts[1],
-        message_id=query.message.message_id if parts[1] == "chat_retry" else None,
+        message_id=None if approval_id is not None else message_id,
         task_id=task_id,
         approval_id=approval_id,
     )

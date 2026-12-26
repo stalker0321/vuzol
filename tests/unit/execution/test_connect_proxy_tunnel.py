@@ -20,6 +20,13 @@ class Sink:
     def __init__(self, *, stall=False):
         self.data = bytearray()
         self.stall = stall
+        self.eof = asyncio.Event()
+
+    def can_write_eof(self):
+        return True
+
+    def write_eof(self):
+        self.eof.set()
 
     def write(self, data):
         self.data.extend(data)
@@ -105,9 +112,11 @@ async def test_disconnect_drains_both_relays():
 
 async def test_half_closed_request_can_still_receive_response():
     request, response = asyncio.StreamReader(), asyncio.StreamReader()
-    client = Sink()
+    client, upstream = Sink(), Sink()
     request.feed_eof()
-    tunnel = asyncio.create_task(_relay_tunnel(request, client, response, Sink(), policy()))
+    tunnel = asyncio.create_task(_relay_tunnel(request, client, response, upstream, policy()))
+    await asyncio.wait_for(upstream.eof.wait(), 1)
+    assert not client.eof.is_set()
     for _ in range(10):
         response.feed_data(b"reply")
         await asyncio.sleep(0.02)
@@ -115,6 +124,26 @@ async def test_half_closed_request_can_still_receive_response():
     await asyncio.wait_for(tunnel, 1)
     assert client.data == b"reply" * 10
     assert_no_relays()
+
+
+@pytest.mark.parametrize("refusal", ["unsupported", "gone"])
+async def test_a_peer_that_cannot_be_half_closed_does_not_break_the_tunnel(refusal):
+    class Refusing(Sink):
+        def can_write_eof(self):
+            return refusal == "gone"
+
+        def write_eof(self):
+            raise OSError("not connected")
+
+    request, response = asyncio.StreamReader(), asyncio.StreamReader()
+    client = Sink()
+    request.feed_eof()
+    tunnel = asyncio.create_task(_relay_tunnel(request, client, response, Refusing(), policy()))
+    await asyncio.sleep(0.02)
+    response.feed_data(b"reply")
+    response.feed_eof()
+    await asyncio.wait_for(tunnel, 1)
+    assert client.data == b"reply"
 
 
 async def test_outer_cancellation_cancels_both_relays():
@@ -136,6 +165,40 @@ async def test_stalled_writer_drain_is_also_bounded():
     with pytest.raises(TimeoutError):
         await _relay_tunnel(request, Sink(stall=True), response, Sink(), policy())
     assert_no_relays()
+
+
+async def test_client_end_of_stream_reaches_upstream_before_the_idle_limit(monkeypatch):
+    async def answer_after_eof(reader, writer):
+        # Like a server that needs the whole request first.
+        writer.write(b"got " + await reader.read())
+        writer.close()
+        await writer.wait_closed()
+
+    upstream = await asyncio.start_server(answer_after_eof, "127.0.0.1", 0)
+
+    async def pinned(_host, _port):
+        return socket.AF_INET, ("127.0.0.1", upstream.sockets[0].getsockname()[1])
+
+    monkeypatch.setattr("vuzol.execution.connect_proxy._resolve_public", pinned)
+    proxy = await asyncio.start_server(
+        lambda reader, writer: _handle_client(reader, writer, policy(idle=30, lifetime=30)),
+        "127.0.0.1",
+        0,
+    )
+    reader, writer = await asyncio.open_connection("127.0.0.1", proxy.sockets[0].getsockname()[1])
+    try:
+        writer.write(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        assert b"200 Connection Established" in await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"request")
+        writer.write_eof()
+        assert await asyncio.wait_for(reader.read(), 2) == b"got request"
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        proxy.close()
+        upstream.close()
+        await proxy.wait_closed()
+        await upstream.wait_closed()
 
 
 async def test_connect_streams_response_past_idle_with_silent_http_client(monkeypatch):

@@ -362,3 +362,53 @@ async def test_connect_proxy_bridge_auth_model_limit_and_relay(tmp_path: Path) -
         await proxy_srv.wait_closed()
         upstream_srv.close()
         await upstream_srv.wait_closed()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ending", ["invalid_body", "disconnect"])
+async def test_a_request_still_sending_its_body_already_counts(tmp_path: Path, ending: str) -> None:
+    policy_path = tmp_path / "policy.json"
+    bridge = {
+        "token": "ephemeral-secret",
+        "upstream_host": "opencode.ai",
+        "upstream_port": 443,
+        "upstream_path_prefix": "/v1",
+        "upstream_api_key": "real-upstream-key",
+        "allowed_models": ["deepseek-v4.1-flash"],
+        "max_concurrency": 4,
+        "max_requests": 1,
+        "request_timeout_seconds": 10,
+    }
+    policy_path.write_text(json.dumps({**_base_policy_dict(), "llm_bridge": bridge}))
+    policy = ConnectProxyPolicy.load(policy_path)
+    assert policy.llm_bridge is not None
+    state = _BridgeState(policy.llm_bridge)
+    head = (
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: vuzol-proxy:8888\r\n"
+        b"Authorization: Bearer ephemeral-secret\r\nContent-Length: 2\r\n\r\n"
+    )
+    proxy = await asyncio.start_server(
+        lambda reader, writer: _handle_client(reader, writer, policy, state), "127.0.0.1", 0
+    )
+    port = proxy.sockets[0].getsockname()[1]
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(head)
+        async with asyncio.timeout(2):
+            while state.request_count == 0:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        # The only slot is taken, although the first body has not arrived.
+        assert (await _raw_http(port, head + b"{}")).startswith(b"HTTP/1.1 429")
+
+        # Nothing went upstream, so the slot comes back.
+        if ending == "invalid_body":
+            writer.write(b"[]")
+            assert (await reader.read()).startswith(b"HTTP/1.1 400")
+        writer.close()
+        await writer.wait_closed()
+        async with asyncio.timeout(2):
+            while state.request_count:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+    finally:
+        proxy.close()
+        await proxy.wait_closed()

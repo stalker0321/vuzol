@@ -47,8 +47,10 @@ tokens and wall time so each change can be compared, not assumed useful.
 
 ### Evaluation corpus for leads and planners
 
-About 20 realistic requests (trivial, ambiguous, multi-step, risky, cross-domain) with a reference
-decomposition reviewed with the owner. Run the real lead and planner contracts on each and keep
-model, prompt revision, structured output, tokens, latency and validation failures, scored
-against observable criteria. Runs must be reproducible so cheaper models can be compared with
-the current baseline.
+Built: `vuzol-lead-eval` with its 20-case corpus, and 18 cases from real requests in
+`evals/realistic18.json` with their runner `evals/realistic18.py`. Both use the production requests
+and contracts, and replay recorded answers.
+
+Left: the owner's review of the reference decompositions (both corpora are
+`awaiting_owner_review`), and a recorded baseline of the current models, three repeats per case, to
+compare cheaper ones with.

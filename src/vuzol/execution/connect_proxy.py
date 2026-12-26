@@ -425,6 +425,36 @@ async def _read_bridge_body(
     return await asyncio.wait_for(reader.readexactly(length), timeout_seconds)
 
 
+async def _admit_bridge_body(
+    method: str,
+    headers: dict[str, str],
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    policy: ConnectProxyPolicy,
+    bridge: LlmBridgeConfig,
+) -> bytes | None:
+    """The body to send upstream, or None when the request was answered with an error."""
+    if method != "POST":
+        return b""
+    try:
+        body_bytes = await _read_bridge_body(reader, headers, policy.idle_timeout_seconds)
+        payload = json.loads(body_bytes.decode("utf-8"))
+    except (ConnectProxyError, UnicodeDecodeError, json.JSONDecodeError, TimeoutError):
+        await _send_json_error(writer, 400, "Bad Request", "invalid_json_body")
+        return None
+    if not isinstance(payload, dict):
+        await _send_json_error(writer, 400, "Bad Request", "invalid_json_body")
+        return None
+    requested_model = payload.get("model")
+    if requested_model is None and len(bridge.allowed_models) == 1:
+        payload["model"] = next(iter(bridge.allowed_models))
+        return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if not isinstance(requested_model, str) or requested_model not in bridge.allowed_models:
+        await _send_json_error(writer, 403, "Forbidden", "model_not_allowed")
+        return None
+    return body_bytes
+
+
 async def _handle_bridge_request(
     method: str,
     raw_target: str,
@@ -453,26 +483,18 @@ async def _handle_bridge_request(
         await _send_json_error(writer, 429, "Too Many Requests", "bridge_request_limit_exceeded")
         return
 
-    body_bytes = b""
-    if method == "POST":
-        try:
-            body_bytes = await _read_bridge_body(reader, headers, policy.idle_timeout_seconds)
-            payload = json.loads(body_bytes.decode("utf-8"))
-        except (ConnectProxyError, UnicodeDecodeError, json.JSONDecodeError, TimeoutError):
-            await _send_json_error(writer, 400, "Bad Request", "invalid_json_body")
-            return
-        if not isinstance(payload, dict):
-            await _send_json_error(writer, 400, "Bad Request", "invalid_json_body")
-            return
-        requested_model = payload.get("model")
-        if requested_model is None and len(bridge.allowed_models) == 1:
-            payload["model"] = next(iter(bridge.allowed_models))
-            body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        elif not isinstance(requested_model, str) or requested_model not in bridge.allowed_models:
-            await _send_json_error(writer, 403, "Forbidden", "model_not_allowed")
-            return
-
+    # Counted before the first await, so parallel requests cannot all pass the check above.
     state.request_count += 1
+    body_bytes: bytes | None = None
+    try:
+        body_bytes = await _admit_bridge_body(method, headers, reader, writer, policy, bridge)
+    finally:
+        if body_bytes is None:
+            # Refused or cut off before anything went upstream: the slot is free again.
+            state.request_count -= 1
+    if body_bytes is None:
+        return
+
     upstream_writer: asyncio.StreamWriter | None = None
     try:
         async with state.semaphore, asyncio.timeout(bridge.request_timeout_seconds):
@@ -562,6 +584,12 @@ async def _relay(
             else await reader.read(65_536)
         )
         if not chunk:
+            # Pass the end of stream on, so the other side can finish now and not at the
+            # idle limit. The opposite direction stays open. A peer that is already gone
+            # refuses the shutdown; the opposite relay sees that by itself.
+            if writer.can_write_eof():
+                with contextlib.suppress(OSError):
+                    writer.write_eof()
             return
         total += len(chunk)
         if total > maximum:

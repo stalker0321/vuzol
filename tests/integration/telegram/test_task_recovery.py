@@ -380,3 +380,51 @@ async def test_versioned_pause_survives_real_markup_without_duplicate_button(
             )
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("action", ["pause", "cancel"])
+async def test_a_legacy_button_applies_only_to_the_state_its_card_shows(
+    action, postgres_dsn, tmp_path
+):
+    engine, factory = storage(postgres_dsn)
+    try:
+        task_id, run_id, _, _, _ = await stopped(factory)
+        async with factory.begin() as session:
+            task = await session.get(Task, task_id)
+            task.status = TaskStatus.EXECUTING
+            (await session.get(Run, run_id)).status = RunStatus.RUNNING
+            await session.flush()
+            session.add(
+                TelegramMessageLink(
+                    chat_id=-100,
+                    message_thread_id=10,
+                    message_id=77,
+                    task_id=task_id,
+                    message_role="task_status",
+                    projection_revision=task.version,
+                )
+            )
+        service = TelegramControlService(chat_runtime(tmp_path), factory)
+        data = f"v1:{action}:{task_id}"
+        for update in (callback(data, 78, 1401), callback(data, 77, 1402, thread=11)):
+            assert (await service.accept(update)).status is IngressStatus.REJECTED
+        accepted = await service.accept(callback(data, 77, 1403))
+        assert accepted.status is IngressStatus.CREATED
+
+        async with factory.begin() as session:
+            task = await session.get(Task, task_id)
+            shown = task.version
+            task.version = shown + 1
+        stale = await service.accept(callback(data, 77, 1404))
+        assert (stale.status, stale.reason) == (IngressStatus.REJECTED, "task_retry_stale")
+        async with factory() as session:
+            (queued,) = await session.scalars(select(TelegramControlAction))
+            assert queued.payload == {"expected_task_version": shown}
+            fresh_card = await session.scalar(
+                select(TransactionalOutbox).where(
+                    TransactionalOutbox.idempotency_key == "task:control-stale:callback-1404"
+                )
+            )
+            assert fresh_card.payload["role"] == "task_control_snapshot"
+    finally:
+        await engine.dispose()

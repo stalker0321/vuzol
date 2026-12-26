@@ -7,6 +7,7 @@ import copy
 import json
 import re
 from collections import Counter
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ from vuzol.leadership.evaluation import (
 from vuzol.leadership.planning import PROMPT_REVISION as PLANNER_REVISION
 from vuzol.leadership.provider_model import PROMPT_REVISION as LEAD_REVISION
 from vuzol.leadership.provider_model import decision_schema
+from vuzol.ops.server_ops import server_op_ids
 from vuzol.providers.domain import (
     NormalizedUsage,
     ProviderErrorCategory,
@@ -164,6 +166,41 @@ def test_every_case_builds_the_production_request() -> None:
     assert build_request(first, profile, HardLimits(), timeout_seconds=30) == build_request(
         first, profile, HardLimits(), timeout_seconds=30
     )
+
+
+def test_planner_inputs_follow_production_unless_the_case_sets_them() -> None:
+    case = next(case for case in load_corpus(CORPUS).cases if case.kind == "planner")
+    default = evaluation.planner_data(case)
+    assert default["work_kinds"] == ["code", "data", "experiment"]
+    assert default["server_ops"] == server_op_ids(str(case.context["project_id"]))
+    assert not {"execution_targets", "data_inputs"} & set(default)
+
+    targets = {"nodes": [{"id": "local"}, {"id": "gcp"}]}
+    inputs = [{"name": "sales.csv"}]
+    context = {**case.context, "execution_targets": targets, "data_inputs": inputs}
+    connected = evaluation.planner_data(replace(case, context=context))
+    # A connected node can be operated, so its operations become plannable.
+    assert "ops" in connected["work_kinds"]
+    assert (connected["execution_targets"], connected["data_inputs"]) == (targets, inputs)
+
+    explicit = {**context, "work_kinds": ["code"], "server_ops": []}
+    chosen = evaluation.planner_data(replace(case, context=explicit))
+    assert (chosen["work_kinds"], chosen["server_ops"]) == (["code"], [])
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"work_kinds": ["magic"]},
+        {"server_ops": ["rm"]},
+        {"execution_targets": {"nodes": [{"label": "no id"}]}},
+    ],
+)
+def test_unknown_planner_inputs_are_refused(bad: dict[str, Any]) -> None:
+    raw = _mini()
+    raw["cases"][PLANNER]["context"].update(bad)
+    with pytest.raises(CorpusError):
+        parse_corpus(raw)
 
 
 def test_corpus_hash_ignores_formatting(tmp_path: Path) -> None:

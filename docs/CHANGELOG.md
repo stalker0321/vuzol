@@ -14,6 +14,17 @@ This file records completed implementation changes, not plans or speculative ide
   80% full.
 - Retention covers `runtime-journal`: traces older than 30 days go, then the oldest above 400 MB,
   never those under 48 hours old or of a live process.
+- An 18-case corpus of realistic lead and planner requests, `evals/realistic18.json`, with a runner
+  for models behind their CLIs or an API profile (`evals/realistic18.py`; `check` works offline).
+  The built-in evaluator gives planners the same `work_kinds`, `server_ops`, `execution_targets` and
+  `data_inputs` as production.
+- A server operation cannot be started from a card older than 24 hours: the owner is told to ask
+  for a new one. Old `v1:` task buttons without a version work only for the task's owner, in its
+  topic, on the task's own card and while that card is current; otherwise a fresh card is sent.
+- `vuzol-main` is part of the node check and can be named in the other node operations. The
+  `remote_*` ones need `VUZOL_NODE_OPS_SSH` for it.
+- The egress proxy passes the end of a stream on to the other side instead of waiting for the idle
+  limit, and parallel requests can no longer exceed the LLM bridge's request cap.
 - The morning briefing ends with «Ждут тебя»: every goal that waits for the owner, one line each
   with its age («5 д»), however old. The server writes the list. Paused goals are left out.
 - A plan item blocked a second time for the same reason goes to the owner with one message instead

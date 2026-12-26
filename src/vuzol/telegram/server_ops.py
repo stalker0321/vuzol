@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -27,6 +27,10 @@ RUNNING_TEXT = "⏳ Выполняю..."
 CANCELLED_TEXT = "Операция отменена."
 DECIDED_TEXT = "По этой операции решение уже принято."
 UNAVAILABLE_TEXT = "Очередь операций недоступна: проверь каталог на сервере."
+EXPIRED_TEXT = "Карточке больше суток, операция не запущена. Попроси лида прислать новую."
+
+# What the lead saw a day ago may no longer hold.
+PROPOSAL_TTL = timedelta(hours=24)
 
 _Buttons = tuple[tuple[tuple[str, str], ...], ...]
 
@@ -146,6 +150,10 @@ async def _decide(uow: UnitOfWork, update: ControlUpdate, project_id: str) -> In
         return IngressResult(status=IngressStatus.DUPLICATE, reason="server_op_decided")
     title = telegram_html(request.title)
     if update.action_kind == "server_op_go":
+        if datetime.now(UTC) - request.created_at > PROPOSAL_TTL:
+            # Left as proposed: the cancel button still works, and a new proposal of the same
+            # operation replaces this one.
+            return IngressResult(status=IngressStatus.REJECTED, reason="server_op_expired")
         try:
             operation = validate_server_op(request.op_id, request.params)
             approved = ApprovedServerOp.model_validate(

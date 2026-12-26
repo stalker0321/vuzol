@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -173,6 +174,31 @@ async def test_proposal_confirmation_and_result(postgres_dsn, runtime, run_host)
                 "op_id": "disk_status",
                 "op_status": "succeeded",
             }
+
+
+async def test_a_day_old_proposal_is_refused_until_the_lead_asks_again(
+    postgres_dsn, runtime, run_host
+):
+    async with _factory(postgres_dsn) as factory:
+        goal_id = await _enable(factory, await _session(factory))
+        proposal = {"op_id": "disk_status", "params": {}, "reason": "Мало места"}
+        await command(factory, goal_id, "propose_server_op", proposal)
+        async with factory.begin() as session:
+            old = await session.scalar(select(ServerOpRequest))
+            old.created_at -= timedelta(hours=25)
+        controls = TelegramControlService(runtime, factory)
+        refused = await controls.accept(_press(old, "server_op_go", 1))
+        assert (refused.status, refused.reason) == (IngressStatus.REJECTED, "server_op_expired")
+        assert await asyncio.to_thread(run_host) == []
+
+        await command(factory, goal_id, "propose_server_op", proposal)
+        async with factory() as session:
+            assert (await session.get(ServerOpRequest, old.id)).state == "cancelled"
+            fresh = await session.scalar(
+                select(ServerOpRequest).where(ServerOpRequest.state == "proposed")
+            )
+        queued = await controls.accept(_press(fresh, "server_op_go", 2))
+        assert queued.reason == "server_op_queued"
 
 
 async def test_file_without_a_committed_approval_never_runs(postgres_dsn, runtime, run_host):

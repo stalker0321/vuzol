@@ -201,8 +201,13 @@ async def test_duplicate_task_action_returns_prior_outcome_without_requeue(monke
     service, uow, _ = _service(monkeypatch)
     action_id = uuid.uuid4()
     uow.telegram_actions.queue_once.return_value = (action_id, False)
-    uow.session.get.return_value = None if stored is None else SimpleNamespace(payload=stored)
-    result = await service.accept(_update())
+    uow.session.get.side_effect = [
+        SimpleNamespace(),
+        None if stored is None else SimpleNamespace(payload=stored),
+    ]
+    result = await service.accept(
+        _update(action_kind="approve", task_id=None, approval_id=uuid.uuid4())
+    )
     assert result.status is IngressStatus.DUPLICATE
     assert result.action_id == action_id
     assert result.outcome == (
@@ -309,6 +314,42 @@ async def test_versioned_task_controls_require_scope_and_matching_card_revision(
         uow.inbox.mark_processed.assert_awaited_once()
     else:
         snapshot.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("problem", ["thread", "owner", "missing_link", "stale", "current"])
+async def test_versionless_task_controls_are_bound_to_their_scope_and_card(monkeypatch, problem):
+    service, uow, _ = _service(monkeypatch)
+    task = SimpleNamespace(
+        id=uuid.uuid4(),
+        version=4,
+        user_id=99 if problem == "owner" else 42,
+        source_chat_id=-100,
+        source_thread_id=8 if problem == "thread" else 7,
+    )
+    uow.session.get.return_value = task
+    uow.session.scalar.return_value = (
+        None
+        if problem == "missing_link"
+        else SimpleNamespace(projection_revision=30003 if problem == "stale" else 40003)
+    )
+    # A package card: its stamp combines the task and package versions.
+    monkeypatch.setattr(controls, "_status_card_revision", AsyncMock(return_value=40003))
+    snapshot = AsyncMock()
+    monkeypatch.setattr("vuzol.telegram.projections.enqueue_task_control_snapshot", snapshot)
+    result = await service.accept(_update(task_id=task.id, action_kind="cancel"))
+    if problem == "current":
+        assert result.status is IngressStatus.CREATED
+        action = uow.telegram_actions.queue_once.await_args.args[0]
+        assert action.payload == {"expected_task_version": 4}
+        return
+    assert result.status is IngressStatus.REJECTED
+    assert result.reason == {
+        "missing_link": "task_retry_message_mismatch",
+        "stale": "task_retry_stale",
+    }.get(problem, "task_retry_scope_mismatch")
+    uow.telegram_actions.queue_once.assert_not_awaited()
+    assert snapshot.await_count == int(problem == "stale")
 
 
 @pytest.mark.anyio

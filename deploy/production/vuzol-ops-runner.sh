@@ -275,7 +275,7 @@ node_docker() {
 }
 
 node_health() {
-  for node in gcp vps-ua; do
+  for node in gcp vps-ua vuzol-main; do
     if version=$(node_docker "$node"); then
       echo "$node: Docker $version отвечает"
     else
@@ -517,6 +517,7 @@ run_op() {
     "node_health ") node_health ;;
     "restart_tunnel node=gcp") restart_tunnel gcp ;;
     "restart_tunnel node=vps-ua") restart_tunnel vps-ua ;;
+    "restart_tunnel node=vuzol-main") restart_tunnel vuzol-main ;;
     "restart_compose_service service=personal") restart_compose_service personal ;;
     "restart_compose_service service=interpreter") restart_compose_service interpreter ;;
     "restart_compose_service service=worker") restart_compose_service worker ;;
@@ -526,6 +527,7 @@ run_op() {
     "restart_compose_service service=memory-writer") restart_compose_service memory-writer ;;
     "remote_node_status node=gcp") remote gcp status ;;
     "remote_node_status node=vps-ua") remote vps-ua status ;;
+    "remote_node_status node=vuzol-main") remote vuzol-main status ;;
     "remote_service_status node=gcp service=wg-quick@wg0") remote gcp service wg-quick@wg0 ;;
     "remote_service_status node=gcp service=docker") remote gcp service docker ;;
     "remote_service_status node=gcp service=microsocks-tailscale") remote gcp service microsocks-tailscale ;;
@@ -536,18 +538,29 @@ run_op() {
     "remote_service_status node=vps-ua service=microsocks-tailscale") remote vps-ua service microsocks-tailscale ;;
     "remote_service_status node=vps-ua service=tailscaled") remote vps-ua service tailscaled ;;
     "remote_service_status node=vps-ua service=ufw") remote vps-ua service ufw ;;
+    "remote_service_status node=vuzol-main service=wg-quick@wg0") remote vuzol-main service wg-quick@wg0 ;;
+    "remote_service_status node=vuzol-main service=docker") remote vuzol-main service docker ;;
+    "remote_service_status node=vuzol-main service=microsocks-tailscale") remote vuzol-main service microsocks-tailscale ;;
+    "remote_service_status node=vuzol-main service=tailscaled") remote vuzol-main service tailscaled ;;
+    "remote_service_status node=vuzol-main service=ufw") remote vuzol-main service ufw ;;
     "remote_disk_cleanup node=gcp") remote gcp cleanup ;;
     "remote_disk_cleanup node=vps-ua") remote vps-ua cleanup ;;
+    "remote_disk_cleanup node=vuzol-main") remote vuzol-main cleanup ;;
     "remote_wireguard_status node=gcp") remote gcp wireguard ;;
     "remote_wireguard_status node=vps-ua") remote vps-ua wireguard ;;
+    "remote_wireguard_status node=vuzol-main") remote vuzol-main wireguard ;;
     "remote_firewall_preview node=gcp") remote gcp firewall ;;
     "remote_firewall_preview node=vps-ua") remote vps-ua firewall ;;
+    "remote_firewall_preview node=vuzol-main") remote vuzol-main firewall ;;
     "remote_restart_service node=gcp service=wg-quick@wg0") remote_restart gcp wg-quick@wg0 ;;
     "remote_restart_service node=gcp service=docker") remote_restart gcp docker ;;
     "remote_restart_service node=gcp service=microsocks-tailscale") remote_restart gcp microsocks-tailscale ;;
     "remote_restart_service node=vps-ua service=wg-quick@wg0") remote_restart vps-ua wg-quick@wg0 ;;
     "remote_restart_service node=vps-ua service=docker") remote_restart vps-ua docker ;;
     "remote_restart_service node=vps-ua service=microsocks-tailscale") remote_restart vps-ua microsocks-tailscale ;;
+    "remote_restart_service node=vuzol-main service=wg-quick@wg0") remote_restart vuzol-main wg-quick@wg0 ;;
+    "remote_restart_service node=vuzol-main service=docker") remote_restart vuzol-main docker ;;
+    "remote_restart_service node=vuzol-main service=microsocks-tailscale") remote_restart vuzol-main microsocks-tailscale ;;
     *)
       echo "Операция не входит в список разрешённых на сервере"
       FAILED=1

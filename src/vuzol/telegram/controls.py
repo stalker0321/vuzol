@@ -364,10 +364,7 @@ class TelegramControlService:
                         raise EntityNotFound(f"approval not found: {update.approval_id}")
                 action_payload: dict[str, Any] = {}
                 target_step = update.step_id
-                if (
-                    update.action_kind in {"start", "pause", "resume", "cancel"}
-                    and update.expected_task_version is not None
-                ):
+                if update.action_kind in {"start", "pause", "resume", "cancel"}:
                     assert uow.session is not None
                     current = await uow.session.get(Task, update.task_id)
                     if (
@@ -391,12 +388,22 @@ class TelegramControlService:
                             ),
                         )
                     )
-                    if link is None or (
-                        current.version == update.expected_task_version
-                        and link.projection_revision != update.expected_task_version
+                    if link is None:
+                        raise TelegramPolicyError("task_retry_message_mismatch")
+                    if update.expected_task_version is not None:
+                        button_revision = update.expected_task_version
+                        card_revision = current.version
+                    else:
+                        # A v1 button, still used on package cards, carries no version: it
+                        # stands for the state its own message shows.
+                        button_revision = link.projection_revision
+                        card_revision = await _status_card_revision(uow.session, current)
+                    if (
+                        card_revision == button_revision
+                        and link.projection_revision != button_revision
                     ):
                         raise TelegramPolicyError("task_retry_message_mismatch")
-                    if current.version != update.expected_task_version:
+                    if card_revision != button_revision:
                         from vuzol.telegram.projections import enqueue_task_control_snapshot
 
                         assert update.message_thread_id is not None
@@ -414,7 +421,7 @@ class TelegramControlService:
                         return IngressResult(
                             status=IngressStatus.REJECTED, reason="task_retry_stale"
                         )
-                    action_payload = {"expected_task_version": update.expected_task_version}
+                    action_payload = {"expected_task_version": current.version}
                 if update.action_kind in {"retry", "admit", "uncertain"}:
                     assert uow.session is not None
                     task = await uow.session.get(Task, update.task_id)
@@ -429,10 +436,10 @@ class TelegramControlService:
                         != (update.user_id, update.chat_id, update.message_thread_id)
                     ):
                         raise TelegramPolicyError("task_retry_scope_mismatch")
-                    button_revision = update.expected_task_version
                     assert update.message_thread_id is not None
-                    if button_revision is None:
+                    if update.expected_task_version is None:
                         raise TelegramPolicyError("task_retry_version_required")
+                    button_revision = update.expected_task_version
                     # Package cards stamp task.version * 10000 + package.version.
                     # The button carries that stamp; the command CAS uses task.version.
                     card_revision = await _status_card_revision(uow.session, task)

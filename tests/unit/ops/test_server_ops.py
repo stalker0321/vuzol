@@ -5,6 +5,7 @@ import json
 import re
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, get_args
@@ -52,7 +53,7 @@ INJECTIONS = [
     "--all",
     "GCP",
     "",
-    "vuzol-main",
+    "vuzol-main2",
 ]
 
 
@@ -427,6 +428,7 @@ def _row(**changes: Any) -> ServerOpRequest:
             "title": "Перезапуск туннеля gcp",
             "reason": "Туннель упал",
             "state": "proposed",
+            "created_at": datetime.now(UTC),
             **changes,
         }
     )
@@ -576,6 +578,28 @@ async def test_cancel_closes_the_card_and_queues_nothing(
     assert "Операция отменена." in uow.card()["html"] and uow.card()["message_id"] == 77
     assert (await _service().accept(_press(row))).reason == "server_op_decided"
     assert not _queued(queue)
+
+
+@pytest.mark.anyio
+async def test_a_card_older_than_a_day_no_longer_runs_but_can_be_cancelled(
+    queue: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = _row(created_at=datetime.now(UTC) - timedelta(hours=24, minutes=1))
+    uow = _use(monkeypatch, row)
+    result = await _service().accept(_press(row))
+    assert (result.status, result.reason) == (IngressStatus.REJECTED, "server_op_expired")
+    text, alert = _callback_answer(result)
+    assert text is not None and "Попроси лида прислать новую" in text and alert
+    assert len(text) <= 200
+    assert row.state == "proposed" and not _queued(queue)
+    uow.outbox.enqueue.assert_not_awaited()
+
+    cancelled = await _service().accept(_press(row, "server_op_cancel"))
+    assert (cancelled.reason, row.state) == ("server_op_cancelled", "cancelled")
+
+    fresh = _row(created_at=datetime.now(UTC) - timedelta(hours=23, minutes=59))
+    _use(monkeypatch, fresh)
+    assert (await _service().accept(_press(fresh))).reason == "server_op_queued"
 
 
 @pytest.mark.anyio

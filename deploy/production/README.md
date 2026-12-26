@@ -22,6 +22,14 @@ builds image `vuzol:<sha12>`, runs migrations, points `/opt/vuzol/current` and
 recreates containers, then checks that everything runs. Rollback: run it with the previous
 commit. Migrations are not downgraded, so they must stay compatible with the previous release.
 
+From Telegram, the button under `/deploy` stores an approved `deploy_requests` row and writes
+`/var/lib/vuzol/deploy/pending.json` (mounted into ingress alone). `vuzol-deploy-runner.timer`
+runs `vuzol-deploy-runner.sh` as root every 15 seconds. It deploys only a full 40-character SHA
+whose file and approved row agree, at most once per approval; a file without a row is removed
+after about two minutes. A run may take 45 minutes. A deploy cut off by that limit or a reboot is
+not repeated or rolled back: the next run says so in the topic, and the host needs a manual
+check. `deploy.sh <commit>` needs no row and accepts any ref.
+
 A queued deploy waits for running sandboxes but not for detached runs (`vuzol-detached-*`):
 they live in Docker, and the restarted executor picks them up again.
 
@@ -123,10 +131,18 @@ store schema; until then the exporter stops with an explicit error.
 disk use, host units and their restarts, the last backup, the OpenCode usage export and its
 quota windows, runs waiting for the owner, stuck steps, waiting goals, and the last day's
 failed research jobs, model calls and undelivered messages. A healthy day is one silent line.
+It also names: a retention sweep missing for 26 hours, a silent ops or deploy runner (5 minutes),
+a node or browser tunnel that is down, a container that is not running or is unhealthy, messages
+nobody has picked up for 10 minutes, a deploy queued for over 30 minutes, an approved operation
+not started within 5, and a sweep that removed nothing while the disk is over 80% full. Timers
+that are not installed and tunnels that are switched off are skipped.
 `vuzol-health-alert.timer` runs the same collector every 10 minutes with `--alerts-only` and a
 state file under `/var/lib/vuzol-health-alert/state.json`, sending only new urgent problems
-(failed units/restarts, critical disk, broken backups, stuck steps, undelivered outbox items)
-and a quiet recovery line once they clear.
+(failed units/restarts, critical disk, broken backups, stuck steps, undelivered outbox items and
+everything in the list above) and a quiet recovery line once they clear.
+Both services run as `vuzol-executor`, which has no access to the system Docker socket: that would
+equal root. Their root `ExecStartPre` (`vuzol-container-states.sh`) writes the container states to
+`/run/vuzol-health/` instead. If Docker does not answer, the daily report says the state is unknown.
 `/etc/vuzol/health-report.env` (root `0600`) holds `VUZOL_TELEGRAM_BOT_TOKEN`,
 `VUZOL_HEALTH_CHAT_ID` and `VUZOL_HEALTH_THREAD_ID`. To see it without sending:
 `sudo systemd-run --pipe --wait -p User=vuzol-executor -p EnvironmentFile=/etc/vuzol/vuzol.env
@@ -153,7 +169,9 @@ restore, put a package under the staging root and run, as root with the backup e
 
 `vuzol-retention.timer` runs `vuzol-retention --apply` every night at about 04:30 as
 `vuzol-executor`. It removes worktrees of finished tasks after their retention period, deletes
-expired artifacts, and moves files with no artifact row into `/srv/vuzol/artifacts/.quarantine`
+expired artifacts and the encrypted invocation traces in `/srv/vuzol/runtime-journal` (older than
+30 days, then the oldest above 400 MB; never those under 48 hours old or of a live process; there is
+no other copy of them), and moves files with no artifact row into `/srv/vuzol/artifacts/.quarantine`
 (never emptied automatically). Run `vuzol-retention --json` without `--apply` to see what it would
 do.
 

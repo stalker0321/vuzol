@@ -13,7 +13,9 @@ EnvironmentFile=/etc/vuzol/secrets.env
 # VUZOL_TELEGRAM_BOT_TOKEN, VUZOL_HEALTH_CHAT_ID, VUZOL_HEALTH_THREAD_ID (root 0600).
 EnvironmentFile=/etc/vuzol/health-report.env
 WorkingDirectory=/opt/vuzol/current
-ExecStart=/opt/vuzol/current/.venv/bin/python -m vuzol.cli.health_report --usage-dir /var/lib/vuzol/usage-export
+# "+" is root, for the system Docker socket; "-" sends the report even when Docker is down.
+ExecStartPre=-+/opt/vuzol/current/deploy/production/vuzol-container-states.sh /run/vuzol-health/report.tsv
+ExecStart=/opt/vuzol/current/.venv/bin/python -m vuzol.cli.health_report --usage-dir /var/lib/vuzol/usage-export --containers-file /run/vuzol-health/report.tsv
 TimeoutStartSec=2m
 NoNewPrivileges=true
 PrivateTmp=true

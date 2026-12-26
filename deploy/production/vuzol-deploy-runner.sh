@@ -1,20 +1,144 @@
 #!/bin/sh
 # Host side of Telegram /deploy, run by vuzol-deploy-runner.timer as root.
 # Waits for running sandboxes, deploys the queued commit, rolls back on failure.
+# A commit is deployed only when both the file (written by the ingress container) and its
+# database row (state "approved") agree, and at most once per approval.
 set -eu
 
 REPO=${VUZOL_SOURCE_REPO:-/srv/vuzol/repo}
-MANAGED_REPO=/srv/vuzol/repositories/vuzol-main
-PENDING=/var/lib/vuzol/deploy/pending.json
-INSTALLED=/opt/vuzol/current/.installed
-RUNTIME=/run/user/$(id -u vuzol-executor 2>/dev/null || echo 994)
+MANAGED_REPO=${VUZOL_MANAGED_REPO:-/srv/vuzol/repositories/vuzol-main}
+PENDING=${VUZOL_DEPLOY_QUEUE_DIR:-/var/lib/vuzol/deploy}/pending.json
+LOCK=${VUZOL_DEPLOY_LOCK:-/run/vuzol-deploy.lock}
+INSTALLED=${VUZOL_INSTALLED_FILE:-/opt/vuzol/current/.installed}
+RUNTIME=${VUZOL_EXECUTOR_RUNTIME_DIR:-/run/user/$(id -u vuzol-executor 2>/dev/null || echo 994)}
+SETTLE=${VUZOL_DEPLOY_SETTLE_SECONDS:-10}
 
 log() { echo "vuzol-deploy-runner: $*"; }
 
-exec 9>/run/vuzol-deploy.lock
+exec 9>"$LOCK"
 flock -n 9 || exit 0
 
 [ -f "$PENDING" ] || exit 0
+
+# Remembered so that a request queued during this deploy is not deleted with it.
+STAMP=$(cksum <"$PENDING")
+remove_pending() {
+  if [ -f "$PENDING" ] && [ "$(cksum <"$PENDING")" = "$STAMP" ]; then
+    rm -f "$PENDING"
+  fi
+}
+
+# The directory belongs to a container user: no symlinks, bounded size, a full SHA only.
+if ! fields=$(python3 -I - "$PENDING" <<'PY'
+import json
+import os
+import re
+import sys
+
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+try:
+    with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+        content = handle.read(4097)
+    if len(content) > 4096:
+        raise ValueError("too large")
+    data = json.loads(content)
+    key, sha = data["id"], data["commit_sha"]
+    if not re.fullmatch(UUID, key) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("bad fields")
+except (OSError, ValueError, TypeError, KeyError, RecursionError):
+    sys.exit(1)
+print(key, sha)
+PY
+); then
+  log "malformed $PENDING; removing it"
+  remove_pending
+  exit 1
+fi
+REQUEST_ID=${fields% *}
+TARGET_SHA=${fields#* }
+
+sql() {
+  # psql quotes the :'name' variables itself; nothing is spliced into the SQL.
+  timeout 60 docker exec -i repo-postgres-1 psql -U vuzol -d vuzol -qtA -v ON_ERROR_STOP=1 "$@"
+}
+
+# The state of the row, "mismatch" when it approves another commit, or "missing".
+request_state() {
+  sql -v id="$REQUEST_ID" -v sha="$TARGET_SHA" <<'SQL'
+SELECT coalesce(
+  (SELECT CASE WHEN commit_sha = :'sha' THEN state ELSE 'mismatch' END
+   FROM deploy_requests WHERE id = (:'id')::uuid), 'missing');
+SQL
+}
+
+# approved -> running, exactly once. Prints "claimed" when this run may deploy.
+claim() {
+  sql -v id="$REQUEST_ID" -v sha="$TARGET_SHA" <<'SQL'
+WITH claimed AS (
+  UPDATE deploy_requests SET state = 'running'
+  WHERE id = (:'id')::uuid AND state = 'approved' AND commit_sha = :'sha'
+  RETURNING 1
+)
+SELECT CASE WHEN EXISTS (SELECT 1 FROM claimed) THEN 'claimed' ELSE 'refused' END;
+SQL
+}
+
+# finish <state> <message>: closes the row and tells the topic it came from, all or nothing.
+finish() {
+  for _try in 1 2 3; do
+    if sql -v id="$REQUEST_ID" -v state="$1" -v message="$2" <<'SQL'
+WITH done AS (
+  UPDATE deploy_requests SET state = :'state', finished_at = now()
+  WHERE id = (:'id')::uuid AND state = 'running'
+  RETURNING id, chat_id, thread_id
+)
+INSERT INTO transactional_outbox
+  (id, destination, operation_type, linked_entity_type, linked_entity_id,
+   idempotency_key, payload, status, attempt_count, last_error_ambiguous, lease_generation)
+SELECT gen_random_uuid(), 'telegram', 'send_message', 'chat_notice', gen_random_uuid(),
+  'telegram:deploy:' || id || ':result',
+  jsonb_build_object('role', 'chat_notice', 'chat_id', chat_id,
+    'message_thread_id', thread_id, 'html', (:'message')::text),
+  'pending', 0, false, 0
+FROM done;
+SQL
+    then
+      remove_pending
+      return 0
+    fi
+    sleep "$SETTLE"
+  done
+  # The file stays: the next run reports the deploy as interrupted.
+  log "$REQUEST_ID: result not stored"
+}
+
+if ! state=$(request_state); then
+  log "deploy waiting: database unavailable"
+  exit 0
+fi
+case "$state" in
+  approved) ;;
+  running)
+    # The lock is free, so the run that claimed it was cut off (timeout, reboot).
+    log "$REQUEST_ID: a previous deploy was interrupted"
+    finish failed "🔴 Выкатка прервалась, результат неизвестен — нужна ручная проверка. Повторно не запускаю."
+    exit 1
+    ;;
+  missing)
+    # The approval is not committed yet, or it was rolled back.
+    if [ -n "$(find "$PENDING" -mmin +2 2>/dev/null)" ]; then
+      log "$REQUEST_ID: never approved, removing"
+      remove_pending
+    fi
+    exit 0
+    ;;
+  *)
+    log "$REQUEST_ID: not runnable ($state), removing"
+    remove_pending
+    exit 0
+    ;;
+esac
 
 # A detached run (vuzol-detached-*) may last for days and outlives the executor: the restarted
 # one finds it again, so a deploy does not wait for it.
@@ -34,62 +158,15 @@ for sock in "$RUNTIME/docker.sock" "$RUNTIME"/vuzol-node-*.sock; do
   fi
 done
 
-# Remembered so that a request queued during this deploy is not deleted with it.
-STAMP=$(cksum <"$PENDING")
-remove_pending() {
-  if [ -f "$PENDING" ] && [ "$(cksum <"$PENDING")" = "$STAMP" ]; then
-    rm -f "$PENDING"
-  fi
-}
-
-# The file is written by a container: accept only a plain ref and integers.
-if ! fields=$(python3 -I - "$PENDING" <<'PY'
-import json
-import re
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as handle:
-    data = json.load(handle)
-ref = data["commit_sha"]
-pattern = r"(?![-./])(?!.*\.\.)(?!.*//)[A-Za-z0-9._/-]{1,200}(?<![./])"
-if not isinstance(ref, str) or not re.fullmatch(pattern, ref):
-    sys.exit(1)
-print(ref)
-for key in ("chat_id", "thread_id"):
-    value = data.get(key)
-    if value is not None and type(value) is not int:
-        sys.exit(1)
-    print("" if value is None else value)
-PY
-); then
-  log "malformed $PENDING; removing it"
-  remove_pending
-  exit 1
+if ! state=$(claim); then
+  log "deploy waiting: database unavailable"
+  exit 0
 fi
-TARGET_SHA=$(printf '%s\n' "$fields" | sed -n 1p)
-CHAT_ID=$(printf '%s\n' "$fields" | sed -n 2p)
-THREAD_ID=$(printf '%s\n' "$fields" | sed -n 3p)
-
-# Best effort: a failed notice never changes the outcome of the deploy.
-notify_telegram() {
-  if [ -z "$CHAT_ID" ] || [ -z "$THREAD_ID" ]; then
-    return 0
-  fi
-  # psql quotes the :'name' variables itself; nothing is spliced into the SQL.
-  docker exec -i repo-postgres-1 psql -U vuzol -d vuzol -q -v ON_ERROR_STOP=1 \
-    -v chat_id="$CHAT_ID" -v thread_id="$THREAD_ID" -v message="$1" \
-    -v key="deploy:$TARGET_SHA:$(date +%s)" <<'SQL' || log "telegram notice failed"
-INSERT INTO transactional_outbox
-  (id, destination, operation_type, linked_entity_type, linked_entity_id,
-   idempotency_key, payload, status, attempt_count, last_error_ambiguous, lease_generation)
-VALUES
-  (gen_random_uuid(), 'telegram', 'send_message', 'chat_notice', gen_random_uuid(),
-   :'key',
-   jsonb_build_object('role', 'chat_notice', 'chat_id', (:'chat_id')::bigint,
-                      'message_thread_id', (:'thread_id')::bigint, 'html', (:'message')::text),
-   'pending', 0, false, 0);
-SQL
-}
+if [ "$state" != claimed ]; then
+  # Cancelled in the meantime; the next run settles the file.
+  log "$REQUEST_ID: approval withdrawn"
+  exit 0
+fi
 
 PREV_SHA=
 if [ -f "$INSTALLED" ]; then
@@ -126,8 +203,7 @@ done
 
 if ! has_target; then
   log "commit $TARGET_SHA not found"
-  remove_pending
-  notify_telegram "🔴 Выкатка не началась: коммит не найден в репозитории."
+  finish failed "🔴 Выкатка не началась: коммит не найден в репозитории."
   exit 1
 fi
 
@@ -135,8 +211,7 @@ fi
 export VUZOL_DEPLOY_LOCK_HELD=1
 
 if "$REPO/deploy/production/deploy.sh" "$TARGET_SHA"; then
-  remove_pending
-  notify_telegram "✅ Обновление выкачено. Все сервисы работают."
+  finish succeeded "✅ Обновление выкачено. Все сервисы работают."
   exit 0
 fi
 
@@ -150,6 +225,5 @@ if [ -n "$PREV_SHA" ] && [ "$PREV_SHA" != "$TARGET_SHA" ]; then
     message="🔴 Выкатка не прошла, и откат тоже не удался — нужна ручная проверка."
   fi
 fi
-remove_pending
-notify_telegram "$message"
+finish failed "$message"
 exit 1

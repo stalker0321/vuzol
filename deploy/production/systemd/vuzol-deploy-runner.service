@@ -7,3 +7,6 @@ After=docker.service
 Type=oneshot
 Environment=HOME=/root
 ExecStart=/usr/local/bin/vuzol-deploy-runner.sh
+# Without a limit (the default of oneshot) a hung build or container start keeps the deploy
+# lock forever. The next run reports the interrupted deploy and does not repeat it.
+TimeoutStartSec=45min

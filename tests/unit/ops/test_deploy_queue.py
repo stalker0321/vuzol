@@ -1,13 +1,15 @@
 """Queued self-deploy: queue file, executor drain gate and Telegram /deploy."""
 
 import asyncio
+import os
 import signal
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -17,6 +19,7 @@ from vuzol.ops.deploy_queue import (
     DeployRequest,
     clear_pending_deploy,
     deploy_queue_dir,
+    deploy_queued_since,
     enqueue_deploy,
     is_deploy_draining,
     read_pending_deploy,
@@ -31,7 +34,10 @@ from vuzol.telegram.layout import is_deploy_command
 
 def _request(sha: str = "a" * 40) -> DeployRequest:
     return DeployRequest(
-        commit_sha=sha, requested_by_user_id=42, requested_at="2026-12-22T10:00:00+00:00"
+        id=UUID(int=1),
+        commit_sha=sha,
+        requested_by_user_id=42,
+        requested_at="2026-12-22T10:00:00+00:00",
     )
 
 
@@ -68,10 +74,19 @@ def test_malformed_request_still_drains_but_reads_as_none(tmp_path: Path) -> Non
     assert read_pending_deploy(tmp_path) is None
 
 
-@pytest.mark.parametrize("ref", ["", "-x", "a..b", "HEAD~1", "a b", "$(id)", "main\n"])
-def test_request_rejects_unsafe_refs(ref: str) -> None:
-    with pytest.raises(ValueError, match="invalid git ref"):
-        _request(ref)
+@pytest.mark.parametrize(
+    "sha", ["", "main", "a" * 39, "a" * 41, "A" * 40, "g" * 40, "a" * 40 + "\n", "-" + "a" * 39]
+)
+def test_request_accepts_only_a_full_lowercase_sha(sha: str) -> None:
+    with pytest.raises(ValueError, match="invalid commit sha"):
+        _request(sha)
+
+
+def test_queue_age_is_read_from_the_file(tmp_path: Path) -> None:
+    assert deploy_queued_since(tmp_path) is None
+    path = enqueue_deploy(_request(), tmp_path)
+    os.utime(path, (1_000_000, 1_000_000))
+    assert deploy_queued_since(tmp_path) == datetime.fromtimestamp(1_000_000, UTC)
 
 
 def test_is_deploy_command() -> None:
@@ -119,6 +134,8 @@ class _Uow:
         self.inbox.mark_processed = AsyncMock()
         self.outbox = MagicMock()
         self.outbox.enqueue = AsyncMock()
+        self.session = MagicMock()
+        self.session.execute = AsyncMock()
 
     async def __aenter__(self) -> "_Uow":
         return self
@@ -300,6 +317,8 @@ async def test_go_queues_the_full_sha_and_cancel_clears_it(
     pending = read_pending_deploy()
     assert pending is not None
     assert (pending.commit_sha, pending.chat_id, pending.thread_id) == (sha, -100, 5)
+    row = uow.session.add.call_args.args[0]
+    assert (row.id, row.commit_sha, row.requested_by_user_id) == (pending.id, sha, 42)
     assert (uow.card()["html"], uow.card()["message_id"]) == (QUEUED_TEXT, 77)
 
     uow.outbox.enqueue.reset_mock()

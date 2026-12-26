@@ -10,7 +10,10 @@ repository-side decisions from the Step 08 rootless user-service migration:
 - Readiness logic resolves identity dynamically.
 """
 
+import re
 from pathlib import Path
+
+from vuzol.cli.health_report import CONTAINERS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UNITS = REPO_ROOT / "deploy/production/systemd"
@@ -268,3 +271,40 @@ def test_ops_runner_is_installed_like_the_deploy_runner() -> None:
     assert not any("node-ops" in unit.read_text() for unit in UNITS.glob("*.service"))
     # One lock: an operation never overlaps a deploy.
     assert "/run/vuzol-deploy.lock" in script and "/run/vuzol-deploy.lock" in runner
+
+
+def _compose_services() -> dict[str, str]:
+    """Each production container with its part of compose.yaml."""
+    text = (REPO_ROOT / "deploy/production/compose.yaml").read_text()
+    services = re.split(r"^\S", text.split("\nservices:\n", 1)[1], maxsplit=1, flags=re.M)[0]
+    parts = re.split(r"^  ([a-z-]+):\n", services, flags=re.M)[1:]
+    return dict(zip(parts[::2], parts[1::2], strict=True))
+
+
+def test_only_ingress_can_write_the_deploy_queue() -> None:
+    users = {name for name, text in _compose_services().items() if "/var/lib/vuzol/deploy" in text}
+    assert users == {"telegram-ingress"}
+
+
+def test_health_report_expects_every_compose_service() -> None:
+    assert set(CONTAINERS) == set(_compose_services())
+
+
+def test_deploy_runner_is_bounded() -> None:
+    assert "\nTimeoutStartSec=45min\n" in _read(UNITS / "vuzol-deploy-runner.service")
+
+
+def test_retention_may_write_the_runtime_journal() -> None:
+    paths = _read(UNITS / "vuzol-retention.service").split("ReadWritePaths=", 1)[1].split("\n")[0]
+    assert "/srv/vuzol/runtime-journal" in paths.split()
+
+
+def test_health_units_get_container_states_without_docker_access() -> None:
+    for name in ("report", "alert"):
+        text = _read(UNITS / f"vuzol-health-{name}.service")
+        states = f"/run/vuzol-health/{name}.tsv"
+        script = "/opt/vuzol/current/deploy/production/vuzol-container-states.sh"
+        assert f"\nExecStartPre=-+{script} {states}\n" in text
+        assert f"--containers-file {states}" in text
+        assert "User=vuzol-executor" in text
+        assert "docker.sock" not in text and "SupplementaryGroups" not in text

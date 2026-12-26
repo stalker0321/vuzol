@@ -1,4 +1,6 @@
+import subprocess
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +10,7 @@ from vuzol.ops.health_report import (
     DatabaseFacts,
     Finding,
     HostFacts,
+    TimerState,
     UnitState,
     evaluate,
     render,
@@ -235,3 +238,175 @@ def test_alert_state_roundtrip_and_corrupt_recovery(tmp_path) -> None:
 
     state_file.write_text('{"active": "not-a-list"}', encoding="utf-8")
     assert health_report.load_alert_state(state_file) == []
+
+
+RAN = UnitState("inactive", last_exit=NOW - timedelta(minutes=1))
+
+
+def _timer(age: timedelta | None, service: UnitState = RAN, active: str = "active") -> TimerState:
+    return TimerState(UnitState(active, last_trigger=None if age is None else NOW - age), service)
+
+
+@pytest.mark.parametrize(
+    ("name", "state", "expected"),
+    [
+        ("vuzol-ops-runner", _timer(timedelta(seconds=15)), None),
+        # A reboot forgets when the service ended; the persistent timer remembers.
+        ("vuzol-retention", _timer(timedelta(hours=25), UnitState("inactive")), None),
+        (
+            "vuzol-retention",
+            _timer(timedelta(hours=27), UnitState("inactive")),
+            "vuzol-retention: не запускался дольше 26 ч",
+        ),
+        (
+            "vuzol-ops-runner",
+            _timer(None, UnitState("inactive")),
+            "vuzol-ops-runner: не запускался дольше 5 мин",
+        ),
+        # A deploy runs for longer than the limit, or has only just finished.
+        (
+            "vuzol-deploy-runner",
+            _timer(timedelta(minutes=40), UnitState("activating")),
+            None,
+        ),
+        ("vuzol-deploy-runner", _timer(timedelta(minutes=40)), None),
+        (
+            "vuzol-deploy-runner",
+            _timer(timedelta(seconds=5), active="inactive"),
+            "vuzol-deploy-runner.timer: inactive",
+        ),
+        (
+            "vuzol-retention",
+            _timer(timedelta(hours=1), UnitState("failed", result="exit-code")),
+            "vuzol-retention: последний запуск упал: exit-code",
+        ),
+    ],
+)
+def test_silent_and_failed_timers(name: str, state: TimerState, expected: str | None) -> None:
+    findings = evaluate(healthy_host(timers={name: state}), DatabaseFacts(), now=NOW)
+    assert findings == ([] if expected is None else [Finding("fail", expected)])
+
+
+def test_tunnels_and_containers_that_do_not_work_are_named() -> None:
+    host = healthy_host(
+        tunnels={
+            "vuzol-node-tunnel@gcp.service": UnitState("active", restarts=7),
+            "vuzol-node-tunnel@vps-ua.service": UnitState("activating"),
+        },
+        expected_containers=("worker", "mcp", "personal", "postgres"),
+        containers={"worker": "running", "mcp": "restarting", "postgres": "unhealthy"},
+    )
+    expected = [
+        Finding("fail", "vuzol-node-tunnel@vps-ua.service: activating"),
+        Finding("fail", "Контейнер mcp: restarting"),
+        Finding("fail", "Контейнер personal: не найден"),
+        Finding("fail", "Контейнер postgres: unhealthy"),
+    ]
+    assert evaluate(host, DatabaseFacts(), now=NOW) == expected
+    assert health_report.evaluate_alerts(host, DatabaseFacts(), now=NOW) == expected
+
+
+def test_unknown_containers_are_a_warning() -> None:
+    host = healthy_host(expected_containers=("worker",), containers=None)
+    assert evaluate(host, DatabaseFacts(), now=NOW) == [
+        Finding("warn", "Состояние контейнеров неизвестно: Docker недоступен")
+    ]
+
+
+def test_stale_queues_alert_with_a_text_that_does_not_change() -> None:
+    db = DatabaseFacts(
+        overdue_outbox=("project_lead", "telegram"), waiting_server_ops=("Проверка диска",)
+    )
+    queued = healthy_host(deploy_queued_since=NOW - timedelta(minutes=31))
+    alerts = health_report.evaluate_alerts(queued, db, now=NOW)
+    assert [finding.level for finding in alerts] == ["fail"] * 3
+    assert "Выкатка" in alerts[0].text and "проверь вручную" in alerts[0].text
+    assert "«Проверка диска»" in alerts[1].text and "проверь вручную" in alerts[1].text
+    assert alerts[2].text.endswith("project_lead, telegram")
+    later = health_report.evaluate_alerts(queued, db, now=NOW + timedelta(hours=3))
+    assert later == alerts
+    fresh = healthy_host(deploy_queued_since=NOW - timedelta(minutes=29))
+    assert evaluate(fresh, DatabaseFacts(), now=NOW) == []
+
+
+@pytest.mark.parametrize(
+    ("disk", "cleaned", "alerts"), [(81.0, 0, 1), (80.0, 0, 0), (81.0, 3, 0), (81.0, None, 0)]
+)
+def test_an_idle_sweep_matters_only_on_a_full_disk(
+    disk: float, cleaned: int | None, alerts: int
+) -> None:
+    host, db = healthy_host(disk_used_percent=disk), DatabaseFacts(retention_cleaned=cleaned)
+    assert len(evaluate(host, db, now=NOW)) == alerts
+    assert len(health_report.evaluate_alerts(host, db, now=NOW)) == alerts
+
+
+def test_host_facts_skip_what_is_not_installed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("VUZOL_DEPLOY_QUEUE_DIR", str(tmp_path / "queue"))
+
+    def systemctl(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        if command[1] == "list-units":
+            assert command[-1] == "vuzol-node-tunnel@*.service"
+            return SimpleNamespace(
+                stdout="vuzol-node-tunnel@gcp.service loaded failed failed Node\n"
+            )
+        if command[2].startswith("absent"):
+            return SimpleNamespace(stdout="LoadState=not-found\nActiveState=inactive\n")
+        state = "failed" if "tunnel" in command[2] else "active"
+        return SimpleNamespace(
+            stdout=f"LoadState=loaded\nActiveState={state}\n"
+            "LastTriggerUSec=Mon 2026-11-09 03:32:07 UTC\n"
+        )
+
+    monkeypatch.setattr("vuzol.ops.health_report.subprocess.run", systemctl)
+    states = tmp_path / "states.tsv"
+    states.write_text(
+        "worker\trunning\tUp 2 minutes\n"
+        "postgres\trunning\tUp 2 weeks (unhealthy)\n"
+        "mcp\texited\tExited (1) 3 minutes ago\n"
+    )
+    facts = health_report.host_facts(
+        services=(),
+        backup_unit="backup",
+        usage_dir=None,
+        timers=("absent", "vuzol-retention"),
+        tunnel_patterns=("vuzol-node-tunnel@*.service",),
+        expected_containers=("worker",),
+        containers_file=states,
+    )
+    assert set(facts.timers) == {"vuzol-retention"}
+    assert facts.timers["vuzol-retention"].timer.last_trigger is not None
+    assert {name: unit.active for name, unit in facts.tunnels.items()} == {
+        "vuzol-node-tunnel@gcp.service": "failed"
+    }
+    assert facts.containers == {"worker": "running", "postgres": "unhealthy", "mcp": "exited"}
+    assert facts.deploy_queued_since is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileNotFoundError("docker"),
+        subprocess.CalledProcessError(1, "docker"),
+        subprocess.TimeoutExpired("docker", 20),
+    ],
+)
+def test_docker_that_cannot_be_asked_is_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception
+) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr("vuzol.ops.health_report.subprocess.run", fail)
+    assert health_report._container_states(None) is None
+    assert health_report._container_states(tmp_path / "missing") is None
+
+
+def test_docker_is_asked_directly_without_a_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    def docker(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        assert command[1] == "--host=unix:///var/run/docker.sock"
+        return SimpleNamespace(stdout="worker\trestarting\tRestarting (1) 5 seconds ago\n")
+
+    monkeypatch.setattr("vuzol.ops.health_report.subprocess.run", docker)
+    assert health_report._container_states(None) == {"worker": "restarting"}

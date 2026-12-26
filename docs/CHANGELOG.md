@@ -4,6 +4,16 @@ This file records completed implementation changes, not plans or speculative ide
 
 ## 2026-12-26
 
+- A Telegram deploy needs an approved database row (migration `c6e8a0b2d4f7`, `deploy_requests`),
+  which the host runner claims once, and only a full SHA is accepted. The `worker` container no
+  longer sees the deploy queue. A deploy is cut off after 45 minutes and reported, never repeated.
+  `deploy.sh <commit>` by hand works as before.
+- The health report and the 10-minute alerts also watch containers, the retention, ops and deploy
+  timers, node and browser tunnels, messages nobody picks up, a deploy queued for over 30 minutes,
+  an approved operation not started within 5, and a sweep that removes nothing on a disk over
+  80% full.
+- Retention covers `runtime-journal`: traces older than 30 days go, then the oldest above 400 MB,
+  never those under 48 hours old or of a live process.
 - The morning briefing ends with «Ждут тебя»: every goal that waits for the owner, one line each
   with its age («5 д»), however old. The server writes the list. Paused goals are left out.
 - A plan item blocked a second time for the same reason goes to the owner with one message instead

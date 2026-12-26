@@ -12,6 +12,8 @@ import httpx
 
 from vuzol.config import get_runtime_configuration
 from vuzol.ops.health_report import (
+    TIMER_MAX_AGE,
+    TUNNEL_PATTERNS,
     DatabaseFacts,
     HostFacts,
     database_facts,
@@ -32,6 +34,18 @@ SERVICES = (
     "vuzol-static-publisher-worker.service",
     "vuzol-project-setup.service",
 )
+# Every service of deploy/production/compose.yaml.
+CONTAINERS = (
+    "postgres",
+    "telegram-ingress",
+    "telegram-delivery",
+    "interpreter",
+    "personal",
+    "searxng",
+    "memory-writer",
+    "worker",
+    "mcp",
+)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -50,6 +64,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--service", action="append", help="systemd unit to check (repeatable)")
     parser.add_argument("--backup-unit", default="vuzol-backup.service")
     parser.add_argument("--usage-dir", type=Path, help="<dir>/<account>/usage.json")
+    parser.add_argument(
+        "--containers-file",
+        type=Path,
+        help="output of vuzol-container-states.sh; without it Docker is asked directly",
+    )
     args = parser.parse_args(argv)
     services = tuple(args.service or SERVICES)
     if args.alerts_only:
@@ -57,6 +76,7 @@ def main(argv: list[str] | None = None) -> None:
             services=services,
             backup_unit=args.backup_unit,
             usage_dir=args.usage_dir,
+            containers_file=args.containers_file,
             state_file=args.state_file,
             dry_run=args.dry_run,
         )
@@ -66,6 +86,7 @@ def main(argv: list[str] | None = None) -> None:
             services=services,
             backup_unit=args.backup_unit,
             usage_dir=args.usage_dir,
+            containers_file=args.containers_file,
         )
     )
     if args.dry_run:
@@ -79,11 +100,17 @@ def _run_alerts(
     services: tuple[str, ...],
     backup_unit: str,
     usage_dir: Path | None,
+    containers_file: Path | None,
     state_file: Path | None,
     dry_run: bool,
 ) -> None:
     host, db, now = asyncio.run(
-        _collect(services=services, backup_unit=backup_unit, usage_dir=usage_dir)
+        _collect(
+            services=services,
+            backup_unit=backup_unit,
+            usage_dir=usage_dir,
+            containers_file=containers_file,
+        )
     )
     previous = load_alert_state(state_file) if state_file is not None else []
     message, next_active = plan_alert_message(evaluate_alerts(host, db, now=now), previous)
@@ -100,7 +127,11 @@ def _run_alerts(
 
 
 async def _collect(
-    *, services: tuple[str, ...], backup_unit: str, usage_dir: Path | None
+    *,
+    services: tuple[str, ...],
+    backup_unit: str,
+    usage_dir: Path | None,
+    containers_file: Path | None,
 ) -> tuple[HostFacts, DatabaseFacts, datetime]:
     runtime = get_runtime_configuration(validate_profile_credentials=False)
     settings = runtime.settings
@@ -119,12 +150,27 @@ async def _collect(
         backup_unit=backup_unit,
         usage_dir=usage_dir,
         active_account_ids=active_account_ids,
+        timers=tuple(TIMER_MAX_AGE),
+        tunnel_patterns=TUNNEL_PATTERNS,
+        expected_containers=CONTAINERS,
+        containers_file=containers_file,
     )
     return host, db, now
 
 
-async def _report(*, services: tuple[str, ...], backup_unit: str, usage_dir: Path | None) -> str:
-    host, db, now = await _collect(services=services, backup_unit=backup_unit, usage_dir=usage_dir)
+async def _report(
+    *,
+    services: tuple[str, ...],
+    backup_unit: str,
+    usage_dir: Path | None,
+    containers_file: Path | None,
+) -> str:
+    host, db, now = await _collect(
+        services=services,
+        backup_unit=backup_unit,
+        usage_dir=usage_dir,
+        containers_file=containers_file,
+    )
     return render(evaluate(host, db, now=now))
 
 

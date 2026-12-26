@@ -1,8 +1,8 @@
 """Daily health summary for the owner: what needs attention, in one Telegram message.
 
 Problems used to pile up silently (a disk at 91%, runs blocked for weeks) until someone
-went digging. Host facts (disk, systemd units, the OpenCode usage export) and database
-facts are gathered separately so each part can be tested without the other.
+went digging. Host facts (disk, systemd units, containers, the OpenCode usage export) and
+database facts are gathered separately so each part can be tested without the other.
 """
 
 from __future__ import annotations
@@ -23,10 +23,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from vuzol.leadership.persistence import LeadJob, ManagedGoal
+from vuzol.ops.deploy_queue import deploy_queued_since
 from vuzol.providers.subscription_limits import short_unavailable_detail
 from vuzol.storage.models import (
+    Event,
     ModelCall,
     Run,
+    ServerOpRequest,
     Step,
     SubscriptionLimitSnapshotRow,
     Task,
@@ -38,6 +41,18 @@ from vuzol.telegram.attention import ATTENTION_REASONS
 DISK_WARN_PERCENT = 85.0
 DISK_FAIL_PERCENT = 92.0
 BACKUP_MAX_AGE = timedelta(hours=26)
+# Longest silence of a timer, by unit name without the suffix, and how the owner reads it.
+TIMER_MAX_AGE = {
+    "vuzol-retention": (timedelta(hours=26), "26 ч"),
+    "vuzol-ops-runner": (timedelta(minutes=5), "5 мин"),
+    "vuzol-deploy-runner": (timedelta(minutes=5), "5 мин"),
+}
+TUNNEL_PATTERNS = ("vuzol-node-tunnel@*.service", "vuzol-browser-tunnel@*.service")
+OUTBOX_OVERDUE_AGE = timedelta(minutes=10)
+DEPLOY_QUEUE_MAX_AGE = timedelta(minutes=30)
+SERVER_OP_MAX_WAIT = timedelta(minutes=5)
+# Above this a retention run that removes nothing is worth a look.
+RETENTION_IDLE_DISK_PERCENT = 80.0
 USAGE_EXPORT_MAX_AGE = timedelta(minutes=15)
 QUOTA_WARN_PERCENT = 80.0
 STUCK_LEASE_GRACE = timedelta(minutes=10)
@@ -69,6 +84,15 @@ class UnitState:
     restarts: int = 0
     result: str = "success"
     last_exit: datetime | None = None
+    installed: bool = True
+    # Timers only. Unlike last_exit it survives a reboot when the timer is persistent.
+    last_trigger: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TimerState:
+    timer: UnitState
+    service: UnitState
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +100,13 @@ class HostFacts:
     disk_used_percent: float
     services: dict[str, UnitState] = field(default_factory=dict)
     backup: UnitState | None = None
+    # Keys of TIMER_MAX_AGE, only those installed on this host.
+    timers: dict[str, TimerState] = field(default_factory=dict)
+    tunnels: dict[str, UnitState] = field(default_factory=dict)
+    expected_containers: tuple[str, ...] = ()
+    # Compose service -> "running" or what is wrong; None when Docker could not be asked.
+    containers: dict[str, str] | None = None
+    deploy_queued_since: datetime | None = None
     # Owner 2026-11-25: every OpenCode account's usage snapshot, by account id.
     usage_snapshots: dict[str, dict[str, object]] = field(default_factory=dict)
 
@@ -89,6 +120,12 @@ class DatabaseFacts:
     failed_jobs: dict[str, int] = field(default_factory=dict)
     failed_model_calls: dict[str, int] = field(default_factory=dict)
     undelivered: dict[str, int] = field(default_factory=dict)
+    # Destinations whose messages nobody picks up.
+    overdue_outbox: tuple[str, ...] = ()
+    # Titles of approved server operations the host runner has not started.
+    waiting_server_ops: tuple[str, ...] = ()
+    # What the last nightly sweep removed; None without a recent sweep.
+    retention_cleaned: int | None = None
     # (profile id, collector detail code or "exhausted")
     accounts: tuple[tuple[str, str], ...] = ()
 
@@ -110,6 +147,27 @@ def evaluate(host: HostFacts, db: DatabaseFacts, *, now: datetime) -> list[Findi
         findings.append(Finding("fail", f"Последний бэкап упал: {host.backup.result}"))
     elif now - host.backup.last_exit > BACKUP_MAX_AGE:
         findings.append(Finding("fail", f"Бэкапа не было {_age(now - host.backup.last_exit)}"))
+    findings.extend(_timers(host.timers, now=now))
+    for name, unit in sorted(host.tunnels.items()):
+        if unit.active != "active":
+            findings.append(Finding("fail", f"{name}: {unit.active}"))
+    findings.extend(_containers(host))
+    # The texts below hold no ages or counts: a changed text would alert again.
+    if host.deploy_queued_since and now - host.deploy_queued_since > DEPLOY_QUEUE_MAX_AGE:
+        findings.append(
+            Finding(
+                "fail",
+                "Выкатка не завершается дольше 30 мин, новые задачи придержаны: проверь вручную",
+            )
+        )
+    for title in db.waiting_server_ops:
+        findings.append(
+            Finding("fail", f"Операция «{title}» не запускается дольше 5 мин: проверь вручную")
+        )
+    if db.overdue_outbox:
+        names = ", ".join(db.overdue_outbox)
+        findings.append(Finding("fail", f"Сообщения не отправляются дольше 10 мин: {names}"))
+    findings.extend(_idle_retention(host, db))
     for account, snapshot in sorted(host.usage_snapshots.items()):
         findings.extend(_usage(account, snapshot, now=now))
     if db.blocked_runs:
@@ -137,6 +195,43 @@ def evaluate(host: HostFacts, db: DatabaseFacts, *, now: datetime) -> list[Findi
     return findings
 
 
+def _timers(timers: dict[str, TimerState], *, now: datetime) -> list[Finding]:
+    findings = []
+    for name, state in sorted(timers.items()):
+        max_age, label = TIMER_MAX_AGE[name]
+        timer, service = state.timer, state.service
+        # A deploy finished a moment ago started long ago, so its end counts too.
+        seen = max(filter(None, (timer.last_trigger, service.last_exit)), default=None)
+        if timer.active != "active":
+            findings.append(Finding("fail", f"{name}.timer: {timer.active}"))
+        elif service.active == "activating":
+            continue  # Running now; systemd limits how long.
+        elif service.result != "success":
+            findings.append(Finding("fail", f"{name}: последний запуск упал: {service.result}"))
+        elif seen is None or now - seen > max_age:
+            findings.append(Finding("fail", f"{name}: не запускался дольше {label}"))
+    return findings
+
+
+def _containers(host: HostFacts) -> list[Finding]:
+    if not host.expected_containers:
+        return []
+    if host.containers is None:
+        return [Finding("warn", "Состояние контейнеров неизвестно: Docker недоступен")]
+    states = {name: host.containers.get(name, "не найден") for name in host.expected_containers}
+    return [
+        Finding("fail", f"Контейнер {name}: {state}")
+        for name, state in states.items()
+        if state != "running"
+    ]
+
+
+def _idle_retention(host: HostFacts, db: DatabaseFacts) -> list[Finding]:
+    if db.retention_cleaned != 0 or host.disk_used_percent <= RETENTION_IDLE_DISK_PERCENT:
+        return []
+    return [Finding("warn", "Очистка ничего не удалила, хотя диск занят больше чем на 80%")]
+
+
 def render(findings: list[Finding]) -> str:
     if not findings:
         return "🟢 <b>Vuzol: всё в порядке</b>"
@@ -161,6 +256,7 @@ def evaluate_alerts(host: HostFacts, db: DatabaseFacts, *, now: datetime) -> lis
     if db.undelivered:
         detail = ", ".join(f"{key}: {count}" for key, count in sorted(db.undelivered.items()))
         urgent.append(Finding("warn", f"Сообщения не доставлены за сутки: {detail}"))
+    urgent.extend(_idle_retention(host, db))
     return urgent
 
 
@@ -297,6 +393,32 @@ async def database_facts(
             TransactionalOutbox.updated_at >= since,
         )
     )
+    overdue = await session.scalars(
+        select(TransactionalOutbox.destination)
+        .where(
+            TransactionalOutbox.status == DeliveryStatus.PENDING,
+            TransactionalOutbox.available_at < now - OUTBOX_OVERDUE_AGE,
+        )
+        .distinct()
+        .order_by(TransactionalOutbox.destination)
+    )
+    waiting_ops = await session.scalars(
+        select(ServerOpRequest.title)
+        .where(
+            ServerOpRequest.state == "approved",
+            ServerOpRequest.decided_at < now - SERVER_OP_MAX_WAIT,
+        )
+        .order_by(ServerOpRequest.decided_at)
+    )
+    retention_cleaned = await session.scalar(
+        select(Event.payload["cleaned_count"].as_integer())
+        .where(
+            Event.event_type == "ops.retention.sweep_completed",
+            Event.created_at >= now - TIMER_MAX_AGE["vuzol-retention"][0],
+        )
+        .order_by(Event.created_at.desc())
+        .limit(1)
+    )
     snapshot_query = (
         select(
             SubscriptionLimitSnapshotRow.profile_id,
@@ -328,6 +450,9 @@ async def database_facts(
         failed_jobs=dict(Counter(str(reason or "unknown") for (reason,) in jobs)),
         failed_model_calls=dict(Counter(str(error or "unknown") for (error,) in calls)),
         undelivered=dict(Counter(str(destination) for (destination,) in outbox)),
+        overdue_outbox=tuple(overdue),
+        waiting_server_ops=tuple(waiting_ops),
+        retention_cleaned=retention_cleaned,
     )
 
 
@@ -337,6 +462,10 @@ def host_facts(
     backup_unit: str,
     usage_dir: Path | None,
     active_account_ids: Collection[str] | None = None,
+    timers: Collection[str] = (),
+    tunnel_patterns: tuple[str, ...] = (),
+    expected_containers: tuple[str, ...] = (),
+    containers_file: Path | None = None,
 ) -> HostFacts:
     usage = os.statvfs("/")
     total = usage.f_blocks * usage.f_frsize
@@ -355,7 +484,67 @@ def host_facts(
         services={name: _unit(name) for name in services},
         backup=_unit(backup_unit),
         usage_snapshots=snapshots,
+        timers={name: state for name in timers if (state := _timer(name)) is not None},
+        tunnels={name: _unit(name) for name in _loaded_units(tunnel_patterns)},
+        expected_containers=expected_containers,
+        containers=_container_states(containers_file) if expected_containers else None,
+        deploy_queued_since=deploy_queued_since(),
     )
+
+
+def _timer(name: str) -> TimerState | None:
+    """A timer and its service, or ``None`` on a host where it is not installed."""
+
+    timer = _unit(f"{name}.timer")
+    return TimerState(timer, _unit(f"{name}.service")) if timer.installed else None
+
+
+def _loaded_units(patterns: tuple[str, ...]) -> list[str]:
+    """Instances systemd knows: enabled, running or failed ones, not those switched off."""
+
+    if not patterns:
+        return []
+    listed = subprocess.run(  # noqa: S603 - fixed binary, constant patterns
+        ["/usr/bin/systemctl", "list-units", "--all", "--plain", "--no-legend", *patterns],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    return [line.split()[0] for line in listed.stdout.splitlines() if line.strip()]
+
+
+def _container_states(path: Path | None) -> dict[str, str] | None:
+    """Read what vuzol-container-states.sh wrote, or ask Docker when run by hand."""
+
+    try:
+        if path is not None:
+            output = path.read_text(encoding="utf-8")
+        else:
+            # The executor's environment may point at its own rootless daemon.
+            shown = subprocess.run(
+                [
+                    "/usr/bin/docker",
+                    "--host=unix:///var/run/docker.sock",
+                    "ps",
+                    "--all",
+                    "--filter=label=com.docker.compose.project=repo",
+                    "--filter=label=com.docker.compose.oneoff=False",
+                    '--format={{.Label "com.docker.compose.service"}}\t{{.State}}\t{{.Status}}',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=True,
+            )
+            output = shown.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    states = {}
+    for line in output.splitlines():
+        service, state, status = line.split("\t", 2)
+        states[service] = "unhealthy" if "(unhealthy)" in status else state
+    return states
 
 
 def _unit(name: str) -> UnitState:
@@ -364,7 +553,8 @@ def _unit(name: str) -> UnitState:
             "/usr/bin/systemctl",
             "show",
             name,
-            "--property=ActiveState,NRestarts,Result,ExecMainExitTimestamp",
+            "--property=LoadState,ActiveState,NRestarts,Result,ExecMainExitTimestamp,"
+            "LastTriggerUSec",
         ],
         capture_output=True,
         text=True,
@@ -378,6 +568,8 @@ def _unit(name: str) -> UnitState:
         restarts=int(values.get("NRestarts") or 0),
         result=values.get("Result", "unknown"),
         last_exit=_systemd_time(exited),
+        installed=values.get("LoadState") != "not-found",
+        last_trigger=_systemd_time(values.get("LastTriggerUSec", "")),
     )
 
 

@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> None:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Sweep expired managed worktrees and artifacts. "
+            "Sweep expired managed worktrees, artifacts and invocation traces. "
             "Default mode is dry-run; pass --apply to mutate state."
         )
     )
@@ -62,6 +62,7 @@ async def _run(args: argparse.Namespace) -> int:
             worktree_root=settings.worktree_root,
             artifact_root=settings.artifact_root,
             repository_root=settings.repository_root,
+            journal_root=settings.execution.journal_root,
             retention=settings.retention,
             owner=owner,
             projects=runtime.registries.projects,

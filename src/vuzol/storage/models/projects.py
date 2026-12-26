@@ -308,6 +308,33 @@ class ServerOpRequest(IdentityMixin, Base):
     )
 
 
+class DeployRequestRow(IdentityMixin, Base):
+    """A production deploy the owner approved in Telegram.
+
+    The host runner deploys a queued commit only after it has claimed the matching row.
+    """
+
+    __tablename__ = "deploy_requests"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('approved', 'running', 'succeeded', 'failed', 'cancelled')",
+            name="deploy_request_state",
+        ),
+        CheckConstraint("commit_sha ~ '^[0-9a-f]{40}$'", name="deploy_request_commit_sha"),
+    )
+
+    commit_sha: Mapped[str] = mapped_column(String(40), nullable=False)
+    requested_by_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    thread_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # The host runner alone sets running, succeeded and failed (vuzol-deploy-runner.sh).
+    state: Mapped[str] = mapped_column(String(10), nullable=False, default="approved")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class DetachedRun(IdentityMixin, TimestampMixin, Base):
     """A long job in its own container that no agent waits for.
 

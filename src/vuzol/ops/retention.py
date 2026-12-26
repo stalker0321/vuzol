@@ -1,4 +1,4 @@
-"""Crash-recoverable retention sweeper for managed worktrees and artifacts.
+"""Crash-recoverable retention sweeper for managed worktrees, artifacts and traces.
 
 Two-phase external cleanup (never claimed atomic with PostgreSQL):
 
@@ -6,6 +6,8 @@ Two-phase external cleanup (never claimed atomic with PostgreSQL):
 2. Perform Git/FS (or quarantine move) outside the finalization transaction.
 3. Re-lock, re-validate, and finalize DB state; incomplete intents reconcile on the
    next run from durable intent markers + filesystem observation.
+
+Invocation traces (``runtime-journal``) have no database rows, so they are just unlinked.
 
 Dry-run is strictly read-only: no root creation, no row field writes, no events,
 and no filesystem side effects.
@@ -19,7 +21,7 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -110,6 +112,9 @@ DELIVERED_WORKTREE_STATES = frozenset(
         WorktreeDeliveryState.PUSHED,
     }
 )
+# A trace this fresh may still be read or written, whatever its size or the process table says.
+JOURNAL_PROTECTED_AGE = timedelta(hours=48)
+JOURNAL_SUFFIX = ".vtrace"
 INTENT_CLEANUP_REASONS = frozenset({WORKTREE_INTENT, WORKTREE_EXTERNAL_DONE})
 
 
@@ -230,6 +235,52 @@ def effective_worktree_retention_until(
     return None
 
 
+def sweep_journal_files(
+    root: Path,
+    *,
+    live_containers: Collection[str],
+    max_age: timedelta,
+    max_bytes: int,
+    now: datetime,
+    apply: bool,
+) -> tuple[int, int, int]:
+    """Return ``(deleted files, their bytes, failures)``; without ``apply`` only count.
+
+    Traces are named ``<container>.<attempt>.<random>.vtrace``. Fresh ones and those of live
+    containers count towards ``max_bytes`` but always stay.
+    """
+
+    traces: list[tuple[float, int, Path]] = []
+    with os.scandir(trusted_root(root)) as entries:
+        for entry in entries:
+            if not entry.name.endswith(JOURNAL_SUFFIX) or not entry.is_file(follow_symlinks=False):
+                continue
+            info = entry.stat(follow_symlinks=False)
+            traces.append((info.st_mtime, info.st_size, Path(entry.path)))
+    live = frozenset(live_containers)
+    total = sum(size for _mtime, size, _path in traces)
+    expired = (now - max_age).timestamp()
+    protected = (now - JOURNAL_PROTECTED_AGE).timestamp()
+    files = freed = failed = 0
+    for mtime, size, path in sorted(traces):
+        if mtime >= expired and total <= max_bytes:
+            break
+        if mtime > protected:
+            break
+        if path.name.split(".", 1)[0] in live:
+            continue
+        if apply:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                failed += 1
+                continue
+        total -= size
+        files += 1
+        freed += size
+    return files, freed, failed
+
+
 class RetentionSweeper:
     """Single-instance retention sweeper with crash-recoverable external phases."""
 
@@ -240,6 +291,7 @@ class RetentionSweeper:
         worktree_root: Path,
         artifact_root: Path,
         repository_root: Path,
+        journal_root: Path | None = None,
         retention: RetentionDefaults,
         owner: str,
         projects: ProjectRepositoryLookup | None = None,
@@ -252,6 +304,7 @@ class RetentionSweeper:
         self._worktree_root_path = worktree_root
         self._artifact_root_path = artifact_root
         self._repository_root_path = repository_root
+        self._journal_root_path = journal_root
         self._worktree_root: Path | None = None
         self._artifact_root: Path | None = None
         self._quarantine_root: Path | None = None
@@ -330,6 +383,7 @@ class RetentionSweeper:
                 actions.extend(await self._sweep_artifacts(mode=mode))
                 actions.extend(await self._reconcile_orphan_artifacts(mode=mode))
                 actions.extend(await self._reconcile_quarantine_intents(mode=mode))
+                actions.extend(await self._sweep_runtime_journal(mode=mode))
                 if mode is RetentionSweepMode.APPLY:
                     await self._record_summary(actions, mode=mode, started_at=started)
                 finished = datetime.now(UTC)
@@ -1813,6 +1867,70 @@ class RetentionSweeper:
                         {"token": token},
                     )
                 )
+        return actions
+
+    # --- runtime journal -----------------------------------------------------------
+
+    async def _sweep_runtime_journal(self, *, mode: RetentionSweepMode) -> list[RetentionAction]:
+        """Delete old traces; one action sums up all files, of which there are thousands."""
+
+        if self._journal_root_path is None:
+            return []
+        async with self._factory() as session:
+            live = tuple(
+                (
+                    await session.scalars(
+                        select(SupervisedProcess.container_id).where(
+                            SupervisedProcess.status.in_(tuple(ACTIVE_PROCESS_STATUSES)),
+                            SupervisedProcess.container_id.is_not(None),
+                        )
+                    )
+                ).all()
+            )
+        apply = mode is RetentionSweepMode.APPLY
+        try:
+            files, size, failed = await asyncio.to_thread(
+                sweep_journal_files,
+                self._journal_root_path,
+                live_containers=[name for name in live if name],
+                max_age=timedelta(days=self._retention.runtime_journal_days),
+                max_bytes=self._retention.runtime_journal_max_bytes,
+                now=datetime.now(UTC),
+                apply=apply,
+            )
+        except FileNotFoundError:
+            return []  # No invocation has been traced on this host.
+        except (PathViolation, OSError) as error:
+            return [
+                RetentionAction(
+                    "runtime_journal",
+                    "root",
+                    RetentionOutcome.FAILED,
+                    "journal_root_unavailable",
+                    {"error": type(error).__name__},
+                )
+            ]
+        actions = []
+        if files:
+            actions.append(
+                RetentionAction(
+                    "runtime_journal",
+                    "traces",
+                    RetentionOutcome.CLEANED if apply else RetentionOutcome.WOULD_CLEAN,
+                    "expired_or_over_size",
+                    {"files": files, "bytes": size},
+                )
+            )
+        if failed:
+            actions.append(
+                RetentionAction(
+                    "runtime_journal",
+                    "traces",
+                    RetentionOutcome.FAILED,
+                    "unlink_failed",
+                    {"files": failed},
+                )
+            )
         return actions
 
     async def _record_summary(

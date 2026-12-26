@@ -121,6 +121,8 @@ fallback, and Codex isolation rules.
 `VUZOL_RETENTION__SWEEP_BATCH_SIZE` bounds the number of cleanup actions in one sweep (default 50);
 `VUZOL_RETENTION__SWEEP_LOCK_TIMEOUT_SECONDS` bounds lock acquisition (default 5 seconds). Failed
 or blocked worktree retention cannot be shorter than completed-worktree retention.
+`VUZOL_RETENTION__RUNTIME_JOURNAL_DAYS` (default 30) and
+`VUZOL_RETENTION__RUNTIME_JOURNAL_MAX_BYTES` (default 400 MiB) bound the invocation traces.
 
 `vuzol-retention` is dry-run by default. Filesystem and database mutation requires the explicit
 `--apply` flag; production runs it nightly from `vuzol-retention.timer`.

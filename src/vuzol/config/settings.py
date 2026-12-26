@@ -221,6 +221,9 @@ class RetentionDefaults(BaseModel):
     failed_worktree_days: int = Field(default=14, ge=1)
     artifact_days: int = Field(default=14, ge=1)
     voice_days: int = Field(default=3, ge=1)
+    # Encrypted invocation traces: by age, then the oldest first above the size.
+    runtime_journal_days: int = Field(default=30, ge=3)
+    runtime_journal_max_bytes: int = Field(default=400 * 1024 * 1024, ge=0)
     sweep_batch_size: int = Field(default=50, ge=1, le=1_000)
     sweep_lock_timeout_seconds: float = Field(default=5.0, ge=0.1, le=120.0)
 

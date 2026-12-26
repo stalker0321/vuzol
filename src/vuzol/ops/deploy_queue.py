@@ -1,12 +1,15 @@
 """File-based queue of one pending production deploy.
 
 While ``pending.json`` exists the executor starts no new coding sandboxes, and the
-host deploy runner installs the commit once the running ones have finished.
+host deploy runner installs the commit once the running ones have finished. The file alone
+starts nothing: the runner also needs the approved ``deploy_requests`` row of the same id.
 """
 
 import os
 import re
 import tempfile
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
@@ -15,13 +18,13 @@ DEFAULT_QUEUE_DIR = Path("/var/lib/vuzol/deploy")
 QUEUE_DIR_ENV = "VUZOL_DEPLOY_QUEUE_DIR"
 PENDING_FILE = "pending.json"
 
-# A full SHA or a plain ref name: no leading dash, no "..", no revision operators.
-_GIT_REF = re.compile(r"(?![-./])(?!.*\.\.)(?!.*//)[A-Za-z0-9._/-]{1,200}(?<![./])")
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 class DeployRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    id: uuid.UUID
     commit_sha: str
     requested_by_user_id: int
     requested_at: str
@@ -31,9 +34,9 @@ class DeployRequest(BaseModel):
 
     @field_validator("commit_sha")
     @classmethod
-    def _valid_ref(cls, value: str) -> str:
-        if _GIT_REF.fullmatch(value) is None:
-            raise ValueError("invalid git ref")
+    def _full_sha(cls, value: str) -> str:
+        if _COMMIT_SHA.fullmatch(value) is None:
+            raise ValueError("invalid commit sha")
         return value
 
 
@@ -46,6 +49,14 @@ def deploy_queue_dir(queue_dir: Path | None = None) -> Path:
 
 def is_deploy_draining(queue_dir: Path | None = None) -> bool:
     return (deploy_queue_dir(queue_dir) / PENDING_FILE).exists()
+
+
+def deploy_queued_since(queue_dir: Path | None = None) -> datetime | None:
+    try:
+        info = (deploy_queue_dir(queue_dir) / PENDING_FILE).lstat()
+    except OSError:
+        return None
+    return datetime.fromtimestamp(info.st_mtime, UTC)
 
 
 def read_pending_deploy(queue_dir: Path | None = None) -> DeployRequest | None:

@@ -63,6 +63,7 @@ from vuzol.storage.models.planning import (
     WorkPackageOpenDetail,
 )
 from vuzol.storage.models.projects import (
+    DeployRequestRow,
     DetachedRun,
     GoalDocument,
     ProjectDependencySource,
@@ -104,6 +105,7 @@ __all__ = [
     "ClarificationDecision",
     "ConversationSummary",
     "ConversationTurn",
+    "DeployRequestRow",
     "DetachedRun",
     "EditSession",
     "Effect",

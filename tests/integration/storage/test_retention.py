@@ -2794,3 +2794,95 @@ def test_pending_step_protects_a_worktree_only_while_its_run_can_continue(
         )
     )
     assert result == (reason, cleaned)
+
+
+@pytest.mark.postgresql
+def test_runtime_journal_sweep_spares_live_processes(postgres_dsn: str, tmp_path: Path) -> None:
+    async def scenario() -> None:
+        engine, factory = storage(postgres_dsn)
+        roots = {name: tmp_path / name for name in ("worktrees", "artifacts", "repos", "journal")}
+        for root in roots.values():
+            root.mkdir()
+        _git_init(roots["repos"] / "project")
+        task_id, run_id, step_id = await _seed_task(
+            factory, status=TaskStatus.EXECUTING, run_status=RunStatus.RUNNING
+        )
+        async with factory.begin() as session:
+            worktree = await _add_worktree(
+                session,
+                task_id=task_id,
+                run_id=run_id,
+                root=roots["worktrees"],
+                repository=roots["repos"] / "project",
+                retention_until=datetime.now(UTC) + timedelta(days=9),
+            )
+            for name, status in (
+                ("vuzol-live-1", ProcessStatus.RUNNING),
+                ("vuzol-done-1", ProcessStatus.EXITED),
+            ):
+                session.add(
+                    SupervisedProcess(
+                        step_id=step_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        worktree_id=worktree.id,
+                        profile_id="codex-a",
+                        lease_generation=1,
+                        provider_attempt=1,
+                        idempotency_key=uuid.uuid4().hex,
+                        command_envelope_hash="c" * 64,
+                        command_envelope={},
+                        sandbox_spec_hash="s" * 64,
+                        container_runtime="docker",
+                        image_digest="example/sandbox",
+                        working_directory="/workspace",
+                        container_id=name,
+                        status=status,
+                    )
+                )
+                trace = roots["journal"] / f"{name}.1.abc.vtrace"
+                trace.write_bytes(b"x" * 7)
+                os.utime(trace, (0, 0))
+
+        def sweeper(journal: Path) -> RetentionSweeper:
+            return RetentionSweeper(
+                factory,
+                worktree_root=roots["worktrees"],
+                artifact_root=roots["artifacts"],
+                repository_root=roots["repos"],
+                journal_root=journal,
+                retention=RetentionDefaults(),
+                owner="test-retention",
+            )
+
+        def journal_actions(actions: tuple[RetentionAction, ...]) -> list[RetentionAction]:
+            return [action for action in actions if action.resource_type == "runtime_journal"]
+
+        dry = await sweeper(roots["journal"]).run(mode=RetentionSweepMode.DRY_RUN)
+        (action,) = journal_actions(dry.actions)
+        assert action.outcome is RetentionOutcome.WOULD_CLEAN
+        assert len(list(roots["journal"].iterdir())) == 2
+
+        report = await sweeper(roots["journal"]).run(mode=RetentionSweepMode.APPLY)
+        (action,) = journal_actions(report.actions)
+        assert action.outcome is RetentionOutcome.CLEANED
+        assert action.detail == {"files": 1, "bytes": 7}
+        assert report.cleaned_count == 1
+        left = [path.name for path in roots["journal"].iterdir()]
+        assert left == ["vuzol-live-1.1.abc.vtrace"]
+        async with factory() as session:
+            summary = await session.scalar(
+                select(Event).where(Event.event_type == "ops.retention.sweep_completed")
+            )
+            assert summary is not None and summary.payload["cleaned_count"] == 1
+
+        # A host that never traced anything has no such directory.
+        absent = await sweeper(tmp_path / "absent").run(mode=RetentionSweepMode.APPLY)
+        assert journal_actions(absent.actions) == [] and absent.failure_count == 0
+        (tmp_path / "link").symlink_to(roots["journal"])
+        linked = await sweeper(tmp_path / "link").run(mode=RetentionSweepMode.APPLY)
+        (action,) = journal_actions(linked.actions)
+        assert action.reason == "journal_root_unavailable"
+        await engine.dispose()
+
+    asyncio.run(scenario())

@@ -1,6 +1,7 @@
 """The health summary's queries run against the real schema."""
 
 import asyncio
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -9,7 +10,7 @@ from tests.integration.ops.test_outbox_replay import _outbox, _seed
 from tests.integration.storage.helpers import storage
 
 from vuzol.ops.health_report import DatabaseFacts, database_facts
-from vuzol.storage.models import Step, SubscriptionLimitSnapshotRow, Task
+from vuzol.storage.models import Event, ServerOpRequest, Step, SubscriptionLimitSnapshotRow, Task
 from vuzol.storage.types import (
     DeliveryStatus,
     IdempotencyClass,
@@ -199,6 +200,74 @@ def test_only_a_step_nobody_picks_up_is_stuck(
                 )
             async with factory() as session:
                 assert (await database_facts(session, now=now)).stuck_steps == stuck
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_messages_operations_and_sweeps_nobody_handles(postgres_dsn: str) -> None:
+    now = datetime.now(UTC)
+
+    def operation(title: str, state: str, decided: timedelta) -> ServerOpRequest:
+        return ServerOpRequest(
+            project_id="vuzol",
+            goal_id=uuid.uuid4(),
+            owner_user_id=1,
+            chat_id=-100,
+            thread_id=1,
+            op_id="disk_status",
+            params={},
+            title=title,
+            reason="fixture",
+            state=state,
+            decided_at=now - decided,
+        )
+
+    def sweep(cleaned: int, age: timedelta) -> Event:
+        return Event(
+            entity_type="runtime_resource",
+            entity_id=uuid.uuid4(),
+            event_type="ops.retention.sweep_completed",
+            actor_type="retention",
+            payload={"cleaned_count": cleaned},
+            created_at=now - age,
+        )
+
+    async def scenario() -> None:
+        engine, factory = storage(postgres_dsn)
+        try:
+            waiting = {
+                "old-1": ("telegram", DeliveryStatus.PENDING, timedelta(minutes=11)),
+                "old-2": ("telegram", DeliveryStatus.PENDING, timedelta(hours=3)),
+                "fresh": ("project_lead", DeliveryStatus.PENDING, timedelta(minutes=9)),
+                "later": ("project_lead", DeliveryStatus.PENDING, -timedelta(hours=1)),
+                "sent": ("discussion", DeliveryStatus.DELIVERED, timedelta(hours=3)),
+            }
+            items = []
+            for key, (destination, status, age) in waiting.items():
+                item = _outbox(idempotency_key=key, destination=destination, status=status)
+                item.available_at = now - age
+                items.append(item)
+            await _seed(factory, *items)
+            async with factory.begin() as session:
+                session.add_all(
+                    [
+                        operation("Ждёт", "approved", timedelta(minutes=6)),
+                        operation("Только что", "approved", timedelta(minutes=4)),
+                        operation("Идёт", "running", timedelta(hours=1)),
+                        sweep(5, timedelta(hours=25)),
+                        sweep(0, timedelta(hours=1)),
+                    ]
+                )
+            async with factory() as session:
+                facts = await database_facts(session, now=now)
+                assert facts.overdue_outbox == ("telegram",)
+                assert facts.waiting_server_ops == ("Ждёт",)
+                assert facts.retention_cleaned == 0
+                # A sweep of days ago says nothing about the disk of today.
+                later = await database_facts(session, now=now + timedelta(days=2))
+                assert later.retention_cleaned is None
         finally:
             await engine.dispose()
 

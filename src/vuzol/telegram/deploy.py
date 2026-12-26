@@ -6,6 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from sqlalchemy import update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vuzol.config import RegistryError, RuntimeConfiguration
@@ -17,6 +18,7 @@ from vuzol.ops.deploy_queue import (
     is_deploy_draining,
     read_pending_deploy,
 )
+from vuzol.storage.models import DeployRequestRow
 from vuzol.storage.unit_of_work import UnitOfWork
 from vuzol.telegram.domain import ControlUpdate, IngressResult, IngressStatus, MessageUpdate
 from vuzol.telegram.model_command import PROJECT_MODEL_PICKER_ROLE
@@ -118,6 +120,17 @@ async def _enqueue_card(
     )
 
 
+async def _cancel_approved(uow: UnitOfWork) -> None:
+    """Withdraw what the host runner has not claimed yet."""
+
+    assert uow.session is not None
+    await uow.session.execute(
+        sql_update(DeployRequestRow)
+        .where(DeployRequestRow.state == "approved")
+        .values(state="cancelled", finished_at=datetime.now(UTC))
+    )
+
+
 async def _command_card(runtime: RuntimeConfiguration) -> tuple[str, _Buttons]:
     if await asyncio.to_thread(is_deploy_draining):
         pending = await asyncio.to_thread(read_pending_deploy)
@@ -212,16 +225,31 @@ async def apply_deploy_control(
                         status=IngressStatus.REJECTED, reason="deploy_target_unknown"
                     )
                 request = DeployRequest(
+                    id=uuid.uuid4(),
                     commit_sha=target[0],
                     requested_by_user_id=update.user_id,
                     requested_at=datetime.now(UTC).isoformat(),
                     chat_id=update.chat_id,
                     thread_id=update.message_thread_id,
                 )
+                # Written before the commit: the runner waits for the approved row, so a
+                # rolled back approval never deploys.
                 await asyncio.to_thread(enqueue_deploy, request)
+                await _cancel_approved(uow)
+                assert uow.session is not None
+                uow.session.add(
+                    DeployRequestRow(
+                        id=request.id,
+                        commit_sha=request.commit_sha,
+                        requested_by_user_id=update.user_id,
+                        chat_id=update.chat_id,
+                        thread_id=update.message_thread_id,
+                    )
+                )
                 html, buttons, reason = QUEUED_TEXT, _CANCEL_QUEUED, "deploy_queued"
             else:
                 await asyncio.to_thread(clear_pending_deploy)
+                await _cancel_approved(uow)
                 html, reason = CANCELLED_TEXT, "deploy_cancelled"
         except OSError:
             await uow.inbox.mark_processed(

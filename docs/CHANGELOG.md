@@ -14,6 +14,10 @@ This file records completed implementation changes, not plans or speculative ide
   and artifacts of finished runs that still list `pending` steps.
 - The daily health report calls a step stuck only when nothing holds it back: steps behind an
   unfinished one, steps queued within the last hour and tasks waiting for the owner are left out.
+- Lead calls through Pi reuse one session id per goal and profile, and the inbox and assistant
+  API calls one per purpose and profile, instead of a random id on every request, so OpenCode Go
+  can route them to the same prompt cache. The sandbox accepts only the id stored with the
+  request. Monitor calls keep a fresh id each.
 
 ## 2026-12-25
 

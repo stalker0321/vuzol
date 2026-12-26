@@ -478,6 +478,7 @@ async def test_monitor_builder_uses_model_chain_and_monitor_topic(tmp_path, monk
     assert calls[0]["fallback_profile_ids"] == ("spare",)
     assert calls[0]["purpose"] == "monitor_classification"
     assert calls[0]["system_role"] == "monitor"
+    assert calls[0]["stable_session"] is False
     buttons = [[["👍", "mn:l:x"]]]
     assert await worker._send(chat_id=-100, thread_id=7, html="Текст", buttons=buttons) == 12
     sent = bot.send_message.await_args.kwargs
@@ -581,6 +582,33 @@ def test_model_chain_relays_cli_only_with_executor_factory(
     else:
         relay.assert_not_called()
         assert api.call_args.kwargs["org_id"] == "org"
+
+
+@pytest.mark.parametrize("stable", [True, False])
+def test_model_chain_sessions_are_stable_per_purpose_unless_isolated(tmp_path, stable):
+    from unittest.mock import Mock
+
+    from vuzol.inbox.model import stable_session_id
+
+    configured = runtime(tmp_path)
+    resolver = Mock()
+    resolver.get.return_value = SecretStr("test-key")
+
+    def session(purpose):
+        chain = interpreter_cli.build_model_chain(
+            configured,
+            resolver,
+            profile_id="interpreter",
+            fallback_profile_ids=(),
+            org_ids={},
+            timeout_seconds=3,
+            purpose=purpose,
+            stable_session=stable,
+        )
+        return chain._models[0]._session_id
+
+    for purpose in ("assistant_turn", "assistant_mail"):
+        assert session(purpose) == (stable_session_id(purpose, "interpreter") if stable else None)
 
 
 def test_model_chain_skips_unavailable_spares_but_refuses_missing_primary(

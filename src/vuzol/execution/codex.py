@@ -1202,11 +1202,14 @@ def _require_provider_command(
     mcp_servers: Mapping[str, str] | None = None,
     output_json_schema: dict[str, Any] | None = None,
     lead_read_tools: bool = False,
+    session_id: uuid.UUID | None = None,
 ) -> None:
     effort = reasoning_effort if isinstance(reasoning_effort, str) else None
     modes = (True,) if require_read_only or require_prompt_only else (False, True)
     if lead_read_tools and provider != "claude":
         raise ValueError("only claude has native lead read tools")
+    if session_id is not None and provider != "pi":
+        raise ValueError("only pi has a caller-chosen session id")
     if provider == "codex":
         expected = {
             canonical_codex_argv(
@@ -1251,10 +1254,20 @@ def _require_provider_command(
         }
     elif provider == "pi":
         expected = (
-            {canonical_pi_argv(model, reasoning_effort=effort, read_only=True, prompt_only=True)}
+            {
+                canonical_pi_argv(
+                    model,
+                    reasoning_effort=effort,
+                    read_only=True,
+                    prompt_only=True,
+                    session_id=session_id,
+                )
+            }
             if require_prompt_only
             else {
-                canonical_pi_argv(model, reasoning_effort=effort, read_only=read_only)
+                canonical_pi_argv(
+                    model, reasoning_effort=effort, read_only=read_only, session_id=session_id
+                )
                 for read_only in modes
             }
         )

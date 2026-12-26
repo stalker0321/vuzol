@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import uuid
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, cast
@@ -40,6 +41,7 @@ PI_PROVIDER = "opencode-go"
 # Read-only surface for execute_agent: no bash/edit/write, only inspection tools.
 PI_READ_ONLY_TOOLS = "read,grep,find,ls"
 PI_SETTLED_EVENT = "agent_settled"
+_SESSION_NAMESPACE = uuid.UUID("5b0e0c1e-7a4f-4c55-9d0b-3c1f6f2f8a17")
 PI_SNAPSHOT_SYSTEM_PROMPT = (
     "You are a structured inference worker, not a local coding agent. "
     "The input JSON contains the task, captured evidence and output_schema. "
@@ -53,12 +55,22 @@ PI_SNAPSHOT_SYSTEM_PROMPT = (
 _logger = get_logger(__name__)
 
 
+def pi_session_id(goal_id: uuid.UUID, profile_id: str) -> uuid.UUID:
+    """The id shared by every lead call of one goal on one profile.
+
+    Pi sends it to OpenCode Go as ``x-opencode-session``, the routing key that lets
+    consecutive calls reach the same prompt cache.
+    """
+    return uuid.uuid5(_SESSION_NAMESPACE, f"{goal_id}:{profile_id}")
+
+
 def canonical_pi_argv(
     model: str,
     *,
     reasoning_effort: str | None = None,
     read_only: bool = False,
     prompt_only: bool = False,
+    session_id: uuid.UUID | None = None,
 ) -> tuple[str, ...]:
     """Return the only Pi command accepted by the production sandbox transport."""
 
@@ -76,6 +88,9 @@ def canonical_pi_argv(
         "--model",
         resolved,
     ]
+    if session_id is not None:
+        # With --no-session the id only names the in-memory session; nothing is saved.
+        args.extend(["--session-id", str(session_id)])
     if reasoning_effort is not None:
         if reasoning_effort not in {"off", "minimal", "low", "medium", "high", "xhigh", "max"}:
             raise ValueError("unsupported Pi reasoning effort")
@@ -184,6 +199,7 @@ class PiCliAdapter:
                 reasoning_effort=profile.model_reasoning_effort,
                 read_only=read_only,
                 prompt_only=prompt_only,
+                session_id=request.session_id,
             ),
             stdin=json.dumps(envelope, ensure_ascii=False),
             runtime_identity=profile.runtime_identity,

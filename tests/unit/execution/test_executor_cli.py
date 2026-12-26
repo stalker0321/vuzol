@@ -605,6 +605,42 @@ def test_pi_execution_boundary_accepts_only_canonical_runtime() -> None:
         _require_provider_command(canonical_pi_argv("other-model"), "pi", "kimi-k3")
 
 
+@pytest.mark.parametrize("prompt_only", [False, True])
+def test_pi_execution_boundary_accepts_only_the_expected_session_id(prompt_only) -> None:
+    from vuzol.execution.codex import _require_provider_command
+    from vuzol.providers.pi import canonical_pi_argv
+
+    session = uuid.uuid4()
+
+    def check(argv, session_id):
+        _require_provider_command(
+            argv,
+            "pi",
+            "kimi-k3",
+            require_read_only=True,
+            require_prompt_only=prompt_only,
+            session_id=session_id,
+        )
+
+    argv = canonical_pi_argv("kimi-k3", read_only=True, prompt_only=prompt_only, session_id=session)
+    check(argv, session)
+    value = argv.index("--session-id") + 1
+    absent = (*argv[: value - 1], *argv[value + 1 :])
+    check(absent, None)
+    rejected = [
+        (*argv[:value], bad, *argv[value + 1 :])
+        for bad in ("not-a-uuid", "", "--continue", str(uuid.uuid4()), str(session).upper())
+    ]
+    rejected += [(*argv[:value], *argv[value + 1 :]), absent, (*argv, "--session-id", str(session))]
+    for candidate in rejected:
+        with pytest.raises(ValueError, match="canonical"):
+            check(candidate, session)
+    with pytest.raises(ValueError, match="canonical"):
+        check(argv, None)
+    with pytest.raises(ValueError, match="only pi"):
+        _require_provider_command(("codex",), "codex", "m", session_id=session)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(("cli_review", "lead_lanes"), [(False, 0), (True, 0), (False, 3)])
 @pytest.mark.parametrize("networked", [False, True])

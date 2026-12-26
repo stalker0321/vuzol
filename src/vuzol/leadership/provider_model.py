@@ -46,6 +46,7 @@ from vuzol.ops.server_ops import (
     can_propose_server_ops,
 )
 from vuzol.providers.domain import ContextItem, ProviderRequest, ProviderResultStatus
+from vuzol.providers.pi import pi_session_id
 from vuzol.providers.ports import ProviderAdapter
 from vuzol.providers.stream_cli import LEAD_NATIVE_TOOLS_KEY
 
@@ -1064,6 +1065,11 @@ def _request(
         max_output_tokens=2000,
         reserved_cost_units=Decimal(0),
         reserved_quota_units=Decimal(0),
+        session_id=(
+            pi_session_id(snapshot.goal_id, profile.id)
+            if profile is not None and profile.provider == "pi"
+            else None
+        ),
     )
 
 

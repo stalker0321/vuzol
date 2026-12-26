@@ -102,6 +102,9 @@ class ProviderRequest(FrozenProviderModel):
     reserved_cost_units: Decimal = Field(ge=0)
     reserved_quota_units: Decimal = Field(ge=0)
     sandbox_reference: str | None = Field(default=None, max_length=500)
+    # Stable id of a multi-call conversation (Pi), for prompt cache routing. Left out of
+    # dumps when unset, so requests stored before this field keep their input hash.
+    session_id: uuid.UUID | None = Field(default=None, exclude_if=lambda value: value is None)
     # The provider's own live web search (Codex), for calls that research the open web.
     web_search: bool = False
     # Remote MCP servers (name -> streamable-HTTP URL) the provider's own agent may call.

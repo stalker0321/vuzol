@@ -14,6 +14,7 @@ from vuzol.config.settings import HardLimits
 from vuzol.leadership.model import LeadModelUnavailable, LeadSnapshot
 from vuzol.leadership.provider_model import ProviderLeadModel
 from vuzol.providers.domain import NormalizedUsage, ProviderResult, ProviderResultStatus
+from vuzol.providers.pi import pi_session_id
 
 
 @pytest.fixture
@@ -555,3 +556,18 @@ async def test_no_nudge_when_nothing_can_start(monkeypatch, state):
     script = Scripted(FINAL)
     await model(monkeypatch, script).decide(source)
     assert script.rounds == [0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider", ["pi", "openai-compatible"])
+async def test_every_round_of_a_pi_lead_shares_the_goal_session(monkeypatch, provider):
+    script = Scripted({"tool_calls": [read()]}, FINAL)
+    monkeypatch.setattr("vuzol.leadership.provider_model.invoke", script.invoke)
+    monkeypatch.setattr("vuzol.leadership.read_tools.execute_read", AsyncMock(return_value={}))
+    selected = profile().model_copy(update={"provider": provider})
+    state = snapshot()
+    await ProviderLeadModel(AsyncMock(), selected, AsyncMock()).decide(state)
+    assert script.rounds == [0, 1]
+    # Only Pi has a session flag.
+    expected = pi_session_id(state.goal_id, selected.id) if provider == "pi" else None
+    assert {item.session_id for item in script.requests} == {expected}

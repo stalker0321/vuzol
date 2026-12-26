@@ -20,6 +20,14 @@ M = TypeVar("M", bound=BaseModel)
 _FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
 
 
+_SESSION_NAMESPACE = uuid.UUID("c2a6d1b4-0f3e-4e0c-8b57-94d7e1a35f60")
+
+
+def stable_session_id(purpose: str, profile_id: str) -> str:
+    """The routing id shared by all calls of one purpose on one profile."""
+    return str(uuid.uuid5(_SESSION_NAMESPACE, f"{purpose}:{profile_id}"))
+
+
 class UsageHook(Protocol):
     def __call__(
         self, *, model: str, usage: dict[str, Any], duration_ms: int
@@ -51,6 +59,7 @@ class InboxModel:
         headers: dict[str, str] | None = None,
         client: httpx.AsyncClient | None = None,
         on_usage: UsageHook | None = None,
+        session_id: str | None = None,
     ) -> None:
         self._headers = dict(headers or {})
         self._base_url = base_url.rstrip("/")
@@ -60,6 +69,7 @@ class InboxModel:
         self._output_tokens = output_tokens
         self._client = client
         self._on_usage = on_usage
+        self._session_id = session_id
 
     async def ask(
         self,
@@ -114,8 +124,9 @@ class InboxModel:
             "Authorization": f"Bearer {self._credential.get_secret_value()}",
         }
         if urlsplit(self._base_url).hostname == "opencode.ai":
-            # OpenCode Go refuses requests without a per-conversation routing id.
-            headers["x-opencode-session"] = str(uuid.uuid4())
+            # OpenCode Go refuses requests without a per-conversation routing id; requests
+            # reach the same prompt cache only when they share it.
+            headers["x-opencode-session"] = self._session_id or str(uuid.uuid4())
             headers["x-opencode-client"] = "vuzol"
         started = time.monotonic()
         try:

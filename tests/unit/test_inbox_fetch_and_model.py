@@ -2,6 +2,7 @@
 
 import gzip
 import json
+import uuid
 
 import httpx
 import pytest
@@ -9,7 +10,7 @@ from pydantic import SecretStr
 
 from vuzol.inbox import fetch
 from vuzol.inbox.fetch import describe_link, page_text
-from vuzol.inbox.model import Image, InboxModel, InboxModelError, ModelChain
+from vuzol.inbox.model import Image, InboxModel, InboxModelError, ModelChain, stable_session_id
 from vuzol.inbox.schemas import Answer
 
 pytestmark = pytest.mark.anyio
@@ -110,6 +111,39 @@ async def test_model_sends_images_and_repairs_one_bad_answer():
     first = bodies[0]["messages"][1]["content"]
     assert first[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
     assert len(bodies[1]["messages"]) == 4  # the repair turn
+
+
+@pytest.mark.parametrize("configured", [True, False])
+async def test_opencode_session_is_reused_only_when_configured(configured):
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers["x-opencode-session"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"text": "ok"}'}}]})
+
+    session = stable_session_id("assistant_turn", "flash-a") if configured else None
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        model = InboxModel(
+            base_url="https://opencode.ai/zen/go/v1",
+            credential=SecretStr("k"),
+            model="m",
+            client=client,
+            session_id=session,
+        )
+        for _ in range(3):
+            await model.ask(Answer, system="s", user="u")
+    assert len(seen) == 3
+    assert all(str(uuid.UUID(value)) == value for value in seen)
+    assert set(seen) == {session} if configured else len(set(seen)) == 3
+
+
+def test_stable_session_differs_by_purpose_and_profile():
+    ids = [
+        stable_session_id(*key)
+        for key in (("inbox", "a"), ("inbox", "a"), ("inbox", "b"), ("assistant_mail", "a"))
+    ]
+    assert ids[0] == ids[1]
+    assert len(set(ids)) == 3
 
 
 async def test_model_http_failure_is_an_inbox_error():

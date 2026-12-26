@@ -33,7 +33,7 @@ from vuzol.config import (
 from vuzol.config.models import LaunchMode, TopicKind
 from vuzol.experiments.canary import canary_policy_from_settings
 from vuzol.inbox.fetch import describe_link
-from vuzol.inbox.model import ChatModel, InboxModel, ModelChain, UsageHook
+from vuzol.inbox.model import ChatModel, InboxModel, ModelChain, UsageHook, stable_session_id
 from vuzol.inbox.search import WebSearch
 from vuzol.inbox.service import InboxWorker
 from vuzol.inbox.usage import UsageRecorder
@@ -110,6 +110,7 @@ def build_inbox_model(
     timeout_seconds: float,
     org_id: str | None = None,
     on_usage: UsageHook | None = None,
+    session_id: str | None = None,
 ) -> InboxModel:
     profile = registries.profiles.get(profile_id)
     if profile.provider != "openai-compatible" or profile.api_base_url is None:
@@ -124,6 +125,7 @@ def build_inbox_model(
         output_tokens=profile.output_limit or 8_000,
         headers={"x-opencode-org-id": org_id} if org_id else None,
         on_usage=on_usage,
+        session_id=session_id,
     )
 
 
@@ -140,11 +142,13 @@ def build_model_chain(
     web_search: bool = False,
     mcp_servers: dict[str, str] | None = None,
     system_role: str | None = None,
+    stable_session: bool = True,
 ) -> ModelChain:
     """The first profile's model with its spares.
 
     With ``system_role``, the owner's ``/model`` choice for that role replaces the first
-    profile; it is read again on every call.
+    profile; it is read again on every call. ``stable_session`` gives all API calls of the
+    purpose on a profile one routing id; without it every request gets its own.
     """
 
     def build(profile_id: str) -> ChatModel:
@@ -173,6 +177,7 @@ def build_model_chain(
                 if factory is not None
                 else None
             ),
+            session_id=stable_session_id(purpose, profile.id) if stable_session else None,
         )
 
     def chain(first: str) -> ModelChain:
@@ -554,6 +559,8 @@ def build_monitor_worker(
             factory=factory,
             purpose="monitor_classification",
             system_role="monitor",
+            # One shared id could throttle parallel classification calls.
+            stable_session=False,
         ),
         timezone=assistant.timezone,
         send=send,

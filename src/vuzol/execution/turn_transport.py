@@ -236,6 +236,7 @@ class TurnSandboxTransport:
                 lead_reads = current_lead_reads.get()
                 if lead_reads is None or lead_reads.turn_id != context.turn_id:
                     raise ValueError("turn inference has no read tool server for this turn")
+            session_id = phase.request.get("session_id")
             _require_provider_command(
                 invocation.argv,
                 profile.provider,
@@ -245,6 +246,7 @@ class TurnSandboxTransport:
                 output_json_schema=phase.request.get("output_json_schema"),
                 require_prompt_only=profile.provider == "pi" and phase.phase != "planner",
                 lead_read_tools=lead_reads is not None,
+                session_id=None if session_id is None else uuid.UUID(session_id),
             )
             # Verify the adapter forwarded the frozen phase input, not a different prompt.
             body = decode_stream_stdin(profile.provider, invocation.stdin)

@@ -16,7 +16,7 @@ from vuzol.config.models import (
 )
 from vuzol.providers.domain import ProviderErrorCategory, ProviderRequest
 from vuzol.providers.errors import ProviderFailure
-from vuzol.providers.pi import PI_PROVIDER, PiCliAdapter, canonical_pi_argv
+from vuzol.providers.pi import PI_PROVIDER, PiCliAdapter, canonical_pi_argv, pi_session_id
 from vuzol.providers.ports import CodexInvocation, CodexProcessResult
 from vuzol.workflows.ports import CancellationContext
 
@@ -97,6 +97,34 @@ def test_canonical_pi_argv_forms() -> None:
         canonical_pi_argv("kimi-k3", prompt_only=True)
     with pytest.raises(ValueError, match="model"):
         canonical_pi_argv("  ")
+
+
+def test_session_id_is_stable_per_goal_and_profile() -> None:
+    goal = uuid.uuid4()
+    session = pi_session_id(goal, "pi-a")
+    assert session == pi_session_id(uuid.UUID(str(goal)), "pi-a")
+    assert session.version == 5
+    assert len({session, pi_session_id(uuid.uuid4(), "pi-a"), pi_session_id(goal, "pi-b")}) == 3
+
+
+@pytest.mark.anyio
+async def test_only_a_request_with_a_session_id_names_its_session() -> None:
+    session = pi_session_id(uuid.uuid4(), "pi-a")
+    transport = Transport((FIXTURES / "print-json-text.jsonl").read_text())
+    adapter = PiCliAdapter(transport)
+    await adapter.execute(request(session_id=session), profile(), CancellationContext())
+    assert transport.invocation is not None
+    argv = transport.invocation.argv
+    assert argv[argv.index("--session-id") + 1] == str(session)
+    assert "--no-session" in argv
+    await adapter.execute(request(), profile(), CancellationContext())
+    assert "--session-id" not in transport.invocation.argv
+
+
+def test_unset_session_id_keeps_the_dump_of_older_requests() -> None:
+    assert "session_id" not in request().model_dump(mode="json")
+    with pytest.raises(ValueError, match="session_id"):
+        request(session_id="not-a-uuid")
 
 
 @pytest.mark.anyio

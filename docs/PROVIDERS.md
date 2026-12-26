@@ -196,7 +196,9 @@ unknown in the ledger; an explicit owner resume starts a new turn, not a replay 
 
 Pi leadership turns are snapshot-only structured inference: tools, extensions, skills and
 local context discovery are disabled and the trusted system prompt explains the empty
-workspace. The turn transport enforces that exact command. Worktree execution and
+workspace. The turn transport enforces that exact command. Lead calls of one goal on one
+profile share a `--session-id` (UUIDv5 of both), which Pi sends to OpenCode Go as the cache
+routing header; `--no-session` still keeps the session off disk. Worktree execution and
 worktree review retain their separate write/read-only tool policies.
 
 Legacy worker-family preferences remain readable for existing runs. A new executor choice

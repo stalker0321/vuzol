@@ -35,7 +35,7 @@ from vuzol.providers.codex import CodexCliAdapter
 from vuzol.providers.errors import ProviderNotStartedError
 from vuzol.providers.grok import GrokCliAdapter
 from vuzol.providers.kimi import KIMI_MODEL, KimiCliAdapter
-from vuzol.providers.pi import PiCliAdapter
+from vuzol.providers.pi import PiCliAdapter, pi_session_id
 from vuzol.providers.ports import CodexProcessResult
 from vuzol.storage.errors import LeaseLost
 from vuzol.storage.models import SupervisedProcess, TransactionalOutbox
@@ -248,6 +248,26 @@ async def test_real_pi_adapter_success_with_unshared_profile(setup):
     )
     assert result.text == "surface probe reply"
     assert "account_id" not in setup.store.process.runtime_metadata
+
+
+@pytest.mark.parametrize("stored", ["same", "other", "none", "garbage"])
+async def test_pi_session_id_must_match_the_durable_request(setup, stored):
+    session = pi_session_id(setup.context.claim.goal_id, setup.profile.id)
+    setup.request = setup.request.model_copy(update={"session_id": session})
+    sent = await invocation(setup)
+    setup.phase.request = setup.request.model_dump(mode="json")
+    if stored == "same":
+        await setup.transport.run(sent, CancellationContext())
+        argv = setup.runtime.calls[0].argv
+        assert argv[argv.index("--session-id") + 1] == str(session)
+        return
+    if stored == "none":
+        del setup.phase.request["session_id"]
+    else:
+        setup.phase.request["session_id"] = str(uuid.uuid4()) if stored == "other" else "x"
+    with pytest.raises(ProviderNotStartedError):
+        await setup.transport.run(sent, CancellationContext())
+    assert setup.runtime.calls == []
 
 
 async def invocation(setup):

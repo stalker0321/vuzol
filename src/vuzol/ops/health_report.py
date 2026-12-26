@@ -18,8 +18,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from vuzol.leadership.persistence import LeadJob, ManagedGoal
 from vuzol.providers.subscription_limits import short_unavailable_detail
@@ -28,9 +29,10 @@ from vuzol.storage.models import (
     Run,
     Step,
     SubscriptionLimitSnapshotRow,
+    Task,
     TransactionalOutbox,
 )
-from vuzol.storage.types import DeliveryStatus, RunStatus, StepStatus
+from vuzol.storage.types import DeliveryStatus, RunStatus, StepStatus, TaskStatus
 from vuzol.telegram.attention import ATTENTION_REASONS
 
 DISK_WARN_PERCENT = 85.0
@@ -47,6 +49,10 @@ ACCOUNT_SNAPSHOT_MAX_AGE = timedelta(hours=2)
 _NO_ACCOUNT_NEWS = frozenset({"collector_not_supported", "limits_not_collected"})
 # Owner-chosen pauses are not problems.
 _QUIET_WAITING_REASONS = frozenset({"owner_pause"})
+# The next move is the owner's, so nothing in the task is stuck.
+_OWNER_TASK_STATUSES = frozenset(
+    {TaskStatus.WAITING_APPROVAL, TaskStatus.AWAITING_USER, TaskStatus.PAUSED}
+)
 
 Level = Literal["ok", "warn", "fail"]
 
@@ -239,14 +245,31 @@ async def database_facts(
             Step.lease_expires_at < now - STUCK_LEASE_GRACE,
         )
     )
+    earlier = aliased(Step)
+    waits_for_earlier_step = (
+        select(earlier.id)
+        .where(
+            earlier.run_id == Step.run_id,
+            earlier.ordinal < Step.ordinal,
+            earlier.status != StepStatus.COMPLETED,
+        )
+        .exists()
+    )
     starved = await session.scalar(
         select(func.count())
         .select_from(Step)
         .join(Run, Run.id == Step.run_id)
+        .join(Task, Task.id == Run.task_id)
         .where(
             Run.status == RunStatus.RUNNING,
-            Step.status.in_((StepStatus.PENDING, StepStatus.QUEUED)),
+            Task.status.not_in(tuple(_OWNER_TASK_STATUSES)),
+            or_(
+                Step.status == StepStatus.QUEUED,
+                and_(Step.status == StepStatus.PENDING, ~waits_for_earlier_step),
+            ),
             Step.available_at < now - STUCK_QUEUE_AGE,
+            # Queueing a step keeps the available_at of its creation, hours ago in a long run.
+            Step.updated_at < now - STUCK_QUEUE_AGE,
         )
     )
     waiting = (

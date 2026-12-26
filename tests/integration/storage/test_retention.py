@@ -2618,3 +2618,179 @@ def test_stale_quarantine_intent_without_destination_is_ignored(
         await engine.dispose()
 
     asyncio.run(scenario())
+
+
+async def _sweep_one_worktree(
+    postgres_dsn: str,
+    tmp_path: Path,
+    *,
+    task_status: TaskStatus,
+    delivery_state: WorktreeDeliveryState,
+    age_days: int,
+    retention_days_left: int,
+    run_status: RunStatus = RunStatus.COMPLETED,
+    step_status: StepStatus = StepStatus.COMPLETED,
+    process_status: ProcessStatus | None = None,
+) -> tuple[str | None, bool]:
+    """Sweep a single worktree; return its action's reason, if any, and whether it is gone."""
+    engine, factory = storage(postgres_dsn)
+    worktree_root = tmp_path / "worktrees"
+    artifact_root = tmp_path / "artifacts"
+    repos = tmp_path / "repos"
+    for directory in (worktree_root, artifact_root, repos):
+        directory.mkdir()
+    repository = repos / "project"
+    _git_init(repository)
+    try:
+        task_id, run_id, step_id = await _seed_task(
+            factory,
+            status=task_status,
+            run_status=run_status,
+            step_status=step_status,
+            age_days=age_days,
+        )
+        async with factory.begin() as session:
+            worktree = await _add_worktree(
+                session,
+                task_id=task_id,
+                run_id=run_id,
+                root=worktree_root,
+                repository=repository,
+                delivery_state=delivery_state,
+                retention_until=datetime.now(UTC) + timedelta(days=retention_days_left),
+            )
+            if process_status is not None:
+                session.add(
+                    SupervisedProcess(
+                        step_id=step_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        worktree_id=worktree.id,
+                        profile_id="codex-a",
+                        lease_generation=1,
+                        provider_attempt=1,
+                        idempotency_key=uuid.uuid4().hex,
+                        command_envelope_hash="c" * 64,
+                        command_envelope={},
+                        sandbox_spec_hash="s" * 64,
+                        container_runtime="docker",
+                        image_digest="example/sandbox",
+                        working_directory="/workspace",
+                        status=process_status,
+                    )
+                )
+        report = await _sweeper(factory, worktree_root, artifact_root, repos).run(
+            mode=RetentionSweepMode.APPLY
+        )
+        reasons = [a.reason for a in report.actions if a.resource_id == str(worktree.id)]
+        async with factory() as session:
+            row = await session.get(Worktree, worktree.id)
+            assert row is not None
+            gone = not Path(row.path).exists()  # noqa: ASYNC240
+            assert gone is (row.delivery_state is WorktreeDeliveryState.CLEANED)
+        return (reasons[0] if reasons else None), gone
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.postgresql
+@pytest.mark.parametrize(
+    ("task_status", "delivery_state", "age_days", "cleaned"),
+    [
+        (TaskStatus.COMPLETED, WorktreeDeliveryState.APPLIED, 4, True),
+        (TaskStatus.COMPLETED, WorktreeDeliveryState.MERGED, 4, True),
+        (TaskStatus.COMPLETED, WorktreeDeliveryState.PUSHED, 4, True),
+        (TaskStatus.COMPLETED, WorktreeDeliveryState.PATCH_DELIVERED, 4, True),
+        (TaskStatus.COMPLETED, WorktreeDeliveryState.APPLIED, 2, False),
+        # An undelivered result and a failed task keep the stamped retention.
+        (TaskStatus.COMPLETED, WorktreeDeliveryState.WORKTREE_RETAINED, 4, False),
+        (TaskStatus.FAILED, WorktreeDeliveryState.APPLIED, 4, False),
+    ],
+)
+def test_delivered_worktree_of_completed_task_is_cleaned_after_three_days(
+    postgres_dsn: str,
+    tmp_path: Path,
+    task_status: TaskStatus,
+    delivery_state: WorktreeDeliveryState,
+    age_days: int,
+    cleaned: bool,
+) -> None:
+    _, gone = asyncio.run(
+        _sweep_one_worktree(
+            postgres_dsn,
+            tmp_path,
+            task_status=task_status,
+            delivery_state=delivery_state,
+            age_days=age_days,
+            retention_days_left=10,
+        )
+    )
+    assert gone is cleaned
+
+
+@pytest.mark.postgresql
+@pytest.mark.parametrize(
+    ("task_status", "age_days", "process_status", "reason", "cleaned"),
+    [
+        (TaskStatus.FAILED, 15, ProcessStatus.EXITED, "finalized_after_external", True),
+        (TaskStatus.COMPLETED, 15, None, "finalized_after_external", True),
+        (TaskStatus.COMPLETED, 13, None, None, False),
+        (TaskStatus.EXECUTING, 15, None, None, False),
+        (TaskStatus.BLOCKED, 15, None, None, False),
+        (TaskStatus.FAILED, 15, ProcessStatus.RUNNING, "active_supervised_process", False),
+    ],
+)
+def test_active_worktree_is_cleaned_only_when_abandoned(
+    postgres_dsn: str,
+    tmp_path: Path,
+    task_status: TaskStatus,
+    age_days: int,
+    process_status: ProcessStatus | None,
+    reason: str | None,
+    cleaned: bool,
+) -> None:
+    result = asyncio.run(
+        _sweep_one_worktree(
+            postgres_dsn,
+            tmp_path,
+            task_status=task_status,
+            delivery_state=WorktreeDeliveryState.ACTIVE,
+            age_days=age_days,
+            retention_days_left=-1,
+            process_status=process_status,
+        )
+    )
+    assert result == (reason, cleaned)
+
+
+@pytest.mark.postgresql
+@pytest.mark.parametrize(
+    ("run_status", "step_status", "reason", "cleaned"),
+    [
+        (RunStatus.FAILED, StepStatus.PENDING, "finalized_after_external", True),
+        (RunStatus.CANCELLED, StepStatus.PENDING, "finalized_after_external", True),
+        (RunStatus.BLOCKED, StepStatus.PENDING, "protected_step", False),
+        (RunStatus.FAILED, StepStatus.QUEUED, "protected_step", False),
+    ],
+)
+def test_pending_step_protects_a_worktree_only_while_its_run_can_continue(
+    postgres_dsn: str,
+    tmp_path: Path,
+    run_status: RunStatus,
+    step_status: StepStatus,
+    reason: str,
+    cleaned: bool,
+) -> None:
+    result = asyncio.run(
+        _sweep_one_worktree(
+            postgres_dsn,
+            tmp_path,
+            task_status=TaskStatus.FAILED,
+            delivery_state=WorktreeDeliveryState.WORKTREE_RETAINED,
+            age_days=15,
+            retention_days_left=-1,
+            run_status=run_status,
+            step_status=step_status,
+        )
+    )
+    assert result == (reason, cleaned)

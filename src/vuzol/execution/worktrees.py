@@ -1,5 +1,6 @@
 """Persisted idempotent Git worktree lifecycle."""
 
+import asyncio
 import contextlib
 import hashlib
 import shutil
@@ -157,7 +158,7 @@ class WorktreeService:
         path = contained(self._root, Path(row.path))
         inspection = await self._git.inspect(path, row.base_commit)
         if artifacts is not None:
-            artifacts.reject_secrets(inspection.diff)
+            await asyncio.to_thread(artifacts.reject_secrets, inspection.diff)
         row.diff_hash = inspection.diff_hash
         row.result_commit = inspection.head
         row.delivery_state = WorktreeDeliveryState.WORKTREE_RETAINED

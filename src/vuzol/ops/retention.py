@@ -49,6 +49,7 @@ from vuzol.storage.types import (
     ApprovalStatus,
     ArtifactStorageState,
     ProcessStatus,
+    RunStatus,
     StepStatus,
     TaskStatus,
     WorktreeDeliveryState,
@@ -98,10 +99,15 @@ PROTECTED_STEP_STATUSES = frozenset(
         StepStatus.BLOCKED,
     }
 )
-PROTECTED_WORKTREE_STATES = frozenset(
+# Nothing runs a pending step of a finished run any more.
+TERMINAL_RUN_STATUSES = frozenset({RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED})
+# The result lives outside the worktree, so a completed task needs it only briefly.
+DELIVERED_WORKTREE_STATES = frozenset(
     {
-        WorktreeDeliveryState.ACTIVE,
-        WorktreeDeliveryState.CLEANED,
+        WorktreeDeliveryState.PATCH_DELIVERED,
+        WorktreeDeliveryState.APPLIED,
+        WorktreeDeliveryState.MERGED,
+        WorktreeDeliveryState.PUSHED,
     }
 )
 INTENT_CLEANUP_REASONS = frozenset({WORKTREE_INTENT, WORKTREE_EXTERNAL_DONE})
@@ -396,8 +402,21 @@ class RetentionSweeper:
                 or_(
                     Worktree.cleanup_reason.in_(tuple(INTENT_CLEANUP_REASONS)),
                     and_(
-                        Worktree.delivery_state != WorktreeDeliveryState.ACTIVE,
                         Worktree.retention_until < func.now(),
+                        or_(
+                            Worktree.delivery_state != WorktreeDeliveryState.ACTIVE,
+                            and_(
+                                Task.status.in_(tuple(CLEANABLE_TASK_STATUSES)),
+                                Task.updated_at
+                                < func.now() - timedelta(days=self._retention.failed_worktree_days),
+                            ),
+                        ),
+                    ),
+                    and_(
+                        Worktree.delivery_state.in_(tuple(DELIVERED_WORKTREE_STATES)),
+                        Task.status == TaskStatus.COMPLETED,
+                        Task.updated_at
+                        < func.now() - timedelta(days=self._retention.completed_worktree_days),
                     ),
                 ),
             ]
@@ -415,10 +434,11 @@ class RetentionSweeper:
                 (
                     await session.scalars(
                         select(Worktree)
+                        .join(Task, Task.id == Worktree.task_id)
                         .where(*conditions)
                         .order_by(Worktree.retention_until, Worktree.id)
                         .limit(self._batch_size)
-                        .with_for_update(skip_locked=True)
+                        .with_for_update(of=Worktree, skip_locked=True)
                     )
                 ).all()
             )
@@ -847,8 +867,14 @@ class RetentionSweeper:
             or worktree.delivery_state is WorktreeDeliveryState.CLEANED
         ):
             return "already_cleaned", {}
-        if worktree.delivery_state in PROTECTED_WORKTREE_STATES:
-            return "protected_delivery_state", {"delivery_state": worktree.delivery_state.value}
+        if worktree.delivery_state is WorktreeDeliveryState.ACTIVE:
+            # Never retained: its executor died. Only a long finished task gives it up.
+            abandoned_at = max(
+                worktree.retention_until,
+                task.updated_at + timedelta(days=self._retention.failed_worktree_days),
+            )
+            if task.status not in CLEANABLE_TASK_STATUSES or abandoned_at > datetime.now(UTC):
+                return "protected_delivery_state", {"delivery_state": worktree.delivery_state.value}
         if task.status is TaskStatus.BLOCKED:
             return "blocked_task", {}
         if task.status not in CLEANABLE_TASK_STATUSES:
@@ -882,10 +908,18 @@ class RetentionSweeper:
     ) -> tuple[str, dict[str, object]] | None:
         locked_step = await session.scalar(
             select(Step)
-            .where(Step.run_id == run_id, Step.status.in_(tuple(PROTECTED_STEP_STATUSES)))
+            .join(Run, Run.id == Step.run_id)
+            .where(
+                Step.run_id == run_id,
+                Step.status.in_(tuple(PROTECTED_STEP_STATUSES)),
+                or_(
+                    Step.status != StepStatus.PENDING,
+                    Run.status.not_in(tuple(TERMINAL_RUN_STATUSES)),
+                ),
+            )
             .order_by(Step.ordinal, Step.id)
             .limit(1)
-            .with_for_update()
+            .with_for_update(of=Step)
         )
         if locked_step is not None:
             return "protected_step", {

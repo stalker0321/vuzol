@@ -4,12 +4,20 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import update
 from tests.integration.ops.test_outbox_replay import _outbox, _seed
 from tests.integration.storage.helpers import storage
 
 from vuzol.ops.health_report import DatabaseFacts, database_facts
-from vuzol.storage.models import SubscriptionLimitSnapshotRow
-from vuzol.storage.types import DeliveryStatus
+from vuzol.storage.models import Step, SubscriptionLimitSnapshotRow, Task
+from vuzol.storage.types import (
+    DeliveryStatus,
+    IdempotencyClass,
+    RunStatus,
+    StepStatus,
+    TaskStatus,
+)
+from vuzol.storage.unit_of_work import UnitOfWork
 
 pytestmark = pytest.mark.postgresql
 
@@ -82,6 +90,115 @@ def test_fresh_account_snapshots_name_unusable_accounts(postgres_dsn: str) -> No
             async with factory() as session:
                 facts = await database_facts(session, now=now)
             assert facts.accounts == (("drained", "exhausted"), ("lost", "go_entitlement_missing"))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("task_status", "steps", "queued_for", "stuck"),
+    [
+        (
+            TaskStatus.WAITING_APPROVAL,
+            (StepStatus.COMPLETED, StepStatus.WAITING_APPROVAL, StepStatus.PENDING),
+            timedelta(hours=5),
+            0,
+        ),
+        # Even a step that could run is quiet while the owner has the next move.
+        (
+            TaskStatus.WAITING_APPROVAL,
+            (StepStatus.COMPLETED, StepStatus.PENDING),
+            timedelta(hours=5),
+            0,
+        ),
+        (
+            TaskStatus.AWAITING_USER,
+            (StepStatus.COMPLETED, StepStatus.QUEUED),
+            timedelta(hours=5),
+            0,
+        ),
+        # A long step holds back the ones after it.
+        (
+            TaskStatus.EXECUTING,
+            (StepStatus.RUNNING, StepStatus.PENDING, StepStatus.PENDING),
+            timedelta(hours=5),
+            0,
+        ),
+        # Queued a moment ago in a run created hours ago.
+        (
+            TaskStatus.EXECUTING,
+            (StepStatus.COMPLETED, StepStatus.QUEUED),
+            timedelta(minutes=5),
+            0,
+        ),
+        (
+            TaskStatus.EXECUTING,
+            (StepStatus.COMPLETED, StepStatus.QUEUED, StepStatus.PENDING),
+            timedelta(hours=5),
+            1,
+        ),
+        (
+            TaskStatus.EXECUTING,
+            (StepStatus.COMPLETED, StepStatus.PENDING, StepStatus.PENDING),
+            timedelta(hours=5),
+            1,
+        ),
+    ],
+    ids=[
+        "approval_before_pending",
+        "approval_with_ready_pending",
+        "awaiting_user",
+        "behind_running_step",
+        "just_queued",
+        "stuck_queued",
+        "stuck_ready_pending",
+    ],
+)
+def test_only_a_step_nobody_picks_up_is_stuck(
+    postgres_dsn: str,
+    task_status: TaskStatus,
+    steps: tuple[StepStatus, ...],
+    queued_for: timedelta,
+    stuck: int,
+) -> None:
+    now = datetime.now(UTC)
+
+    async def scenario() -> None:
+        engine, factory = storage(postgres_dsn)
+        try:
+            async with UnitOfWork(factory) as uow:
+                task = await uow.tasks.create(
+                    user_id=1, chat_id=-100, original_text="health fixture", task_type="coding"
+                )
+                run_id = await uow.runs.create(
+                    task_id=task.id,
+                    workflow_type="coding",
+                    workflow_version="1",
+                    budget_mode="balanced",
+                    configuration_revision="a" * 64,
+                    policy_revision="b" * 64,
+                    status=RunStatus.RUNNING,
+                )
+                for ordinal, status in enumerate(steps, start=1):
+                    await uow.steps.create(
+                        run_id=run_id,
+                        ordinal=ordinal,
+                        step_type="execute_code",
+                        idempotency_class=IdempotencyClass.ISOLATED_RETRYABLE,
+                        status=status,
+                    )
+            async with factory.begin() as session:
+                await session.execute(
+                    update(Task).where(Task.id == task.id).values(status=task_status)
+                )
+                await session.execute(
+                    update(Step)
+                    .where(Step.run_id == run_id)
+                    .values(available_at=now - timedelta(hours=5), updated_at=now - queued_for)
+                )
+            async with factory() as session:
+                assert (await database_facts(session, now=now)).stuck_steps == stuck
         finally:
             await engine.dispose()
 

@@ -6,6 +6,7 @@ host-owned result commit. Model output never decides pass/fail.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 import uuid
@@ -393,7 +394,7 @@ class ResultValidationHandler:
             raise ResultValidationError("validation_scaffold_gate", scaffold_reason)
 
         if self._artifacts is not None:
-            self._artifacts.reject_secrets(inspection.diff)
+            await asyncio.to_thread(self._artifacts.reject_secrets, inspection.diff)
 
         suspicious = scan_suspicious_patterns(
             {"worker.diff": inspection.diff.decode("utf-8", "replace")}
@@ -454,7 +455,7 @@ class ResultValidationHandler:
                 ) from error
             if any(run.evidence.exit_code != 0 for run in gate_runs):
                 failed = next(run for run in gate_runs if run.evidence.exit_code != 0)
-                failure_result = self._gate_failure_result(failed)
+                failure_result = await asyncio.to_thread(self._gate_failure_result, failed)
                 missing_node = any(
                     marker in failed.stderr.content
                     for marker in (

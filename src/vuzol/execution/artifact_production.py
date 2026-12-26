@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -263,6 +264,12 @@ class ArtifactProductionHandler:
         root = contained(self._worktree_root, Path(worktree.path))
         return task, worktree, step, root, environment.contract
 
+    def _reject_archive_secrets(self, content: bytes) -> None:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            for item in archive.infolist():
+                self._artifacts.reject_secrets(archive.read(item))
+        self._artifacts.reject_secrets(content)
+
     async def _export_candidate(
         self,
         request: StepExecutionRequest,
@@ -280,10 +287,7 @@ class ArtifactProductionHandler:
         content = await self._git.source_archive(
             root, worktree.result_commit, max_bytes=self._artifacts.max_bytes
         )
-        with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            for item in archive.infolist():
-                self._artifacts.reject_secrets(archive.read(item))
-        self._artifacts.reject_secrets(content)
+        await asyncio.to_thread(self._reject_archive_secrets, content)
         async with self._factory.begin() as session:
             step = await session.get(Step, request.step_id, with_for_update=True)
             if (

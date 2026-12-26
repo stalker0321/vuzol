@@ -182,7 +182,7 @@ def redact(text):
     # WireGuard's public, private and preshared keys look the same: only a labelled public
     # key keeps its first characters, to tell the peers apart.
     key = r"[A-Za-z0-9+/]{43}="
-    text = re.sub(rf"(?m)^(\s*(?:peer|public key): [A-Za-z0-9+/]{{8}})[A-Za-z0-9+/]{{35}}=", r"\1…", text)
+    text = re.sub(rf"(?m)^([ \t]*(?:peer|public key): [A-Za-z0-9+/]{{8}})[A-Za-z0-9+/]{{35}}=", r"\1…", text)
     text = re.sub(key, hidden, text)
     text = re.sub(
         r"\b(?:gh[pousr]_|github_pat_|glpat-|hf_|sk-|tskey-|xox[a-z]-)[A-Za-z0-9_-]{8,}", hidden, text

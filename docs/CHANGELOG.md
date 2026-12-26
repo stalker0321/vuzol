@@ -2,6 +2,19 @@
 
 This file records completed implementation changes, not plans or speculative ideas.
 
+## 2026-12-26
+
+- Secret redaction no longer freezes a worker on output with many private key headers: the
+  pattern is linear, scans run outside the event loop, the size limit is checked first, and a
+  key cut off before its end is hidden too. The server operations runner no longer hangs on
+  long runs of blank lines.
+- Retention removes the worktree of a completed task three days after its result was delivered,
+  as documented, instead of after the 14-day stamp. Two kinds of rows that were never cleaned
+  now are: `active` worktrees of tasks finished 14 days ago with no live process, and worktrees
+  and artifacts of finished runs that still list `pending` steps.
+- The daily health report calls a step stuck only when nothing holds it back: steps behind an
+  unfinished one, steps queued within the last hour and tasks waiting for the owner are left out.
+
 ## 2026-12-25
 
 - A plan of ordinary project work starts without the owner's approval

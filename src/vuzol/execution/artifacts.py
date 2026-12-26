@@ -1,5 +1,6 @@
 """Bounded atomic content-addressed artifact persistence."""
 
+import asyncio
 import hashlib
 import os
 import re
@@ -28,9 +29,12 @@ BUILTIN_SECRET_PATTERNS = (
     r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
     r"sk-[A-Za-z0-9_-]{20,}",
     r"(?i:authorization\s*:\s*bearer\s+)[A-Za-z0-9._~+/-]{20,}",
+    # Linear on hostile input: a body is bounded and never runs into the next BEGIN. Keys
+    # cut off before END or padded beyond 16 KB still redact/reject the header + 16 KB.
     (
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?"
-        r"-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----"
+        r"(?:(?:(?!-----BEGIN )[\s\S]){0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----"
+        r"|(?:(?!-----BEGIN )[\s\S]){0,16384})"
     ),
 )
 
@@ -133,9 +137,12 @@ class ArtifactStore:
         redaction_revision: str | None = None,
         producer_process_id: uuid.UUID | None = None,
     ) -> Artifact:
-        content, applied_revision = self.redact(content)
+        if len(content) > self._max_bytes:
+            raise ArtifactError("artifact exceeds configured byte limit")
+        content, applied_revision = await asyncio.to_thread(self.redact, content)
         if redaction_revision is None:
             redaction_revision = applied_revision
+        # The replacement can be longer than what a configured pattern matched.
         if len(content) > self._max_bytes:
             raise ArtifactError("artifact exceeds configured byte limit")
         digest = hashlib.sha256(content).hexdigest()

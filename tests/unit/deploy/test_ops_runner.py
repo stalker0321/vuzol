@@ -4,6 +4,7 @@
 import json
 import os
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
@@ -518,6 +519,19 @@ def test_a_secret_cut_by_the_size_limit_does_not_lose_its_label(host: Host) -> N
     host.run()
     assert host.finished is not None and host.finished["state"] == "succeeded"
     assert "end" in host.finished["output"] and "ZZZZ" not in host.finished["output"]
+
+
+def test_blank_lines_are_rendered_in_linear_time(host: Host) -> None:
+    function = RUNNER.read_text().partition("\nrender() {\n")[2]
+    render = function.partition("<<'PY'\n")[2].partition("\nPY\n")[0]
+    assert "def redact" in render
+    (host.root / "raw").write_bytes(b"\n" * 65536)
+    started = time.perf_counter()
+    subprocess.run(
+        ["python3", "-I", "-", str(host.root)], input=render, text=True, timeout=20, check=True
+    )
+    assert time.perf_counter() - started < 1.0
+    assert (host.root / "plain").read_text() == ""
 
 
 def test_other_projects_reach_only_remote_operations_in_the_claim() -> None:

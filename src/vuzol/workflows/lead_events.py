@@ -150,9 +150,12 @@ async def _superseded(session: AsyncSession, link: MaterializationLink) -> bool:
 
 
 async def _lead_takes_over(session: AsyncSession, goal: "ManagedGoal") -> bool:
-    """A delegated lead is woken by this very event and decides before the owner."""
+    """The goal, not the task, speaks to the owner: its lead is woken by this very event."""
     from vuzol.leadership.persistence import lead_accepts_results
 
+    if goal.lifecycle == "waiting" and goal.waiting_reason == "repeated_block":
+        # The goal has already asked the owner about this very block.
+        return True
     awaiting_package = goal.lifecycle == "waiting" and goal.waiting_reason == "wait_for"
     return (goal.lifecycle == "active" or awaiting_package) and await lead_accepts_results(
         session, goal

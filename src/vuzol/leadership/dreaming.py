@@ -349,6 +349,17 @@ class DreamConsumer:
                     update={"applied": True, "fingerprint": result_fingerprint}
                 ).model_dump()
                 await complete_outbox_item(session, token)
+            _LOG.info(
+                "Dream applied",
+                extra={
+                    "event": "lead.dream_applied",
+                    "job_id": str(token.item_id),
+                    "project_id": project_id,
+                    "merged": sum(len(merge.replaces) for merge in response.merge),
+                    "dropped": len(response.drop),
+                    "kept": len(response.keep_ids),
+                },
+            )
         except LeaseLost:
             _LOG.info("Dream lease lost: %s", token.item_id)
         except Exception as error:

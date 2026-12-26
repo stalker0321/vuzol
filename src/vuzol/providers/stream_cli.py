@@ -481,6 +481,7 @@ class StreamCliAdapter:
                     usage.get("cached_input_tokens", usage.get("cache_read_tokens")),
                 )
             ),
+            cache_creation_input_tokens=_number(usage.get("cache_creation_input_tokens")),
             cost_units=Decimal(str(cost)) if _number(cost) is not None else None,
             duration_ms=result.duration_ms,
         )

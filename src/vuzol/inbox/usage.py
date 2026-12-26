@@ -42,6 +42,7 @@ def usage_record(
         input_tokens=_tokens(usage.get("input_tokens", usage.get("prompt_tokens"))),
         output_tokens=_tokens(usage.get("output_tokens", usage.get("completion_tokens"))),
         cached_tokens=_tokens(cached),
+        cache_creation_input_tokens=_tokens(usage.get("cache_creation_input_tokens")),
         duration_ms=max(0, int(duration_ms)),
         outcome=outcome[:100],
         purpose=purpose[:30],

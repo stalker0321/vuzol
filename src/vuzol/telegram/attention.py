@@ -33,6 +33,7 @@ ATTENTION_REASONS = {
     "waiting": ("🟡", "Руководитель остановился и ждёт твоего указания."),
     "model_idle": ("🟡", "Руководитель не выбрал следующий шаг."),
     "continuation_without_progress": ("🟡", "Несколько ходов подряд не дали результата."),
+    "repeated_block": ("🔴", "Пункт плана дважды остановился по одной причине."),
     "goal_stalled": ("🟡", "Цель стоит без движения, и перезапуск не помог."),
     "wait_without_new_evidence": ("🟡", "Работа закончилась, но ничего нового не дала."),
     "repeat_without_new_evidence": ("🟡", "Повтор того же плана ничего нового не даёт."),
@@ -88,6 +89,9 @@ ATTENTION_REASONS = {
     "completed": ("✅", "Цель выполнена. Результат подтверждён."),
 }
 
+# A planner limit has its own notice and continues by itself at the reset.
+NOT_OWNER_WAITS = frozenset({"wait_for", "owner_pause", "planner_quota"})
+
 # What the owner does about it. The headline of these already names the action.
 _SELF_EXPLANATORY = frozenset(
     {"owner", "plan_approval", "waiting_approval", "awaiting_user", "completed"}
@@ -97,6 +101,7 @@ _ACTIONS = {
     "failed": _TASK_ACTION,
     "blocked": _TASK_ACTION,
     "rolled_back": _TASK_ACTION,
+    "repeated_block": "Открой проект и ответь на последнее сообщение руководителя.",
     "quota_exhausted": "Дождись обновления квоты или смени модель, потом повтори задачу.",
     "unknown_effects_open": "Открой задачу и подтверди, что операция выполнена или нет.",
     "work_package_limit_reached": "Подними лимит или закрой цель.",
@@ -287,8 +292,7 @@ async def sync_goal_attention(
         decision = "completed"
     elif goal.lifecycle in {"waiting", "paused"}:
         reason = goal.waiting_reason or "waiting"
-        if reason in {"wait_for", "owner_pause", "planner_quota"}:
-            # A planner limit has its own notice and continues by itself at the reset.
+        if reason in NOT_OWNER_WAITS:
             reason = None
     elif goal.lifecycle in {"failed", "blocked"}:
         reason = goal.lifecycle

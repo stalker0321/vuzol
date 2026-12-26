@@ -59,6 +59,7 @@ class NormalizedUsage(FrozenProviderModel):
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
     cached_tokens: int | None = Field(default=None, ge=0)
+    cache_creation_input_tokens: int | None = Field(default=None, ge=0)
     cost_units: Decimal | None = Field(default=None, ge=0)
     quota_units: Decimal | None = Field(default=None, ge=0)
     duration_ms: int = Field(ge=0)

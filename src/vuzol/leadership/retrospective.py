@@ -267,6 +267,18 @@ class GoalRetrospectiveConsumer:
                 turn.status = "applied"
                 item.payload = job.model_copy(update={"applied": True}).model_dump()
                 await complete_outbox_item(session, token)
+            _LOG.info(
+                "Retrospective applied",
+                extra={
+                    "event": "lead.retrospective_applied",
+                    "job_id": str(token.item_id),
+                    "project_id": project_id,
+                    "goal_id": str(goal_id),
+                    "outcome": job.outcome,
+                    "decisions": len(response.decisions),
+                    "notebook_actions": len(response.notebook),
+                },
+            )
         except LeaseLost:
             _LOG.info("Retrospective lease lost: %s", token.item_id)
         except Exception as error:

@@ -70,6 +70,7 @@ async def test_result_usage_and_stdin(adapter_type):
     )
     assert result.text == "done" and result.usage.input_tokens == 9
     assert result.usage.output_tokens == 3 and result.usage.cached_tokens == 4
+    assert result.usage.cache_creation_input_tokens == 2
     assert result.usage.cost_units == Decimal("0.125")
     assert result.provider_session_id == "s" and result.provider_request_id == "r"
     assert result.finish_reason == "stop" and result.usage.duration_ms == 12

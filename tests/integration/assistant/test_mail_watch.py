@@ -1,6 +1,7 @@
 """Owner 2026-11-25: new mail is read every hour and the assistant offers what to do with it."""
 
 import json
+import uuid
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -303,6 +304,79 @@ async def test_the_first_check_of_the_morning_is_a_briefing_once_a_day(postgres_
         await run_check(worker)
         assert len(model.calls) == 2 and "projects" not in model.calls[1]
         assert len(telegram.sent) == 1
+
+
+async def test_the_briefing_lists_every_goal_that_waits_for_the_owner(postgres_dsn, monkeypatch):
+    monkeypatch.setattr(service, "_BRIEFING_LATEST_HOUR", 24)
+    async with _factory(postgres_dsn) as factory:
+        await live_goals(factory)
+        asked = datetime.now(UTC) - timedelta(days=5, hours=1)
+        async with factory.begin() as session:
+            goals = {goal.project_id: goal for goal in await session.scalars(select(ManagedGoal))}
+            goal = goals["diplom"]
+            goal.lifecycle, goal.waiting_reason = "waiting", "owner"
+            goal.wakeup_condition = {
+                "kind": "owner",
+                "question": "Как быть с проверкой 480 авторов? Напиши подробно.",
+                "asked_version": 7,
+            }
+            # The goal was touched just now, but the question is five days old.
+            session.add(
+                TransactionalOutbox(
+                    destination="telegram",
+                    operation_type="send_message",
+                    linked_entity_type="chat_notice",
+                    linked_entity_id=uuid.uuid4(),
+                    idempotency_key=f"lead:question:{goal.id}:7",
+                    payload={},
+                    status=DeliveryStatus.DELIVERED,
+                    created_at=asked,
+                )
+            )
+            goals["site"].lifecycle, goals["site"].waiting_reason = "paused", "owner_pause"
+        model = FakeModel(*[Briefing(text="День свободен. " * 200)] * 2)
+        worker, telegram = watcher(
+            factory, model, Mailbox(), mail_quiet_hours=awake(), briefing=True
+        )
+        await worker.start_mail_watch()
+        await run_check(worker)
+        line = "• Диплом: Как быть с проверкой 480 авторов? · 5 д"
+        assert model.calls[0]["waiting_goals"] == [line]
+        (message,) = telegram.sent
+        assert message["html"].endswith(f"<b>Ждут тебя</b>\n{line}")
+        assert "Сайт" not in message["html"]
+
+
+@pytest.mark.parametrize(
+    ("lifecycle", "reason", "closing", "shown"),
+    [
+        ("waiting", "goal_stalled", False, True),
+        ("waiting", "wait_for", False, False),
+        ("waiting", "planner_quota", False, False),
+        ("waiting", "pending_close", True, False),
+        ("active", None, False, False),
+        ("paused", "lead_pause", False, False),
+    ],
+)
+async def test_only_waits_on_the_owner_are_listed(postgres_dsn, lifecycle, reason, closing, shown):
+    async with _factory(postgres_dsn) as factory:
+        await live_goals(factory)
+        now = datetime.now(UTC)
+        async with factory.begin() as session:
+            await session.execute(
+                update(ManagedGoal)
+                .where(ManagedGoal.project_id == "diplom")
+                .values(
+                    lifecycle=lifecycle,
+                    waiting_reason=reason,
+                    constraints={"pending_close": {"task_ids": []}} if closing else {},
+                    updated_at=now - timedelta(days=30),
+                )
+            )
+        worker, _ = watcher(factory, FakeModel(), Mailbox())
+        async with factory() as session:
+            lines = await worker._waiting_goals(session, {r.project_id: r for r in PROJECTS}, now)
+        assert [line.endswith(" · 30 д") for line in lines] == ([True] if shown else [])
 
 
 async def test_a_quiet_morning_still_gets_its_briefing(postgres_dsn, monkeypatch):

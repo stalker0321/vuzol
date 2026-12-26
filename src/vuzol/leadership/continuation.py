@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,8 +12,108 @@ from vuzol.execution.detached_runs import goal_has_active_run
 from vuzol.leadership.persistence import ManagedGoal
 from vuzol.leadership.service import request_owner_recovery
 from vuzol.leadership.wakeups import continuation_wakeup_key, enqueue_goal_wakeup
-from vuzol.storage.models import Event, TransactionalOutbox, WorkPackage
-from vuzol.storage.types import DeliveryStatus, WorkPackageStatus
+from vuzol.storage.models import (
+    Event,
+    MaterializationLink,
+    Run,
+    Step,
+    Task,
+    TransactionalOutbox,
+    WorkPackage,
+)
+from vuzol.storage.types import (
+    DeliveryStatus,
+    StepStatus,
+    TaskStatus,
+    WorkPackagePauseReason,
+    WorkPackageStatus,
+)
+
+REPEATED_BLOCK = "repeated_block"
+# Sizes, counters and ids differ between attempts that fail for the same reason.
+_VARYING = re.compile(r"\b[0-9a-f]{8,}\b|\d+", re.IGNORECASE)
+_REMEMBERED_REASONS = 20
+
+
+async def stop_repeated_block(session: AsyncSession, goal: ManagedGoal, task: Task) -> bool:
+    """Hand a plan item blocked twice for one reason to the owner instead of the lead.
+
+    Caller holds the goal lock and has let the package observe the task. Live 2026-12-22:
+    one item was refused seven times in 33 minutes for the same oversized diff.
+    """
+    package = (
+        await session.get(WorkPackage, goal.current_package_id) if goal.current_package_id else None
+    )
+    if (
+        task.status is not TaskStatus.BLOCKED
+        or package is None
+        or package.status is not WorkPackageStatus.PAUSED
+        or package.pause_reason is not WorkPackagePauseReason.ITEM_BLOCKED
+        or package.last_failure_task_id != task.id
+    ):
+        return False
+    item_id = await session.scalar(
+        select(MaterializationLink.work_item_draft_id).where(MaterializationLink.task_id == task.id)
+    )
+    step = await session.scalar(
+        select(Step)
+        .join(Run, Run.id == Step.run_id)
+        .where(Run.task_id == task.id, Step.status == StepStatus.BLOCKED)
+        .order_by(Step.updated_at.desc(), Step.ordinal.desc())
+        .limit(1)
+    )
+    if item_id is None or step is None or not (step.failure_category or step.failure_summary):
+        return False
+    summary = _VARYING.sub("#", " ".join((step.failure_summary or "").split()))
+    reason = hashlib.sha256(
+        "\n".join((step.step_type, step.failure_category or "", summary)).encode()
+    ).hexdigest()[:16]
+    # As below, a new scope or an owner's answer is new information and starts over.
+    subject = {
+        "item_id": str(item_id),
+        "scope_revision": goal.scope_revision,
+        "owner_answer_version": (goal.constraints.get("owner_answer") or {}).get("version"),
+    }
+    previous = goal.constraints.get("item_blocks") or {}
+    seen: list[list[str]] = previous["seen"] if previous.get("subject") == subject else []
+    # A repeated lead call brings the same block again; only a new one counts.
+    occurrence = f"{task.id}:{task.version}"
+    if [reason, occurrence] in seen:
+        return False
+    repeated = any(known == reason for known, _ in seen)
+    goal.constraints = {
+        **goal.constraints,
+        "item_blocks": {
+            "subject": subject,
+            "seen": [*seen, [reason, occurrence]][-_REMEMBERED_REASONS:],
+        },
+    }
+    if not repeated:
+        return False
+    await _stop(session, goal, REPEATED_BLOCK)
+    return True
+
+
+async def _stop(session: AsyncSession, goal: ManagedGoal, reason: str) -> None:
+    previous = goal.lifecycle
+    goal.lifecycle = "waiting"
+    goal.waiting_reason = reason
+    goal.version += 1
+    goal.fence_epoch += 1
+    goal.lease_owner = None
+    goal.lease_until = None
+    await request_owner_recovery(session, goal, reason)
+    session.add(
+        Event(
+            entity_type="managed_goal",
+            entity_id=goal.id,
+            event_type="managed_goal.continuation_blocked",
+            actor_type="system",
+            previous_state=previous,
+            new_state="waiting",
+            payload={"reason": reason, "version": goal.version},
+        )
+    )
 
 
 async def continue_if_idle(
@@ -72,24 +175,7 @@ async def continue_if_idle(
     # Changing wording does not buy another unbounded inference loop. Only new
     # result/scope/owner information resets the consecutive no-job-turn budget.
     if existing is not None or count > repeat_limit:
-        goal.lifecycle = "waiting"
-        goal.waiting_reason = "continuation_without_progress"
-        goal.version += 1
-        goal.fence_epoch += 1
-        goal.lease_owner = None
-        goal.lease_until = None
-        await request_owner_recovery(session, goal, goal.waiting_reason)
-        session.add(
-            Event(
-                entity_type="managed_goal",
-                entity_id=goal.id,
-                event_type="managed_goal.continuation_blocked",
-                actor_type="system",
-                previous_state="active",
-                new_state="waiting",
-                payload={"reason": goal.waiting_reason, "version": goal.version},
-            )
-        )
+        await _stop(session, goal, "continuation_without_progress")
         return
     if outstanding is not None:
         return

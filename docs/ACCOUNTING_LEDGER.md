@@ -39,8 +39,9 @@ binding it to a real horizon is WP08.
 - `cost_known = false` means the amount is a conservative floor
   (`reserved_cost_units` / `minimum_unknown_usage_cost`), **not** a measured
   cost and **not zero**. Unknown stays visible in its own bucket.
-- `cached_tokens` are recorded for provenance but never priced or added on top
-  of `input_tokens`, so cached usage cannot be double-charged.
+- `cached_tokens` and `cache_creation_input_tokens` (what a call wrote to the cache,
+  reported by Claude) are recorded for provenance but never priced or added on top
+  of `input_tokens`, so cached usage cannot be double-charged. `NULL` means not reported.
 - Output validation and usage receipts are independent. A rejected answer still
   settles any provider-reported tokens, cost, request ID and duration, including
   review failures and late receipts. Only missing dimensions retain their

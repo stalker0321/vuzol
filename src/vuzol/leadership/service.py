@@ -1743,6 +1743,8 @@ async def request_owner_recovery(
         question = model_text
     elif stopped is not None:
         question = stopped
+        if reason == "repeated_block":
+            question = f"{reason_text(reason)} {stopped}"
     elif blocking_task is not None:
         question = (
             "Новую задачу не запустить: в проекте не закрыта другая задача"

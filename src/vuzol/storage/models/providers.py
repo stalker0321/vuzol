@@ -52,6 +52,8 @@ class UsageRecord(IdentityMixin, Base):
     input_tokens: Mapped[int | None] = mapped_column(BigInteger)
     output_tokens: Mapped[int | None] = mapped_column(BigInteger)
     cached_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    # Prompt tokens written to the cache. NULL: the provider did not report them.
+    cache_creation_input_tokens: Mapped[int | None] = mapped_column(BigInteger)
     cost_units: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
     quota_units: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
     duration_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)

@@ -36,6 +36,7 @@ _GOAL_REASONS = {
     "model_idle": "лид не выбрал следующий шаг",
     "goal_stalled": "цель стоит без движения",
     "continuation_without_progress": "ходы без результата",
+    "repeated_block": "пункт дважды встал по одной причине",
 }
 _HELD_WITHOUT_REASON = {
     "waiting": "ожидание без указанной причины",

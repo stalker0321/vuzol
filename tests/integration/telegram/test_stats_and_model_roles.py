@@ -167,6 +167,13 @@ async def test_usage_is_grouped_without_mixing_unlike_calls(postgres_dsn: str) -
                         cached_tokens=None,
                     ),
                     record(purpose=None, provider="codex", cached_tokens=None, cost_units=None),
+                    # A first call only writes the cache: a miss, not an unknown.
+                    record(
+                        purpose="review",
+                        input_tokens=0,
+                        cached_tokens=None,
+                        cache_creation_input_tokens=100,
+                    ),
                     record(created_at=now - timedelta(days=8)),
                     record(purpose="probe"),
                     record(outcome="not_sent"),
@@ -174,12 +181,12 @@ async def test_usage_is_grouped_without_mixing_unlike_calls(postgres_dsn: str) -
             )
         async with factory() as session:
             groups = await load_usage(session, now=now)
-        assert sorted(group.calls for group in groups) == [1, 1, 2]
+        assert sorted(group.calls for group in groups) == [1, 1, 1, 2]
         total = summarize(groups)
-        assert (total.calls, total.errors) == (4, 1)
-        assert (total.input_tokens, total.cached_tokens) == (900, 600)
-        assert total.cache_hit_percent == 75
-        assert (total.cost, total.estimated_cost) == (Decimal(1), Decimal("0.5"))
+        assert (total.calls, total.errors) == (5, 1)
+        assert (total.input_tokens, total.cached_tokens) == (1000, 600)
+        assert total.cache_hit_percent == pytest.approx(100 * 600 / 900)
+        assert (total.cost, total.estimated_cost) == (Decimal("1.5"), Decimal("0.5"))
     finally:
         await engine.dispose()
 

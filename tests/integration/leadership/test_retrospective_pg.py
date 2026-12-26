@@ -114,7 +114,8 @@ async def memory_notices(session):
 
 
 @pytest.mark.parametrize("worked", [False, True])
-async def test_cancellation_queues_only_started_work_and_replays_once(postgres_dsn, worked):
+async def test_cancellation_queues_only_started_work_and_replays_once(postgres_dsn, worked, caplog):
+    caplog.set_level("INFO", logger="vuzol.leadership.retrospective")
     async with flow._factory(postgres_dsn) as factory:
         goal_id = await flow._enable(factory, await flow._session(factory))
         if worked:
@@ -136,6 +137,11 @@ async def test_cancellation_queues_only_started_work_and_replays_once(postgres_d
                 factory, owner="retro", model=Model()
             ).process_one()
             assert (await jobs(factory))[0].status == DeliveryStatus.DELIVERED
+        event = "lead.retrospective_applied"
+        lines = [r for r in caplog.records if getattr(r, "event", None) == event]
+        assert [(r.goal_id, r.outcome, r.decisions) for r in lines] == (
+            [(str(goal_id), "cancelled", 1)] if worked else []
+        )
 
 
 async def test_enqueuing_rolls_back_with_terminal_transition(postgres_dsn):

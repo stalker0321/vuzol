@@ -28,7 +28,7 @@ from vuzol.leadership.commands import (
     LeadCommand,
     LeadCommandName,
 )
-from vuzol.leadership.continuation import continue_if_idle
+from vuzol.leadership.continuation import continue_if_idle, stop_repeated_block
 from vuzol.leadership.evidence import assess_completion
 from vuzol.leadership.feedback import result_context
 from vuzol.leadership.fencing import TurnClaim, claim_current
@@ -682,6 +682,13 @@ class ProjectLeadWorker:
             ):
                 await self._complete(uow.session, token)
                 return None
+            if item.payload.get("wakeup_kind") == "task_finished" and item.payload.get("task_id"):
+                from vuzol.storage.models import Task
+
+                blocked = await uow.session.get(Task, uuid.UUID(item.payload["task_id"]))
+                if blocked is not None and await stop_repeated_block(uow.session, goal, blocked):
+                    await self._complete(uow.session, token)
+                    return None
             if (
                 goal.lifecycle == "active"
                 and item.payload.get("wakeup_kind") in _PROGRESS_WAKEUPS

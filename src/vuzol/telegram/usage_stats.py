@@ -55,6 +55,7 @@ class UsageGroup:
     calls: int
     input_tokens: int = 0
     cached_tokens: int = 0
+    cache_creation_input_tokens: int = 0
     output_tokens: int = 0
     cost: Decimal = Decimal(0)
     # False: the cost is the reservation's conservative floor, not a measured price.
@@ -76,7 +77,10 @@ async def load_usage(session: AsyncSession, *, now: datetime) -> list[UsageGroup
         UsageRecord.outcome,
         UsageRecord.cost_known,
         measured,
-        UsageRecord.cached_tokens.is_not(None),
+        or_(
+            UsageRecord.cached_tokens.is_not(None),
+            UsageRecord.cache_creation_input_tokens.is_not(None),
+        ),
     )
     rows = await session.execute(
         select(
@@ -84,6 +88,7 @@ async def load_usage(session: AsyncSession, *, now: datetime) -> list[UsageGroup
             func.count(),
             func.coalesce(func.sum(UsageRecord.input_tokens), 0),
             func.coalesce(func.sum(UsageRecord.cached_tokens), 0),
+            func.coalesce(func.sum(UsageRecord.cache_creation_input_tokens), 0),
             func.coalesce(func.sum(UsageRecord.output_tokens), 0),
             func.coalesce(func.sum(UsageRecord.cost_units), 0),
         )
@@ -106,8 +111,9 @@ async def load_usage(session: AsyncSession, *, now: datetime) -> list[UsageGroup
             calls=int(row[7]),
             input_tokens=int(row[8]),
             cached_tokens=int(row[9]),
-            output_tokens=int(row[10]),
-            cost=Decimal(row[11]),
+            cache_creation_input_tokens=int(row[10]),
+            output_tokens=int(row[11]),
+            cost=Decimal(row[12]),
         )
         for row in rows
     ]
@@ -141,7 +147,12 @@ class UsageTotal:
             self.estimated_cost += group.cost
         if not group.measured:
             return
-        prompt = total_input_tokens(group.provider, group.input_tokens, group.cached_tokens)
+        prompt = total_input_tokens(
+            group.provider,
+            group.input_tokens,
+            group.cached_tokens,
+            group.cache_creation_input_tokens,
+        )
         self.input_tokens += prompt
         self.cached_tokens += group.cached_tokens
         self.output_tokens += group.output_tokens

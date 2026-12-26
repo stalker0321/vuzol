@@ -103,7 +103,12 @@ async def test_schedule_hour_flag_lease_date_and_unchanged_receipt(postgres_dsn)
             )
 
 
-async def test_merge_drop_history_notice_and_replay(postgres_dsn):
+def applied_logs(caplog):
+    return [r for r in caplog.records if getattr(r, "event", None) == "lead.dream_applied"]
+
+
+async def test_merge_drop_history_notice_and_replay(postgres_dsn, caplog):
+    caplog.set_level("INFO", logger="vuzol.leadership.dreaming")
     async with flow._factory(postgres_dsn) as factory:
         _, ids = await seed(factory)
         await tick(factory)
@@ -134,10 +139,14 @@ async def test_merge_drop_history_notice_and_replay(postgres_dsn):
         assert await consumer.process_one()
         await tick(factory, NIGHT + timedelta(days=1))
         assert len(await jobs(factory)) == 1
+        # The replay applied nothing, so it says nothing.
+        (line,) = applied_logs(caplog)
+        assert (line.project_id, line.merged, line.dropped, line.kept) == (flow.PROJECT, 2, 1, 0)
 
 
 @pytest.mark.parametrize("mode", ["invalid", "changed", "leased", "lost"])
-async def test_invalid_or_stale_dream_does_not_write(postgres_dsn, mode):
+async def test_invalid_or_stale_dream_does_not_write(postgres_dsn, mode, caplog):
+    caplog.set_level("INFO", logger="vuzol.leadership.dreaming")
     async with flow._factory(postgres_dsn) as factory:
         goal_id, ids = await seed(factory)
         await tick(factory)
@@ -161,6 +170,7 @@ async def test_invalid_or_stale_dream_does_not_write(postgres_dsn, mode):
                 item.lease_generation += 1
         release.set()
         assert await task
+        assert not applied_logs(caplog)
         async with factory() as session:
             assert all(
                 [

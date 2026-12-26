@@ -94,8 +94,10 @@ from vuzol.inbox.todos import (
     todos_view,
 )
 from vuzol.interpretation.service import voice_heard_text
+from vuzol.leadership.card import open_question, reason_text
 from vuzol.leadership.notebooks import NOTEBOOK_BYTES, check_budget
 from vuzol.leadership.persistence import LIVE_GOAL_LIFECYCLES, ManagedGoal
+from vuzol.leadership.text import owner_sentence
 from vuzol.observability import get_logger
 from vuzol.storage.errors import DomainError, LeaseLost
 from vuzol.storage.leasing import (
@@ -111,6 +113,7 @@ from vuzol.storage.models import (
     InboxItem,
     MemoryUnit,
     MonitorEvent,
+    PlanRevision,
     ProjectDiscussionSession,
     ProjectTaskQueueItem,
     TopicMapping,
@@ -123,6 +126,7 @@ from vuzol.storage.types import (
     MemoryScope,
     MemoryUnitStatus,
 )
+from vuzol.telegram.attention import NOT_OWNER_WAITS, pending_owner_plan
 from vuzol.telegram.formatting import telegram_answer_rich_html, telegram_markdown_html
 from vuzol.telegram.projections import LostTelegramResponse, RichMessageRejected
 
@@ -132,6 +136,8 @@ _PAGES = 3
 _PAGE_CHARS = 6_000
 _GOAL_CHARS = 400
 _PAST_OFFER_CHARS = 200
+# The question of a goal that waits for the owner, in the morning briefing.
+_WAIT_CHARS = 120
 # Mail offers and briefings the model sees besides the conversation; it sees more only
 # when the owner replies to them.
 _MAIL_POSTS = 2
@@ -723,12 +729,7 @@ class AssistantWorker:
             )
         }
         if briefing_cutoff is not None:
-            goals = {
-                pid: goal
-                for pid, goal in goals.items()
-                if goal.lifecycle != "paused"
-                and (goal.waiting_reason is None or goal.updated_at >= briefing_cutoff)
-            }
+            goals = {pid: goal for pid, goal in goals.items() if goal.lifecycle != "paused"}
         ended: dict[str, list[ManagedGoal]] = {}
         for goal in await session.scalars(
             select(ManagedGoal)
@@ -767,6 +768,44 @@ class AssistantWorker:
         if briefing_cutoff is not None:
             rows = [r for r in rows if r["live_goal"] is not None or r["queued_tasks"]]
         return rows
+
+    async def _waiting_goals(
+        self, session: AsyncSession, refs: dict[str, ProjectRef], now: datetime
+    ) -> list[str]:
+        """A line per goal that waits for the owner, the longest wait first."""
+        found: list[tuple[datetime, str]] = []
+        for goal in await session.scalars(
+            select(ManagedGoal).where(
+                ManagedGoal.project_id.in_(list(refs)),
+                ManagedGoal.lifecycle.in_(set(LIVE_GOAL_LIFECYCLES) - {"paused"}),
+            )
+        ):
+            if goal.constraints.get("pending_close"):
+                continue  # Closes by itself once the accepted result is applied.
+            condition = goal.wakeup_condition or {}
+            plan = await pending_owner_plan(session, goal)
+            if plan is not None:
+                what = "нужно одобрить план"
+                since = await session.scalar(
+                    select(PlanRevision.created_at).where(PlanRevision.id == uuid.UUID(plan[1]))
+                )
+            elif goal.lifecycle == "waiting" and goal.waiting_reason not in NOT_OWNER_WAITS:
+                what = owner_sentence(
+                    open_question(condition) or reason_text(goal.waiting_reason), _WAIT_CHARS
+                ).rstrip(".")
+                # Any later turn touches the goal; the question keeps the time it was asked.
+                since = await session.scalar(
+                    select(TransactionalOutbox.created_at).where(
+                        TransactionalOutbox.idempotency_key
+                        == f"lead:question:{goal.id}:{condition.get('asked_version')}"
+                    )
+                )
+            else:
+                continue
+            since = since or goal.updated_at
+            line = f"• {refs[goal.project_id].name}: {what} · {_age(now - since)}"
+            found.append((since, line))
+        return [line for _, line in sorted(found)]
 
     async def _look_up(self, queries: Sequence[str]) -> dict[str, Any]:
         assert self._web is not None
@@ -1583,6 +1622,7 @@ class AssistantWorker:
             projects = await self._projects_view(
                 session, refs, briefing_cutoff=until - timedelta(days=3)
             )
+            waiting_goals = await self._waiting_goals(session, refs, until)
             reminders = self._reminders_view(await self._pending_reminders(session))
             todos = (
                 await open_todos(session, self._owner_user_id, limit=TODO_LIMIT)
@@ -1601,6 +1641,7 @@ class AssistantWorker:
                     "reminders": reminders,
                     "todos": todos_view(todos, self._tz(), until),
                     "projects": projects,
+                    "waiting_goals": waiting_goals,
                     "waiting_offers": [offer.text for offer in waiting],
                     "promo_events": list(promos),
                     "mail": mail_view(messages),
@@ -1612,7 +1653,12 @@ class AssistantWorker:
         text = answer.text
         if answer.promo and answer.promo.strip():
             text += "\n\n🎟 " + " ".join(answer.promo.split())
-        return hide_codes(text), self._usable(answer.offers, until)
+        text = hide_codes(text)
+        if waiting_goals:
+            # Listed by the server: the model may leave a goal out, the owner must not miss one.
+            tail = "\n\n" + "\n".join(["**Ждут тебя**", *waiting_goals])
+            text = _clipped(text, max(0, _POST_CHARS - len(tail))) + tail
+        return text, self._usable(answer.offers, until)
 
     async def _mail_background(self, session: AsyncSession) -> dict[str, Any]:
         """What the owner said about themselves and how they took the latest mail offers."""
@@ -2428,6 +2474,16 @@ def _browser_summary(step: BrowserAction) -> str:
     target = step.url or (f"#{step.ref}" if step.ref is not None else step.selector) or ""
     value = f" «{step.value}»" if step.value and step.action in ("fill", "select", "press") else ""
     return f"{step.action} {target}{value}".strip()[:300]
+
+
+def _age(waited: timedelta) -> str:
+    if waited.days > 0:
+        return f"{waited.days} д"
+    return f"{hours} ч" if (hours := waited // timedelta(hours=1)) > 0 else "меньше часа"
+
+
+def _clipped(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: max(0, limit - 1)].rstrip() + "…"
 
 
 def _goal_view(goal: ManagedGoal | None) -> dict[str, Any] | None:

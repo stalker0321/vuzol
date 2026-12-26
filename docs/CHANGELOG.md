@@ -4,6 +4,16 @@ This file records completed implementation changes, not plans or speculative ide
 
 ## 2026-12-26
 
+- The morning briefing ends with «Ждут тебя»: every goal that waits for the owner, one line each
+  with its age («5 д»), however old. The server writes the list. Paused goals are left out.
+- A plan item blocked a second time for the same reason goes to the owner with one message instead
+  of back to the lead. Numbers and ids in the reason are ignored; a new scope or an owner's answer
+  starts the count over.
+- Claude's cache writes are recorded (migration `b5d7f9a1c3e6`,
+  `usage_records.cache_creation_input_tokens`) and count as input in `/stats`, so its cache hit
+  rate is no longer overstated. Older calls keep an empty value.
+- Each applied dream and retrospective leaves one log line (`lead.dream_applied`,
+  `lead.retrospective_applied`).
 - Todos are real (migration `a4c6e8f0b2d5`): inbox records with a state, a due date and an
   "important" flag. The assistant sees the open ones, adds, completes, changes and drops them, and
   the morning briefing lists what is due. «Покажи туду» or `/todo` sends one message with a ✅ per

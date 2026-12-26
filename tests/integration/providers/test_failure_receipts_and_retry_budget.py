@@ -113,6 +113,7 @@ def test_measured_failure_leaves_room_for_real_retry(postgres_dsn, tmp_path):
                         input_tokens=42,
                         output_tokens=1219,
                         cached_tokens=12,
+                        cache_creation_input_tokens=7,
                         cost_units=Decimal("0.001"),
                         quota_units=Decimal("0"),
                         duration_ms=26,
@@ -144,6 +145,7 @@ def test_measured_failure_leaves_room_for_real_retry(postgres_dsn, tmp_path):
                 usage = (await session.scalars(select(UsageRecord))).one()
                 reservation = (await session.scalars(select(ProviderBudgetReservation))).one()
                 assert (usage.input_tokens, usage.output_tokens) == (42, 1219)
+                assert (usage.cached_tokens, usage.cache_creation_input_tokens) == (12, 7)
                 assert usage.provider_request_id == "measured-failure"
                 assert usage.outcome == "invalid_structured_output"
                 assert reservation.status is BudgetReservationStatus.RECONCILED

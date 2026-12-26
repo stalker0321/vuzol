@@ -196,6 +196,14 @@ def test_cache_hit_follows_each_provider_accounting() -> None:
     assert summarize([broken]).cache_hit_percent == 100
 
 
+def test_cache_writes_lower_the_claude_hit_rate() -> None:
+    lead = _group(input_tokens=2, cached_tokens=17_484, cache_creation_input_tokens=30_000)
+    total = summarize([lead])
+    assert total.input_tokens == 47_486
+    assert total.cache_hit_percent == pytest.approx(100 * 17_484 / 47_486)
+    assert "вход 47.5K (из кэша 17.5K)" in format_usage_html([lead], limit=LIMIT)
+
+
 def test_unknown_usage_is_neither_a_miss_nor_tokens() -> None:
     silent = _group("codex", input_tokens=1000, cache_reported=False)
     assert summarize([silent]).cache_hit_percent is None

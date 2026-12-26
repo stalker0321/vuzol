@@ -404,3 +404,19 @@ def test_a_usage_record_reads_openai_and_provider_usage():
         outcome="succeeded",
     )
     assert (odd.input_tokens, odd.output_tokens, odd.duration_ms) == (None, None, 0)
+
+
+def test_a_usage_record_keeps_cache_writes():
+    from vuzol.inbox.usage import usage_record
+
+    record = usage_record(
+        provider="claude",
+        profile_id="claude-a",
+        model="m",
+        purpose="assistant_turn",
+        usage={"input_tokens": 2, "cached_tokens": 10, "cache_creation_input_tokens": 30},
+        duration_ms=1,
+        outcome="succeeded",
+    )
+    assert (record.input_tokens, record.cached_tokens) == (2, 10)
+    assert record.cache_creation_input_tokens == 30

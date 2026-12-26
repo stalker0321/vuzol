@@ -291,7 +291,9 @@ with three tabs; switching a tab or pressing `🔄 Обновить` edits that 
   as an estimate, and its reserved tokens are left out.
 
 Providers report cached input differently. `vuzol.providers.token_usage` adds it to the input
-for Claude, pi, Grok and Agy, and treats it as part of the input for all others.
+for Claude, pi, Grok and Agy, and treats it as part of the input for all others. Tokens Claude
+writes to the cache count as input too, so its hit rate is `cached / (input + cache_creation +
+cached)`. Calls recorded before cache writes were stored still show a rate that is too high.
 
 ### Project model assignments (`/model`)
 

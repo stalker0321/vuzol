@@ -25,3 +25,16 @@ from vuzol.providers.token_usage import total_input_tokens
 )
 def test_total_input_tokens(provider, input_tokens, cached_tokens, total) -> None:
     assert total_input_tokens(provider, input_tokens, cached_tokens) == total
+
+
+@pytest.mark.parametrize(
+    ("provider", "written", "total"),
+    [
+        ("claude", 30_000, 47_486),
+        ("claude", None, 17_486),
+        # Where cached tokens are a detail of the prompt, so are the written ones.
+        ("codex", 30_000, 17_484),
+    ],
+)
+def test_cache_writes_are_part_of_a_separately_counted_prompt(provider, written, total) -> None:
+    assert total_input_tokens(provider, 2, 17_484, written) == total

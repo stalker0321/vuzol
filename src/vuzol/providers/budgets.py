@@ -1147,13 +1147,14 @@ async def settle_invocation_budget(
             "input_tokens",
             "output_tokens",
             "cached_tokens",
+            "cache_creation_input_tokens",
             "quota_units",
             "cost_units",
         ):
             measured = getattr(accounted, field)
             if measured is not None:
                 setattr(existing, field, measured)
-                if field != "cached_tokens":
+                if field not in {"cached_tokens", "cache_creation_input_tokens"}:
                     setattr(reservation, f"reconciled_{field}", measured)
         if accounted.cost_units is not None:
             existing.cost_known = True
@@ -1209,6 +1210,7 @@ async def release_unsent_invocation(
             raise ValueError("no-send receipt conflicts with measured provider usage")
         previous = existing.cost_units
         existing.input_tokens = existing.output_tokens = existing.cached_tokens = 0
+        existing.cache_creation_input_tokens = 0
         existing.cost_units = existing.quota_units = Decimal(0)
         existing.cost_known, existing.late_receipt = True, True
         existing.outcome = "not_sent"
@@ -1356,9 +1358,12 @@ def _settle_reservation(
         step_id=reservation.step_id,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
-        # cached_tokens are recorded for provenance but never priced or added on
+        # Cache reads and writes are recorded for provenance but never priced or added on
         # top of input_tokens, so cached usage cannot be double-charged.
         cached_tokens=usage.cached_tokens if usage is not None else None,
+        cache_creation_input_tokens=(
+            usage.cache_creation_input_tokens if usage is not None else None
+        ),
         cost_units=cost,
         quota_units=quota,
         duration_ms=duration_ms,

@@ -12,7 +12,17 @@ from telegram import Bot, CallbackQuery, Update
 from tests.integration.leadership.test_managed_goal_flow import CHAT, OWNER, _factory
 from vuzol.assistant.ingress import schedule
 from vuzol.assistant.research import Finding, Researcher
-from vuzol.assistant.schemas import Dispatch, NewEvent, NewProject, Note, Period, Reminder, Turn
+from vuzol.assistant.schemas import (
+    Dispatch,
+    NewEvent,
+    NewProject,
+    Note,
+    Period,
+    Reminder,
+    Turn,
+    WatchTask,
+    WatchVerdict,
+)
 from vuzol.assistant.service import EDIT_LABEL, SEND_LABEL, AssistantWorker, ProjectRef
 from vuzol.config import Settings
 from vuzol.config.settings import AssistantSettings
@@ -472,6 +482,7 @@ async def test_the_researcher_reads_the_web_and_the_assistant_gets_only_findings
         researcher = Researcher(cheap, Search(), read_link, rounds=2, per_round=5, timezone="UTC")
         worker, telegram, _ = worker_for(factory, model, search=Search(), researcher=researcher)
         await drain(worker)
+        assert cheap.calls[0].pop("now")
         assert cheap.calls[0] == {"question": "Цена AMS→BCN 14–15 ноября 2026", "searches_left": 2}
         assert len(cheap.calls[1]["web"]["pages"][0]) == 15_000
         assert [call["research_left"] for call in model.calls] == [2, 1]
@@ -878,3 +889,112 @@ async def test_a_reply_to_a_news_item_is_discussed_with_the_assistant_in_the_new
         assert news["url"] == "https://example.com/agent"
         assert telegram.sent[0]["thread"] == NEWS_THREAD
         assert telegram.sent[0]["html"] == "Он умеет больше."
+
+
+async def test_mail_posts_leave_the_conversation_its_slots_and_a_reply_brings_one_back(
+    postgres_dsn,
+):
+    start = datetime.now(UTC) - timedelta(days=1)
+
+    def said(minute, role, body, **values):
+        return AssistantEntry(
+            chat_id=CHAT,
+            message_thread_id=THREAD,
+            role=role,
+            body=body,
+            dispatches=[],
+            created_at=start + timedelta(minutes=minute),
+            **values,
+        )
+
+    async with _factory(postgres_dsn) as factory:
+        async with factory.begin() as session:
+            session.add_all(
+                said(i, ("owner", "assistant")[i % 2], f"реплика {i}") for i in range(14)
+            )
+            session.add_all(
+                said(20 + i, "assistant", f"📬 Из почты:\n• {i}", telegram_message_id=700 + i)
+                for i in range(5)
+            )
+            session.add(said(30, "assistant", "☀️ Доброе утро:\nсводка"))
+        data = topic(1, "добавь это").to_dict()
+        data["message"]["reply_to_message"] = {
+            **topic(700, "x").to_dict()["message"],
+            "message_id": 700,
+        }
+        await admit(factory, Update.de_json(data, BOT))
+        model = FakeModel(Turn(reply="Ок."))
+        worker, _, _ = worker_for(factory, model)
+        await drain(worker)
+
+    (context,) = model.calls
+    assert [e["text"] for e in context["conversation"]] == [
+        *(f"реплика {i}" for i in range(2, 14)),
+        "📬 Из почты:\n• 0",
+        "📬 Из почты:\n• 4",
+        "☀️ Доброе утро:\nсводка",
+    ]
+    assert context["latest_owner_message"] == "добавь это"
+    assert list(context) == [
+        "owner_memory",
+        "projects",
+        "reminders",
+        "watches",
+        "conversation",
+        "latest_owner_message",
+        "now",
+    ]
+
+
+@pytest.mark.parametrize("by", ["message", "button"])
+async def test_a_waiting_plan_for_a_project_that_exists_is_closed(postgres_dsn, monkeypatch, by):
+    monkeypatch.setattr(CallbackQuery, "answer", AsyncMock())
+    create_topic = AsyncMock()
+    entry_id = uuid.uuid4()
+    async with _factory(postgres_dsn) as factory:
+        async with factory.begin() as session:
+            session.add(
+                AssistantEntry(
+                    id=entry_id,
+                    chat_id=CHAT,
+                    message_thread_id=THREAD,
+                    role="assistant",
+                    body="Заведу проект.",
+                    dispatches=[],
+                    plan_status="pending",
+                    telegram_message_id=9001,
+                    new_project={"project_id": "site", "name": "Сайт", "description": "Сайт"},
+                )
+            )
+        await admit(
+            factory, topic(1, "почему не создал?") if by == "message" else press(1, "s", entry_id)
+        )
+        model = FakeModel(Turn(reply="Проект уже есть."))
+        worker, telegram, _ = worker_for(factory, model, create_topic=create_topic)
+        await drain(worker)
+        async with factory() as session:
+            assert (await session.get(AssistantEntry, entry_id)).plan_status == "superseded"
+    assert telegram.cleared == [9001]
+    create_topic.assert_not_awaited()
+    if by == "message":
+        (seen,) = model.calls[0]["conversation"]
+        assert seen["new_project"]["project_id"] == "site"
+        assert seen["plan_status"] == "superseded"
+    else:
+        assert "Проект «Сайт» уже есть" in telegram.sent[0]["html"]
+
+
+async def test_a_watch_carries_its_last_summary_to_the_next_check(postgres_dsn):
+    watch = WatchTask(topic="Игры", condition="новая", queries=["q"], local_time="17:05")
+    async with _factory(postgres_dsn) as factory:
+        await admit(factory, topic(1, "сообщай о бесплатных играх"))
+        model = FakeModel(
+            Turn(reply="Ок.", watches=[watch]),
+            WatchVerdict(matched=True, summary="Control до 27.12", keep_watching=True),
+            WatchVerdict(matched=True, summary="Больше не слежу", keep_watching=False),
+        )
+        worker, telegram, _ = worker_for(factory, model)
+        await drain(worker)
+    assert [call["last_summary"] for call in model.calls[1:]] == [None, "Control до 27.12"]
+    assert "каждый день в 17:05" in telegram.sent[0]["html"]
+    assert len(telegram.sent) == 3

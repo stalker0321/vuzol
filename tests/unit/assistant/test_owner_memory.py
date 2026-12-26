@@ -114,7 +114,12 @@ async def test_context_includes_global_owner_memory(units: type[FakeUnits]) -> N
     worker._pending_watches = AsyncMock(return_value=[])  # type: ignore[method-assign]
     worker._replied_news = AsyncMock(return_value=[])  # type: ignore[method-assign]
     entry = SimpleNamespace(
-        id=uuid.uuid4(), role="owner", body="привет", chat_id=1, message_thread_id=2
+        id=uuid.uuid4(),
+        role="owner",
+        body="привет",
+        chat_id=1,
+        message_thread_id=2,
+        reply_to_message_id=None,
     )
 
     context = await worker._context(entry, {})  # type: ignore[arg-type]

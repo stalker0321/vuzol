@@ -43,6 +43,7 @@ from vuzol.leadership.evaluation import (
 )
 from vuzol.leadership.planning import PROMPT_REVISION as PLANNER_REVISION
 from vuzol.leadership.provider_model import PROMPT_REVISION as LEAD_REVISION
+from vuzol.leadership.provider_model import decision_schema
 from vuzol.providers.domain import (
     NormalizedUsage,
     ProviderErrorCategory,
@@ -151,7 +152,7 @@ def test_every_case_builds_the_production_request() -> None:
             assert request.role is ProviderRole.LEAD
             assert request.prompt_revision == LEAD_REVISION
             assert request.task_draft["lead_tools_exhausted"] is True
-            assert "oneOf" not in (request.output_json_schema or {})
+            assert request.output_json_schema == decision_schema(tools_allowed=True)
             assert case.request in (request.original_input or "")
         else:
             assert request.role is ProviderRole.PLANNER

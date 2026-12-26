@@ -175,13 +175,10 @@ class PiCliAdapter:
             and request.sandbox_reference.startswith("lead-turn:")
             and request.role in {ProviderRole.LEAD, ProviderRole.REVIEWER}
         ) or bool(request.sandbox_reference and request.sandbox_reference.startswith("model-call:"))
+        # Prompt caches match a prefix: what every call repeats comes first, the state last.
         envelope = {
             "schema_version": request.schema_version,
             "role": request.role.value,
-            "original_input": request.original_input,
-            "task_draft": request.task_draft,
-            "context": [item.model_dump(mode="json") for item in request.context],
-            "output_schema": request.output_json_schema,
             "execution_policy": (
                 (
                     "Use only the supplied snapshot; there is no local checkout. "
@@ -192,6 +189,10 @@ class PiCliAdapter:
                 )
                 + WHOLE_TURN_POLICY
             ),
+            "output_schema": request.output_json_schema,
+            "original_input": request.original_input,
+            "context": [item.model_dump(mode="json") for item in request.context],
+            "task_draft": request.task_draft,
         }
         invocation = CodexInvocation(
             argv=canonical_pi_argv(

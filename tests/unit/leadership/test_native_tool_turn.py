@@ -132,8 +132,8 @@ async def test_unavailable_server_uses_json_rounds_from_the_start(monkeypatch, r
     assert script.requests[0].output_json_schema == decision_schema(tools_allowed=True)
 
 
-@pytest.mark.parametrize("rounds,tools", [(3, True), (1, False)])
-async def test_answer_from_a_cli_that_never_connected_is_redone(monkeypatch, root, rounds, tools):
+@pytest.mark.parametrize("rounds", [3, 1])
+async def test_answer_from_a_cli_that_never_connected_is_redone(monkeypatch, root, rounds):
     blind = {"commands": [], "reply": "blind"}
     script = Scripted(blind, FINAL)
     lead, _ = model(monkeypatch, script, root, reads(connected=False), lead_tool_rounds=rounds)
@@ -144,7 +144,7 @@ async def test_answer_from_a_cli_that_never_connected_is_redone(monkeypatch, roo
     second = script.requests[1]
     assert second.task_id == uuid.uuid5(source.invocation_id, "lead:1")
     assert LEAD_NATIVE_TOOLS_KEY not in second.task_draft
-    assert second.output_json_schema == decision_schema(tools_allowed=tools)
+    assert second.output_json_schema == decision_schema(tools_allowed=True)
 
 
 async def test_replayed_receipt_needs_no_connection(monkeypatch, root):

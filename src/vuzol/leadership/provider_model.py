@@ -586,7 +586,6 @@ class ProviderLeadModel:
                 "run_id": identity,
                 "step_id": identity,
                 **_appended(request, _NUDGE, "nudge"),
-                "output_json_schema": decision_schema(tools_allowed=False),
                 "task_draft": {
                     **{k: v for k, v in request.task_draft.items() if k != LEAD_NATIVE_TOOLS_KEY},
                     "lead_tools_exhausted": True,
@@ -612,11 +611,14 @@ class ProviderLeadModel:
 
 
 def final_request(request: ProviderRequest) -> ProviderRequest:
-    """The no-tools request a lead must answer with a final decision."""
+    """The no-tools request a lead must answer with a final decision.
+
+    The schema stays the one of the earlier rounds, so the cached prompt prefix survives;
+    the instruction forbids tools and ``decide`` rejects a tool call in this round.
+    """
     return request.model_copy(
         update={
             **_appended(request, _FINAL_ROUND, "final"),
-            "output_json_schema": decision_schema(tools_allowed=False),
             "task_draft": {**request.task_draft, "lead_tools_exhausted": True},
         }
     )

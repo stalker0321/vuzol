@@ -10,12 +10,12 @@ import json
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from html import escape
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from telegram.error import BadRequest, NetworkError, TimedOut
 
@@ -24,9 +24,11 @@ from vuzol.assistant.browser import BrowserClient, BrowserError
 from vuzol.assistant.google import GoogleAccount, GoogleError
 from vuzol.assistant.ingress import schedule
 from vuzol.assistant.mail import (
+    BRIEFING_HEADER,
     BRIEFING_PROMPT,
     MAIL_CATCH_UP_HOURS,
     MAIL_CHECK_KEY,
+    MAIL_HEADER,
     MAIL_LIMIT,
     MAIL_PROMPT,
     Briefing,
@@ -98,6 +100,18 @@ _ATTEMPTS = 3
 _PAGES = 3
 _PAGE_CHARS = 6_000
 _GOAL_CHARS = 400
+# Mail offers and briefings the model sees besides the conversation; it sees more only
+# when the owner replies to them.
+_MAIL_POSTS = 2
+_IS_MAIL_POST = and_(
+    AssistantEntry.role == "assistant",
+    or_(
+        *(
+            AssistantEntry.body.startswith(f"{header}:", autoescape=True)
+            for header in (MAIL_HEADER, BRIEFING_HEADER)
+        )
+    ),
+)
 # News items a discussion in the news topic carries.
 _NEWS_IN_CONTEXT = 5
 # Ended goals the assistant sees per project, for «что по проектам?».
@@ -105,6 +119,8 @@ _RECENT_GOALS = timedelta(days=7)
 _RECENT_GOAL_LIMIT = 3
 _REMINDER_KEY = "assistant:remind:"
 _WATCH_KEY = "assistant:watch:"
+# A repeated check this close to its time of day is that day's check, not an early one.
+_WATCH_EARLY = timedelta(minutes=5)
 # Mail newer than this is left for the next check: Gmail may not have indexed it yet.
 _MAIL_SETTLE = timedelta(minutes=2)
 _OFFER_ICONS = {
@@ -353,6 +369,7 @@ class AssistantWorker:
         if newer is not None:
             return  # A later message answers the whole burst, or it was answered already.
         refs = {ref.project_id: ref for ref in self._projects()}
+        await self._close_created_plans(entry, refs)
         context = await self._context(entry, refs)
         owner = int(payload["user_id"])
         photos: list[bytes] = []
@@ -400,7 +417,7 @@ class AssistantWorker:
             if self._web is not None:
                 context["searches_left"] = rounds - round_
             turn = await self._model.ask(
-                Turn, system=self._prompt(), user=json.dumps(context, ensure_ascii=False)
+                Turn, system=self._prompt(), user=self._turn_input(context)
             )
             # Owner 2026-11-03: a second search request went out as "Секунду, уточню…".
             fresh = [query for query in turn.searches if query not in searches]
@@ -419,7 +436,7 @@ class AssistantWorker:
         for round_ in range(rounds + 1):
             context["research_left"] = rounds - round_
             turn = await self._model.ask(
-                Turn, system=self._prompt(), user=json.dumps(context, ensure_ascii=False)
+                Turn, system=self._prompt(), user=self._turn_input(context)
             )
             fresh = [question for question in turn.research if question not in asked][:3]
             if not fresh or round_ == rounds:
@@ -458,26 +475,59 @@ class AssistantWorker:
 
     async def _context(self, entry: AssistantEntry, refs: dict[str, ProjectRef]) -> dict[str, Any]:
         async with self._factory() as session:
-            history = list(
-                await session.scalars(
-                    select(AssistantEntry)
-                    .where(
-                        AssistantEntry.chat_id == entry.chat_id,
-                        AssistantEntry.message_thread_id == entry.message_thread_id,
-                    )
-                    .order_by(AssistantEntry.created_at.desc())
-                    .limit(self._settings.history_turns + 8)
-                )
-            )
+            earlier, latest = await self._history(session, entry)
             projects = await self._projects_view(session, refs)
             pending_reminders = await self._pending_reminders(session)
             pending_watches = await self._pending_watches(session)
-            news = await self._replied_news(session, entry, history)
+            news = await self._replied_news(session, entry, [*earlier, *latest])
             global_notes = (
                 await MemoryUnitRepository(session).notebook(
                     scope=MemoryScope.GLOBAL, project_id=None
                 )
             ).notes
+        # Ordered by stability, for the prompt cache: _turn_input adds the clock at the end.
+        context: dict[str, Any] = {
+            "owner_memory": [{"id": str(note.id), "text": note.text} for note in global_notes],
+            "projects": projects,
+            "reminders": self._reminders_view(pending_reminders),
+            "watches": self._watches_view(pending_watches),
+            "conversation": [_entry_view(item) for item in earlier],
+        }
+        if news:
+            context["news"] = news
+        context["latest_owner_message"] = "\n".join(item.body for item in latest if item.body)
+        return context
+
+    async def _history(
+        self, session: AsyncSession, entry: AssistantEntry
+    ) -> tuple[list[AssistantEntry], list[AssistantEntry]]:
+        """Earlier entries the model sees, and the owner's burst it answers.
+
+        Mail posts never take a conversation slot: the latest few come on top, and so
+        does any older entry the owner replies to.
+        """
+        turns = self._settings.history_turns
+        topic = (
+            AssistantEntry.chat_id == entry.chat_id,
+            AssistantEntry.message_thread_id == entry.message_thread_id,
+        )
+        newest = AssistantEntry.created_at.desc()
+        history = list(
+            await session.scalars(
+                select(AssistantEntry)
+                .where(*topic, not_(_IS_MAIL_POST))
+                .order_by(newest)
+                .limit(turns + 8)
+            )
+        )
+        posts = list(
+            await session.scalars(
+                select(AssistantEntry)
+                .where(*topic, _IS_MAIL_POST)
+                .order_by(newest)
+                .limit(min(_MAIL_POSTS, turns))
+            )
+        )
         history.reverse()
         # The burst since the last reply is the latest message; earlier turns are history.
         last_reply = max(
@@ -488,18 +538,46 @@ class AssistantWorker:
             # Saved before the reply to an earlier message: this one is still unanswered.
             earlier = [item for item in history if item.id != entry.id]
             latest = [entry]
-        earlier = earlier[-self._settings.history_turns :] if self._settings.history_turns else []
-        context: dict[str, Any] = {
-            "projects": projects,
-            "reminders": self._reminders_view(pending_reminders),
-            "watches": self._watches_view(pending_watches),
-            "owner_memory": [{"id": str(note.id), "text": note.text} for note in global_notes],
-            "conversation": [_entry_view(item) for item in earlier],
-            "latest_owner_message": "\n".join(item.body for item in latest if item.body),
+        earlier = earlier[-turns:] if turns else []
+        replied = {
+            item.reply_to_message_id for item in (*earlier, *latest) if item.reply_to_message_id
         }
-        if news:
-            context["news"] = news
-        return context
+        if replied:
+            posts += await session.scalars(
+                select(AssistantEntry).where(
+                    *topic, AssistantEntry.telegram_message_id.in_(replied)
+                )
+            )
+        answered = {item.id for item in latest}
+        shown = {item.id: item for item in (*earlier, *posts) if item.id not in answered}
+        return sorted(shown.values(), key=lambda item: item.created_at), latest
+
+    async def _close_created_plans(
+        self, entry: AssistantEntry, refs: dict[str, ProjectRef]
+    ) -> None:
+        """A waiting plan to create a project that exists by now is no longer offered."""
+        async with self._factory.begin() as session:
+            for plan in await session.scalars(
+                select(AssistantEntry)
+                .where(
+                    AssistantEntry.chat_id == entry.chat_id,
+                    AssistantEntry.message_thread_id == entry.message_thread_id,
+                    AssistantEntry.plan_status.in_(("pending", "editing")),
+                )
+                .with_for_update()
+            ):
+                if plan.new_project and plan.new_project["project_id"] in refs:
+                    await self._supersede(session, plan)
+
+    async def _supersede(self, session: AsyncSession, plan: AssistantEntry) -> None:
+        plan.plan_status = "superseded"
+        if plan.telegram_message_id is not None:
+            await schedule(
+                session,
+                operation="reply",
+                key=f"assistant:clear:{plan.id}",
+                payload={"clear": plan.telegram_message_id, "chat_id": plan.chat_id},
+            )
 
     async def _replied_news(
         self, session: AsyncSession, entry: AssistantEntry, history: Sequence[AssistantEntry]
@@ -570,6 +648,7 @@ class AssistantWorker:
                 "id": str(item.id),
                 "topic": item.payload.get("topic", ""),
                 "condition": item.payload.get("condition", ""),
+                "local_time": item.payload.get("local_time"),
                 "next_check": item.available_at.astimezone(self._tz()).isoformat(
                     timespec="minutes"
                 ),
@@ -677,14 +756,7 @@ class AssistantWorker:
                         AssistantEntry.plan_status.in_(("pending", "editing")),
                     )
                 ):
-                    old.plan_status = "superseded"
-                    if old.telegram_message_id is not None:
-                        await schedule(
-                            session,
-                            operation="reply",
-                            key=f"assistant:clear:{old.id}",
-                            payload={"clear": old.telegram_message_id, "chat_id": old.chat_id},
-                        )
+                    await self._supersede(session, old)
             action_offers: list[Offer] = []
             if not planned and turn is not None and turn.project_actions:
                 for act in turn.project_actions:
@@ -1042,6 +1114,8 @@ class AssistantWorker:
         key: str,
     ) -> str:
         watch_id = str(uuid.uuid5(entry.id, f"watch:{key}"))
+        now = datetime.now(UTC)
+        due = watch_due(now, watch.interval_hours, watch.local_time, self._tz(), first=True)
         await schedule(
             session,
             operation="watch_check",
@@ -1055,12 +1129,18 @@ class AssistantWorker:
                 "condition": watch.condition,
                 "queries": watch.queries,
                 "interval_hours": watch.interval_hours,
+                "local_time": watch.local_time,
+                "last_summary": None,
             },
-            delay=watch.interval_hours * 3600,
+            delay=(due - now).total_seconds(),
         )
+        every = f"каждые {watch.interval_hours}ч"
+        if watch.local_time is not None:
+            days = _watch_days(watch.interval_hours)
+            every = ("каждый день" if days == 1 else f"раз в {days} дн.") + f" в {watch.local_time}"
         return (
             f"🔎 Поставил мониторинг «{watch.topic}» "
-            f"(проверка каждые {watch.interval_hours}ч, сообщу сюда, как только сработает)"
+            f"(проверка {every}, сообщу сюда, как только сработает)"
         )
 
     async def _watch_check(self, payload: dict[str, Any]) -> None:
@@ -1070,6 +1150,7 @@ class AssistantWorker:
         interval_hours = max(6, int(payload.get("interval_hours", 24)))
         seq = int(payload.get("seq", 0))
         watch_id = str(payload.get("watch_id", uuid.uuid4()))
+        last_summary = payload.get("last_summary")
         findings: dict[str, Any] = {}
         if queries and self._web is not None:
             findings = await self._look_up(queries)
@@ -1077,12 +1158,21 @@ class AssistantWorker:
             WatchVerdict,
             system=WATCH_PROMPT,
             user=json.dumps(
-                {"topic": topic, "condition": condition, "web": findings},
+                {
+                    "topic": topic,
+                    "condition": condition,
+                    "last_summary": last_summary,
+                    "web": findings,
+                    "now": self._now(),
+                },
                 ensure_ascii=False,
             ),
         )
+        now = datetime.now(UTC)
+        # The prompt asks for this too; the owner must never get an offer that is over.
+        announce = verdict.matched and (verdict.valid_until is None or verdict.valid_until > now)
         async with self._factory.begin() as session:
-            if verdict.matched:
+            if announce:
                 text = f"🔎 Мониторинг «{topic}»:\n{verdict.summary}"
                 if verdict.evidence_url:
                     text += f"\n{verdict.evidence_url}"
@@ -1098,14 +1188,19 @@ class AssistantWorker:
                         "buttons": [],
                     },
                 )
-            if not verdict.matched or verdict.keep_watching:
+            if not announce or verdict.keep_watching:
                 next_seq = seq + 1
+                due = watch_due(now, interval_hours, payload.get("local_time"), self._tz())
                 await schedule(
                     session,
                     operation="watch_check",
                     key=f"{_WATCH_KEY}{watch_id}:{next_seq}",
-                    payload={**payload, "seq": next_seq},
-                    delay=interval_hours * 3600,
+                    payload={
+                        **payload,
+                        "seq": next_seq,
+                        "last_summary": verdict.summary.strip() or last_summary,
+                    },
+                    delay=(due - now).total_seconds(),
                 )
 
     async def _send_email(self, draft: EmailDraft) -> str:
@@ -1220,6 +1315,9 @@ class AssistantWorker:
     def _tz(self) -> ZoneInfo:
         return ZoneInfo(self._settings.timezone)
 
+    def _now(self) -> str:
+        return datetime.now(self._tz()).isoformat(timespec="minutes")
+
     async def start_mail_watch(self) -> None:
         """Start the hourly mail check unless one is already scheduled."""
         if self._google is None or self._mail_model is None:
@@ -1279,7 +1377,7 @@ class AssistantWorker:
                     session,
                     offers,
                     key=f"{_BRIEFING_KEY}{local.date().isoformat()}",
-                    header="☀️ Доброе утро",
+                    header=BRIEFING_HEADER,
                     intro=briefing,
                 )
             elif offers:
@@ -1319,10 +1417,7 @@ class AssistantWorker:
             reminders = self._reminders_view(await self._pending_reminders(session))
         answer = await self._model.ask(
             Briefing,
-            system=BRIEFING_PROMPT.format(
-                tz=self._settings.timezone,
-                now=until.astimezone(self._tz()).isoformat(timespec="minutes"),
-            ),
+            system=BRIEFING_PROMPT.format(tz=self._settings.timezone),
             user=json.dumps(
                 {
                     "today": today.isoformat(),
@@ -1330,6 +1425,7 @@ class AssistantWorker:
                     "reminders": reminders,
                     "projects": projects,
                     "mail": mail_view(messages),
+                    "now": until.astimezone(self._tz()).isoformat(timespec="minutes"),
                 },
                 ensure_ascii=False,
             ),
@@ -1355,10 +1451,8 @@ class AssistantWorker:
             return []
         today = until.astimezone(self._tz()).date()
         calendar = await self._google.events(today, today + timedelta(days=62))
-        system = MAIL_PROMPT.format(
-            tz=self._settings.timezone,
-            now=until.astimezone(self._tz()).isoformat(timespec="minutes"),
-        )
+        system = MAIL_PROMPT.format(tz=self._settings.timezone)
+        now = until.astimezone(self._tz()).isoformat(timespec="minutes")
         payload: dict[str, Any] = {
             "mail": mail_view(messages),
             "calendar": [{"title": e["title"], "start": e["start"]} for e in calendar],
@@ -1366,7 +1460,7 @@ class AssistantWorker:
         answer = await self._mail_model.ask(
             MailOffers,
             system=system,
-            user=json.dumps(payload, ensure_ascii=False),
+            user=json.dumps({**payload, "now": now}, ensure_ascii=False),
         )
         if (answer.enrich_queries or answer.enrich_urls) and (
             self._web is not None or answer.enrich_urls
@@ -1387,7 +1481,9 @@ class AssistantWorker:
                 answer = await self._mail_model.ask(
                     MailOffers,
                     system=system,
-                    user=json.dumps({**payload, "enrichment": enrichment}, ensure_ascii=False),
+                    user=json.dumps(
+                        {**payload, "enrichment": enrichment, "now": now}, ensure_ascii=False
+                    ),
                 )
         return self._usable(answer.offers, until)
 
@@ -1397,7 +1493,7 @@ class AssistantWorker:
         offers: list[Offer],
         key: str,
         *,
-        header: str = "📬 Из почты",
+        header: str = MAIL_HEADER,
         intro: str | None = None,
     ) -> None:
         if await session.scalar(
@@ -1586,6 +1682,19 @@ class AssistantWorker:
                     await self._say(write, entry, "Этот план уже не актуален.", key="stale")
                 return
             project = dict(entry.new_project) if entry.new_project else None
+            names = {ref.project_id: ref.name for ref in self._projects()}
+            if (
+                project is not None
+                and entry.plan_status in ("pending", "editing")
+                and project["project_id"] in names
+            ):
+                async with self._factory.begin() as write:
+                    stored = await write.get(AssistantEntry, entry_id, with_for_update=True)
+                    assert stored is not None
+                    await self._supersede(write, stored)
+                    line = f"Проект «{names[project['project_id']]}» уже есть, план закрыл."
+                    await self._say(write, stored, line, key="stale")
+                return
             sessions = {
                 row.project_id: row.id
                 for row in await session.scalars(
@@ -1601,7 +1710,6 @@ class AssistantWorker:
             stored = await session.get(AssistantEntry, entry_id, with_for_update=True)
             assert stored is not None
             stored.plan_status = "sending"
-        names = {ref.project_id: ref.name for ref in self._projects()}
         sent: list[str] = []
         failed: list[str] = []
         creating = False
@@ -1869,8 +1977,13 @@ class AssistantWorker:
             buttons=payload.get("buttons") or [],
         )
 
+    def _turn_input(self, context: dict[str, Any]) -> str:
+        """The turn's JSON. Prompt caches match a prefix, so what changes every call is last."""
+        left = {key: value for key, value in context.items() if key.endswith("_left")}
+        stable = {key: value for key, value in context.items() if key not in left}
+        return json.dumps({**stable, **left, "now": self._now()}, ensure_ascii=False)
+
     def _prompt(self) -> str:
-        now = datetime.now(ZoneInfo(self._settings.timezone))
         lookup = (
             RESEARCH_LOOKUP
             if self._researcher is not None
@@ -1878,7 +1991,6 @@ class AssistantWorker:
         )
         return TURN_PROMPT.format(
             tz=self._settings.timezone,
-            now=now.isoformat(timespec="minutes"),
             lookup=lookup,
             google=GOOGLE_TOOLS if self._google is not None else "",
             browser=(
@@ -1887,6 +1999,32 @@ class AssistantWorker:
                 else ""
             ),
         )
+
+
+def _watch_days(interval_hours: int) -> int:
+    return max(1, round(interval_hours / 24))
+
+
+def watch_due(
+    now: datetime,
+    interval_hours: int,
+    local_time: str | None,
+    tz: ZoneInfo,
+    *,
+    first: bool = False,
+) -> datetime:
+    """When a watch is checked next; with a local time it stays there across DST and delays."""
+    if local_time is None:
+        return now + timedelta(hours=interval_hours)
+    clock = time.fromisoformat(local_time)
+    day = now.astimezone(tz).date()
+    # In UTC: datetimes that share a zone are compared by wall clock, which DST breaks.
+    today = datetime.combine(day, clock, tz).astimezone(UTC)
+    if today <= now + (timedelta(0) if first else _WATCH_EARLY):
+        day += timedelta(days=1)
+    if not first:
+        day += timedelta(days=_watch_days(interval_hours) - 1)
+    return datetime.combine(day, clock, tz).astimezone(UTC)
 
 
 def topic_link(chat_id: int, thread_id: int) -> str:
@@ -1947,6 +2085,13 @@ def _entry_view(entry: AssistantEntry) -> dict[str, Any]:
     view: dict[str, Any] = {"role": entry.role, "text": entry.body}
     if entry.dispatches:
         view["plan"] = entry.dispatches
+    if entry.new_project:
+        view["new_project"] = {
+            key: entry.new_project[key]
+            for key in ("project_id", "name", "description", "first_request", "state")
+            if entry.new_project.get(key) is not None
+        }
+    if entry.dispatches or entry.new_project:
         view["plan_status"] = entry.plan_status
     if entry.offers:
         view["offers"] = [{"text": o["text"], "state": o["state"]} for o in entry.offers]

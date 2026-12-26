@@ -184,6 +184,22 @@ async def test_adapter_parses_final_agent_end_and_keeps_prompt_on_stdin() -> Non
 
 
 @pytest.mark.anyio
+async def test_envelope_puts_the_constant_fields_before_the_changing_ones() -> None:
+    transport = Transport((FIXTURES / "print-json-text.jsonl").read_text())
+    await PiCliAdapter(transport).execute(request(), profile(), CancellationContext())
+    assert transport.invocation is not None
+    assert list(json.loads(transport.invocation.stdin)) == [
+        "schema_version",
+        "role",
+        "execution_policy",
+        "output_schema",
+        "original_input",
+        "context",
+        "task_draft",
+    ]
+
+
+@pytest.mark.anyio
 async def test_adapter_attaches_content_free_tool_events() -> None:
     session, *rest = (FIXTURES / "print-json-text.jsonl").read_text().splitlines()
     tools = [

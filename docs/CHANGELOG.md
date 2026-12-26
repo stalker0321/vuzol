@@ -18,6 +18,17 @@ This file records completed implementation changes, not plans or speculative ide
   API calls one per purpose and profile, instead of a random id on every request, so OpenCode Go
   can route them to the same prompt cache. The sandbox accepts only the id stored with the
   request. Monitor calls keep a fresh id each.
+- The Pi input starts with what every call repeats (policy, schema, instructions) and ends with
+  the changing state, and all rounds of a lead turn send the same schema, so the prompt cache can
+  reuse it. A tool call after the read limit is still refused. The assistant, mail, briefing and
+  research prompts no longer hold the time: `now` is the last field of their input.
+- Watches know the current time and what the previous check found, never announce an offer that
+  has ended, and can run at a fixed local time of day ("каждый день в 17:05") that does not drift.
+- The assistant sees the last 12 entries of the conversation whatever the mail brings; at most two
+  recent mail posts and any post the owner replies to come on top. It also sees what became of a
+  plan to create a project, and such a plan closes once the project exists.
+- The full test suite collects again: two test files no longer share the module name
+  `test_auto_start`.
 
 ## 2026-12-25
 

@@ -152,16 +152,14 @@ async def test_tool_results_reach_next_round_with_audit_and_aggregate_usage(
 
 
 @pytest.mark.anyio
-async def test_round_exhaustion_forces_decide_now_schema(monkeypatch):
+async def test_round_exhaustion_forces_a_decision(monkeypatch):
     script = Scripted(*[{"tool_calls": [read()]}] * 3, FINAL)
     executor = AsyncMock(return_value={"lifecycle": "active"})
     monkeypatch.setattr("vuzol.leadership.read_tools.execute_read", executor, raising=False)
     await model(monkeypatch, script).decide(snapshot())
     assert script.rounds == [0, 1, 2, 3]
     assert executor.await_count == 3
-    assert not Draft202012Validator(script.requests[-1].output_json_schema).is_valid(
-        {"tool_calls": [read()]}
-    )
+    assert script.requests[-1].task_draft["lead_tools_exhausted"] is True
     assert "decide now" in script.requests[-1].original_input.lower()
 
 
@@ -187,9 +185,7 @@ async def test_calls_and_utf8_byte_exhaustion_force_final(
     for audit in audits:
         assert audit["result_bytes"] <= limits.get("lead_tool_result_bytes", 8192)
     assert sum(a["result_bytes"] for a in audits) <= limits.get("lead_tool_total_bytes", 24576)
-    assert not Draft202012Validator(script.requests[-1].output_json_schema).is_valid(
-        {"tool_calls": [read()]}
-    )
+    assert script.requests[-1].task_draft["lead_tools_exhausted"] is True
 
 
 @pytest.mark.anyio
@@ -519,7 +515,8 @@ async def test_reply_without_command_is_nudged_once_when_next_item_can_start(mon
     assert "previous answer to the owner had a reply but no commands" in (
         script.requests[1].original_input
     )
-    assert "tool_calls" not in json.dumps(script.requests[1].output_json_schema)
+    assert script.requests[1].output_json_schema == script.requests[0].output_json_schema
+    assert script.requests[1].task_draft["lead_tools_exhausted"] is True
     assert [command.name for command in decision.commands] == ["start_task"]
     assert decision.usage == {"cost_known": True, "cost_amount": 0.4}
 

@@ -1,12 +1,14 @@
-"""The lead's memory as the owner sees it in Telegram: /lead_memory and 🗑 buttons.
+"""Memory as the owner sees it in Telegram: a list with 🗑 buttons.
 
 Owner 2026-10-30 (memory step 4): look at what the lead keeps and drop what is
-wrong without asking the lead.
+wrong without asking the lead (/lead_memory). In the assistant topic, which has no
+project, /memory shows only the global notes about the owner.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -26,12 +28,16 @@ def memory_role(chat_id: int, thread_id: int | None, project_id: str) -> str:
     return "lm:" + uuid.uuid5(uuid.NAMESPACE_URL, f"{chat_id}:{thread_id}:{project_id}").hex
 
 
+def _rows(notes: Sequence[MemoryUnit], lines: list[str], buttons: list[tuple[str, str]]) -> None:
+    for number, note in enumerate(notes, start=len(buttons) + 1):
+        lines.append(f"{number}. {_short(note.text)}")
+        buttons.append((f"🗑 {number}", f"v1:mf:{note.id.hex}"))
+
+
 async def enqueue_memory_view(
     session: AsyncSession, *, project_id: str, chat_id: int, thread_id: int | None, key: str
 ) -> None:
     """One message per topic, edited in place after every 🗑."""
-    from vuzol.telegram.projections import enqueue_chat_notice
-
     units = MemoryUnitRepository(session)
     project = (await units.notebook(scope=MemoryScope.PROJECT, project_id=project_id)).notes
     owner = (await units.notebook(scope=MemoryScope.GLOBAL)).notes
@@ -58,21 +64,63 @@ async def enqueue_memory_view(
     )
     lines = [f"🧠 Память лида · {project_id}"]
     buttons: list[tuple[str, str]] = []
-    number = 0
     for title, notes in (("📌 Заметки проекта", project), ("🌐 Общие заметки", owner)):
         lines.append("")
         lines.append(f"{title}: {len(notes) or 'нет'}")
-        for note in notes:
-            number += 1
-            lines.append(f"{number}. {_short(note.text)}")
-            buttons.append((f"🗑 {number}", f"v1:mf:{note.id.hex}"))
+        _rows(notes, lines, buttons)
     lines.append("")
     lines.append(f"📒 Решений в журнале: {decision_count or 0}")
     lines.extend(f"• {_short(item.text.splitlines()[0])}" for item in decisions)
     if buttons:
         lines.append("")
         lines.append("🗑 N — забыть заметку N. Новое лиду можно сказать: «запомни …».")
-    role = memory_role(chat_id, thread_id, project_id)
+    await _enqueue(
+        session,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        key=key,
+        role=memory_role(chat_id, thread_id, project_id),
+        lines=lines,
+        buttons=buttons,
+    )
+
+
+async def enqueue_owner_memory_view(
+    session: AsyncSession, *, chat_id: int, thread_id: int, key: str, role: str | None = None
+) -> None:
+    """The global notes about the owner.
+
+    Without a role it is a new message; with the role of a sent one, that message is redrawn.
+    """
+    notes = (await MemoryUnitRepository(session).notebook(scope=MemoryScope.GLOBAL)).notes
+    lines = [f"🧠 Память о тебе · {len(notes) or 'пусто'}"]  # noqa: RUF001
+    buttons: list[tuple[str, str]] = []
+    _rows(notes, lines, buttons)
+    if buttons:
+        lines += ["", "🗑 N — забыть заметку N. Новое можно сказать: «запомни …»."]
+    await _enqueue(
+        session,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        key=key,
+        role=role or memory_role(chat_id, thread_id, key),
+        lines=lines,
+        buttons=buttons,
+    )
+
+
+async def _enqueue(
+    session: AsyncSession,
+    *,
+    chat_id: int,
+    thread_id: int | None,
+    key: str,
+    role: str,
+    lines: Sequence[str],
+    buttons: Sequence[tuple[str, str]],
+) -> None:
+    from vuzol.telegram.projections import enqueue_chat_notice
+
     # Each render is newer than every earlier one, delivered or still queued.
     renders = await session.scalar(
         select(func.count())
@@ -95,6 +143,37 @@ async def enqueue_memory_view(
             for index in range(0, len(buttons), _BUTTONS_PER_ROW)
         ),
     )
+
+
+async def forget_from_owner_memory_view(
+    session: AsyncSession,
+    *,
+    note_id: uuid.UUID,
+    chat_id: int,
+    thread_id: int,
+    message_id: int,
+    key: str,
+) -> bool:
+    """Forget one global note from a delivered owner memory view, then redraw that view."""
+    role = await session.scalar(
+        select(TelegramMessageLink.message_role).where(
+            TelegramMessageLink.chat_id == chat_id,
+            TelegramMessageLink.message_thread_id == thread_id,
+            TelegramMessageLink.message_id == message_id,
+            TelegramMessageLink.message_role.startswith("lm:"),
+        )
+    )
+    if role is None:
+        return False
+    units = MemoryUnitRepository(session)
+    note = await units.lock_note(note_id)
+    if note is None or note.scope != MemoryScope.GLOBAL or note.project_id is not None:
+        return False
+    changed = await units.retract_note(note)
+    await enqueue_owner_memory_view(
+        session, chat_id=chat_id, thread_id=thread_id, key=key, role=role
+    )
+    return changed
 
 
 async def forget_from_memory_view(

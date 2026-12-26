@@ -40,6 +40,7 @@ from vuzol.inbox.schemas import (
     Route,
 )
 from vuzol.inbox.search import WebSearch
+from vuzol.inbox.todos import is_todo
 from vuzol.interpretation.documents import DocumentError, document_format, read_document
 from vuzol.observability import get_logger
 from vuzol.storage.errors import LeaseLost
@@ -827,6 +828,7 @@ class InboxWorker:
                     event_end=_aware(card.event_end, self._settings.timezone),
                     evidence=evidence,
                     answers=[],
+                    todo_state="open" if is_todo(card.title, card.tags) else None,
                 )
                 session.add(item)
                 items.append(item)

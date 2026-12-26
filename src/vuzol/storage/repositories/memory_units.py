@@ -239,6 +239,17 @@ class MemoryUnitRepository:
         await self._session.flush()
         return replaced
 
+    async def restore_retracted_note(self, note: MemoryUnit) -> bool:
+        """Undoing a drop. Caller holds the note lock.
+
+        The only path from retracted back to active: the owner's Undo of a memory review.
+        """
+        if note.unit_type != "notebook_note" or note.status != MemoryUnitStatus.RETRACTED:
+            return False
+        note.status = MemoryUnitStatus.OBSERVATION
+        await self._session.flush()
+        return True
+
     async def supersede_note(self, note: MemoryUnit, *, superseded_by: uuid.UUID) -> bool:
         """Caller holds the note lock; supersession history is written only once."""
         if note.unit_type != "notebook_note" or note.status != MemoryUnitStatus.OBSERVATION:

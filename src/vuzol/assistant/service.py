@@ -15,7 +15,7 @@ from html import escape
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, delete, not_, or_, select
+from sqlalchemy import and_, delete, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from telegram.error import BadRequest, NetworkError, TimedOut
 
@@ -31,12 +31,30 @@ from vuzol.assistant.mail import (
     MAIL_HEADER,
     MAIL_LIMIT,
     MAIL_PROMPT,
+    PAST_OFFERS,
+    WAITING_OFFERS,
+    WAITING_PROMOS,
     Briefing,
     MailOffers,
     Offer,
+    hide_codes,
     mail_query,
     mail_view,
+    merge_offers,
     quiet,
+    urgent,
+    without_codes,
+    without_codes_in_offer,
+)
+from vuzol.assistant.memory_review import (
+    MEMORY_CHANGE,
+    MEMORY_REVIEW_KEY,
+    REVIEW_PROMPT,
+    MemoryReview,
+    apply_review,
+    owner_messages,
+    owner_notebook,
+    undo_review,
 )
 from vuzol.assistant.research import Researcher, look_up
 from vuzol.assistant.schemas import (
@@ -49,9 +67,11 @@ from vuzol.assistant.schemas import (
     BrowserAction,
     EmailDraft,
     NewEvent,
+    NewTodo,
     Note,
     ProjectAction,
     Reminder,
+    TodoUpdate,
     Turn,
     WatchTask,
     WatchVerdict,
@@ -62,6 +82,17 @@ from vuzol.inbox.fetch import describe_link
 from vuzol.inbox.model import InboxModel, ModelChain
 from vuzol.inbox.recall import inbox_hits
 from vuzol.inbox.search import WebSearch
+from vuzol.inbox.todos import (
+    TODO_LIMIT,
+    close_todo,
+    due_text,
+    enqueue_todo_view,
+    is_todo,
+    lock_open_todo,
+    open_duplicate,
+    open_todos,
+    todos_view,
+)
 from vuzol.interpretation.service import voice_heard_text
 from vuzol.leadership.notebooks import NOTEBOOK_BYTES, check_budget
 from vuzol.leadership.persistence import LIVE_GOAL_LIFECYCLES, ManagedGoal
@@ -100,6 +131,7 @@ _ATTEMPTS = 3
 _PAGES = 3
 _PAGE_CHARS = 6_000
 _GOAL_CHARS = 400
+_PAST_OFFER_CHARS = 200
 # Mail offers and briefings the model sees besides the conversation; it sees more only
 # when the owner replies to them.
 _MAIL_POSTS = 2
@@ -137,6 +169,12 @@ _PROJECT_ACTION_ICONS = {"close": "📦", "delete": "🗑"}
 _BRIEFING_KEY = "assistant:briefing:"
 # A morning briefing that could not go out by noon is skipped for the day.
 _BRIEFING_LATEST_HOUR = 12
+# A reply this short goes on top of the todo list instead of a message of its own.
+_LIST_INTRO_CHARS = 300
+# Nights of failed memory reviews whose messages are still tried again.
+_REVIEW_CATCH_UP = timedelta(days=2)
+# A mail post is cut to fit one Telegram message, markup included.
+_POST_CHARS = 3_800
 SEND_LABEL = "🚀 Отправить"
 EDIT_LABEL = "✏️ Изменить"
 
@@ -248,6 +286,8 @@ class AssistantWorker:
         mail_model: InboxModel | ModelChain | None = None,
         browser: BrowserClient | None = None,
         send_photo: PhotoSender | None = None,
+        # Whose todos the briefing shows; a turn takes them from the message's author.
+        owner_user_id: int | None = None,
         owner: str = "assistant",
     ) -> None:
         self._factory = factory
@@ -271,6 +311,7 @@ class AssistantWorker:
         self._mail_model = mail_model
         self._browser = browser
         self._send_photo = send_photo
+        self._owner_user_id = owner_user_id
         self._owner = f"assistant:{owner}"
 
     async def process_one(self) -> bool:
@@ -306,6 +347,8 @@ class AssistantWorker:
                 await self._reply(payload)
             elif operation == "mail_check":
                 await self._mail_check(payload)
+            elif operation == "memory_review":
+                await self._memory_review(payload, final=attempts >= _ATTEMPTS)
             elif operation == "watch_check":
                 await self._watch_check(payload)
             elif operation == "mcp_create_project":
@@ -370,8 +413,8 @@ class AssistantWorker:
             return  # A later message answers the whole burst, or it was answered already.
         refs = {ref.project_id: ref for ref in self._projects()}
         await self._close_created_plans(entry, refs)
-        context = await self._context(entry, refs)
         owner = int(payload["user_id"])
+        context = await self._context(entry, refs, owner)
         photos: list[bytes] = []
         if self._browser is not None:
             context["browser_left"] = self._settings.browser_max_steps
@@ -384,7 +427,8 @@ class AssistantWorker:
             turn = Turn(reply="Модель сейчас недоступна, попробуй ещё раз чуть позже.")
         dispatches = [d.model_dump() for d in turn.dispatches if d.project_id in refs]
         unknown = [d.project_id for d in turn.dispatches if d.project_id not in refs]
-        reply = turn.reply
+        # Mail the turn read may hold a one-time code; it never gets into the topic.
+        reply = hide_codes(turn.reply) if "mail" in context else turn.reply
         if unknown:
             reply += "\n\nНе нашёл проекты: " + ", ".join(unknown)
         new_project = turn.new_project.model_dump() if turn.new_project else None
@@ -473,12 +517,15 @@ class AssistantWorker:
             assert refreshed is not None
             return refreshed
 
-    async def _context(self, entry: AssistantEntry, refs: dict[str, ProjectRef]) -> dict[str, Any]:
+    async def _context(
+        self, entry: AssistantEntry, refs: dict[str, ProjectRef], owner: int
+    ) -> dict[str, Any]:
         async with self._factory() as session:
             earlier, latest = await self._history(session, entry)
             projects = await self._projects_view(session, refs)
             pending_reminders = await self._pending_reminders(session)
             pending_watches = await self._pending_watches(session)
+            todos = await open_todos(session, owner, limit=TODO_LIMIT)
             news = await self._replied_news(session, entry, [*earlier, *latest])
             global_notes = (
                 await MemoryUnitRepository(session).notebook(
@@ -489,6 +536,7 @@ class AssistantWorker:
         context: dict[str, Any] = {
             "owner_memory": [{"id": str(note.id), "text": note.text} for note in global_notes],
             "projects": projects,
+            "todos": todos_view(todos, self._tz(), datetime.now(UTC)),
             "reminders": self._reminders_view(pending_reminders),
             "watches": self._watches_view(pending_watches),
             "conversation": [_entry_view(item) for item in earlier],
@@ -815,6 +863,20 @@ class AssistantWorker:
                     if o.browser is not None
                 ]
                 buttons.append([["🙅 Не надо", f"as:x:{answer.id.hex}"]])
+            if turn is not None and owner is not None and turn.show_todos:
+                # Alone, a short reply is the first line of the list: one message, not two.
+                alone = not buttons and len(reply) <= _LIST_INTRO_CHARS
+                await enqueue_todo_view(
+                    session,
+                    owner_user_id=owner,
+                    chat_id=entry.chat_id,
+                    thread_id=entry.message_thread_id,
+                    timezone=self._settings.timezone,
+                    key=f"assistant:todos:{entry.id}",
+                    intro=reply.replace("**", "").replace("`", "") if alone else "",
+                )
+                if alone:
+                    return
             await schedule(
                 session,
                 operation="reply",
@@ -916,7 +978,10 @@ class AssistantWorker:
                     end = min(turn.calendar.end, turn.calendar.start + timedelta(days=62))
                     context["calendar"] = await self._google.events(turn.calendar.start, end)
                 if turn.mail:
-                    context["mail"] = {query: await self._google.mail(query) for query in turn.mail}
+                    context["mail"] = {
+                        query: [without_codes(m) for m in await self._google.mail(query)]
+                        for query in turn.mail
+                    }
             except GoogleError as error:
                 context["google"] = {"error": str(error)}
 
@@ -974,12 +1039,84 @@ class AssistantWorker:
             lines.append(await self._add_event(f"{entry.id.hex}{index}", event))
         if turn.forget or turn.remember:
             lines.extend(await self._keep_owner_memory(session, turn))
+        # Done ones leave the list first: a finished task may be added anew in the same turn.
+        for value in turn.complete_todos:
+            lines.append(await self._complete_todo(session, owner, value))
+        for change in turn.update_todos:
+            lines.append(await self._update_todo(session, owner, change))
+        for todo in turn.add_todos:
+            lines.append(await self._add_todo(session, owner, todo))
         if turn.save:
             kinds = set(await session.scalars(select(InboxCategory.slug)))
+            saved = []
             for note in turn.save:
+                if is_todo(note.title, note.tags):
+                    double = await open_duplicate(session, owner, note.title)
+                    if double is not None:
+                        lines.append(f"⚠️ Уже есть в туду: {double.title}")
+                        continue
                 session.add(_inbox_item(note, owner, kinds))
-            lines.append("📝 Сохранил: " + ", ".join(note.title for note in turn.save))
+                await session.flush()
+                saved.append(note.title)
+            if saved:
+                lines.append("📝 Сохранил: " + ", ".join(saved))
         return lines
+
+    async def _complete_todo(self, session: AsyncSession, owner: int, value: str) -> str:
+        item = await lock_open_todo(session, owner, value)
+        if item is None:
+            return "⚠️ Этого дела уже нет в туду."
+        close_todo(item)
+        await session.flush()
+        return f"✅ Сделано: {item.title}"
+
+    async def _update_todo(self, session: AsyncSession, owner: int, change: TodoUpdate) -> str:
+        item = await lock_open_todo(session, owner, change.id)
+        if item is None:
+            return "⚠️ Этого дела уже нет в туду."
+        if change.drop:
+            close_todo(item, "dropped")
+            await session.flush()
+            return f"🗑 Убрал из туду: {item.title}"
+        title = (change.title or "").strip()
+        if title and title != item.title:
+            double = await open_duplicate(session, owner, title, besides=item.id)
+            if double is not None:
+                return f"⚠️ Уже есть в туду: {double.title}"
+            item.title = title
+        if change.due_at is not None:
+            item.due_at = change.due_at
+        elif change.clear_due_at:
+            item.due_at = None
+        if change.todo_important is not None:
+            item.todo_important = change.todo_important
+        await session.flush()
+        return f"✏️ Обновил в туду: {self._todo_line(item)}"
+
+    async def _add_todo(self, session: AsyncSession, owner: int, todo: NewTodo) -> str:
+        title = todo.title.strip() or todo.title
+        double = await open_duplicate(session, owner, title)
+        if double is not None:
+            return f"⚠️ Уже есть в туду: {double.title}"
+        item = InboxItem(
+            owner_user_id=owner,
+            chat_id=owner,
+            kind="note",
+            title=title,
+            summary=todo.details,
+            tags=["todo"],
+            fields={"source": "assistant"},
+            todo_state="open",
+            due_at=todo.due_at,
+            todo_important=todo.todo_important,
+        )
+        session.add(item)
+        await session.flush()
+        return f"☑️ В туду: {self._todo_line(item)}"
+
+    def _todo_line(self, item: InboxItem) -> str:
+        due = f" — до {due_text(item.due_at, self._tz())}" if item.due_at is not None else ""
+        return f"{'❗ ' if item.todo_important else ''}{item.title}{due}"
 
     async def _keep_owner_memory(self, session: AsyncSession, turn: Turn) -> list[str]:
         """Global notebook notes the turn asked to forget or remember; never fails the reply."""
@@ -1333,13 +1470,26 @@ class AssistantWorker:
                 since = datetime.now(UTC) - timedelta(minutes=self._settings.mail_check_minutes)
                 await self._next_mail_check(session, since, delay=0)
 
-    async def _next_mail_check(self, session: AsyncSession, since: datetime, delay: float) -> None:
+    async def _next_mail_check(
+        self,
+        session: AsyncSession,
+        since: datetime,
+        delay: float,
+        *,
+        waiting: Sequence[Offer] = (),
+        promos: Sequence[str] = (),
+    ) -> None:
+        """The next check carries what the coming briefing still has to show."""
         due = datetime.now(UTC) + timedelta(seconds=delay)
         await schedule(
             session,
             operation="mail_check",
             key=f"{MAIL_CHECK_KEY}{due:%Y-%m-%dT%H:%M}",
-            payload={"since": since.isoformat()},
+            payload={
+                "since": since.isoformat(),
+                "waiting": [offer.model_dump(mode="json") for offer in waiting][-WAITING_OFFERS:],
+                "promos": list(promos)[-WAITING_PROMOS:],
+            },
             delay=delay,
         )
 
@@ -1347,6 +1497,7 @@ class AssistantWorker:
         """Read the mail since the last check, offer what it needs, schedule the next check.
 
         A failed or quiet-hours check keeps its start, so the next one reads that mail too.
+        Offers that are not urgent wait for the briefing; without briefings nothing waits.
         """
         if self._google is None or self._mail_model is None:
             return  # The watch was switched off; the chain ends here.
@@ -1357,14 +1508,26 @@ class AssistantWorker:
         )
         local = now.astimezone(self._tz())
         offers: list[Offer] = []
+        waiting = [Offer.model_validate(offer) for offer in payload.get("waiting", [])]
+        promos = [str(line) for line in payload.get("promos", [])]
         briefing: str | None = None
         read = False
         if not quiet(local.hour, self._settings.mail_quiet_hours):
             try:
                 if await self._briefing_due(local):
-                    briefing, offers = await self._briefing(since, until)
+                    waiting = self._usable(waiting, until)
+                    briefing, found = await self._briefing(since, until, waiting, promos)
+                    offers, waiting, promos = merge_offers(waiting, found), [], []
                 else:
-                    offers = await self._mail_offers(since, until)
+                    found, fresh = await self._mail_offers(since, until)
+                    if self._settings.briefing:
+                        offers = [o for o in found if urgent(o, until, self._tz())]
+                        later = [o for o in found if o not in offers]
+                        waiting, promos = merge_offers(waiting, later), promos + fresh
+                    else:
+                        # Also what waited until the briefings were switched off.
+                        offers = merge_offers(self._usable(waiting, until), found)
+                        waiting, promos = [], []
                 read = True
             except Exception as failure:  # Google or the model is down: the next check retries.
                 _LOG.warning(
@@ -1383,7 +1546,11 @@ class AssistantWorker:
             elif offers:
                 await self._offer(session, offers, key=f"assistant:offers:{since.isoformat()}")
             await self._next_mail_check(
-                session, until if read else since, delay=self._settings.mail_check_minutes * 60
+                session,
+                until if read else since,
+                delay=self._settings.mail_check_minutes * 60,
+                waiting=waiting,
+                promos=promos,
             )
 
     async def _briefing_due(self, local: datetime) -> bool:
@@ -1399,8 +1566,10 @@ class AssistantWorker:
             )
         return sent is None
 
-    async def _briefing(self, since: datetime, until: datetime) -> tuple[str, list[Offer]]:
-        """Today's calendar and reminders, the night's mail and projects waiting for the owner."""
+    async def _briefing(
+        self, since: datetime, until: datetime, waiting: Sequence[Offer], promos: Sequence[str]
+    ) -> tuple[str, list[Offer]]:
+        """Today's calendar, reminders and todos, the night's mail, projects that wait."""
         assert self._google is not None
         messages = (
             await self._google.mail(mail_query(since, until), limit=MAIL_LIMIT)
@@ -1415,45 +1584,94 @@ class AssistantWorker:
                 session, refs, briefing_cutoff=until - timedelta(days=3)
             )
             reminders = self._reminders_view(await self._pending_reminders(session))
+            todos = (
+                await open_todos(session, self._owner_user_id, limit=TODO_LIMIT)
+                if self._owner_user_id is not None
+                else []
+            )
+            known = await self._mail_background(session)
         answer = await self._model.ask(
             Briefing,
             system=BRIEFING_PROMPT.format(tz=self._settings.timezone),
             user=json.dumps(
                 {
+                    **known,
                     "today": today.isoformat(),
                     "calendar": calendar,
                     "reminders": reminders,
+                    "todos": todos_view(todos, self._tz(), until),
                     "projects": projects,
+                    "waiting_offers": [offer.text for offer in waiting],
+                    "promo_events": list(promos),
                     "mail": mail_view(messages),
                     "now": until.astimezone(self._tz()).isoformat(timespec="minutes"),
                 },
                 ensure_ascii=False,
             ),
         )
-        return answer.text, self._usable(answer.offers, until)
+        text = answer.text
+        if answer.promo and answer.promo.strip():
+            text += "\n\n🎟 " + " ".join(answer.promo.split())
+        return hide_codes(text), self._usable(answer.offers, until)
+
+    async def _mail_background(self, session: AsyncSession) -> dict[str, Any]:
+        """What the owner said about themselves and how they took the latest mail offers."""
+        notes = (await MemoryUnitRepository(session).notebook(scope=MemoryScope.GLOBAL)).notes
+        past: list[dict[str, Any]] = []
+        for offers in await session.scalars(
+            select(AssistantEntry.offers)
+            .where(_IS_MAIL_POST, func.jsonb_typeof(AssistantEntry.offers) == "array")
+            .order_by(AssistantEntry.created_at.desc())
+            .limit(PAST_OFFERS * 5)
+        ):
+            past += [
+                {
+                    "kind": offer["kind"],
+                    "label": hide_codes(offer.get("label", "")),
+                    "text": hide_codes(offer.get("text", ""))[:_PAST_OFFER_CHARS],
+                    "outcome": offer["state"],
+                }
+                for offer in offers or []
+                if offer.get("state") in ("done", "dismissed") and offer.get("kind") in _OFFER_ICONS
+            ]
+        return {
+            "owner_memory": [note.text for note in notes],
+            "past_offers": past[:PAST_OFFERS],
+        }
 
     def _usable(self, offers: Sequence[Offer], until: datetime) -> list[Offer]:
         return [
-            offer
+            without_codes_in_offer(offer)
             for offer in offers
-            if offer.kind == "notice"
+            if (offer.expires_at is None or offer.expires_at > until)
+            and self._complete(offer, until)
+        ]
+
+    @staticmethod
+    def _complete(offer: Offer, until: datetime) -> bool:
+        return (
+            offer.kind == "notice"
             or (offer.kind == "event" and offer.event is not None)
             or (offer.kind == "email" and offer.email is not None)
             or (offer.kind == "remind" and offer.remind is not None and offer.remind.at > until)
-        ]
+        )
 
-    async def _mail_offers(self, since: datetime, until: datetime) -> list[Offer]:
+    async def _mail_offers(self, since: datetime, until: datetime) -> tuple[list[Offer], list[str]]:
+        """Offers from the mail of the period, and its promotional events in a line each."""
         assert self._google is not None and self._mail_model is not None
         if until <= since:
-            return []
+            return [], []
         messages = await self._google.mail(mail_query(since, until), limit=MAIL_LIMIT)
         if not messages:
-            return []
+            return [], []
+        async with self._factory() as session:
+            known = await self._mail_background(session)
         today = until.astimezone(self._tz()).date()
         calendar = await self._google.events(today, today + timedelta(days=62))
         system = MAIL_PROMPT.format(tz=self._settings.timezone)
         now = until.astimezone(self._tz()).isoformat(timespec="minutes")
         payload: dict[str, Any] = {
+            **known,
             "mail": mail_view(messages),
             "calendar": [{"title": e["title"], "start": e["start"]} for e in calendar],
         }
@@ -1485,7 +1703,8 @@ class AssistantWorker:
                         {**payload, "enrichment": enrichment, "now": now}, ensure_ascii=False
                     ),
                 )
-        return self._usable(answer.offers, until)
+        promos = [hide_codes(" ".join(line.split()))[:200] for line in answer.promo_events]
+        return self._usable(answer.offers, until), [line for line in promos if line]
 
     async def _offer(
         self,
@@ -1502,6 +1721,7 @@ class AssistantWorker:
             return  # A retried check that already offered.
         chat_id, thread_id = self._settings.chat_id, self._settings.message_thread_id
         assert chat_id is not None and thread_id is not None
+        offers = _fitting(offers, _POST_CHARS - len(intro or ""))
         lines = [f"• {offer.text}" for offer in offers]
         body = "\n".join([f"{header}:", *([intro] if intro else []), *lines])
         entry = AssistantEntry(
@@ -1657,12 +1877,166 @@ class AssistantWorker:
         action = payload["action"]
         if action.startswith("b"):
             await self._take_browser(entry_id, int(action[1:]))
+        elif action == "u":
+            await self._undo_memory(entry_id)
         elif action == "x" or action.startswith("m"):
             await self._take_offer(entry_id, action)
         elif action == "e":
             await self._edit(entry_id)
         else:
             await self._send_plan(entry_id, int(payload["user_id"]))
+
+    async def start_memory_review(self) -> None:
+        """Start the nightly owner memory review unless one is already scheduled."""
+        if not self._settings.memory_review:
+            return
+        async with self._factory.begin() as session:
+            scheduled = await session.scalar(
+                select(TransactionalOutbox.id).where(
+                    TransactionalOutbox.idempotency_key.startswith(MEMORY_REVIEW_KEY),
+                    TransactionalOutbox.status.in_((DeliveryStatus.PENDING, DeliveryStatus.LEASED)),
+                )
+            )
+            if scheduled is None:
+                await self._next_memory_review(session)
+
+    async def _next_memory_review(
+        self,
+        session: AsyncSession,
+        *,
+        since: datetime | None = None,
+        after: datetime | None = None,
+    ) -> None:
+        """The next review; ``after`` is the end of the last one, which may run a bit early."""
+        now = datetime.now(UTC)
+        clock = f"{self._settings.memory_review_hour:02d}:00"
+        due = watch_due(max(now, after or now), 24, clock, self._tz(), first=True)
+        await schedule(
+            session,
+            operation="memory_review",
+            key=f"{MEMORY_REVIEW_KEY}{due.isoformat()}",
+            payload={
+                "since": (since or due - timedelta(days=1)).isoformat(),
+                "until": due.isoformat(),
+            },
+            delay=(due - now).total_seconds(),
+        )
+
+    async def _memory_review(self, payload: dict[str, Any], *, final: bool) -> None:
+        """Review the day's owner messages, then schedule the next night.
+
+        A night that failed for good leaves its messages to the next ones.
+        """
+        if not self._settings.memory_review:
+            return  # Switched off; the chain ends here.
+        since = datetime.fromisoformat(payload["since"])
+        until = datetime.fromisoformat(payload["until"])
+        done = until
+        try:
+            await self._review_memory(since, until)
+        except Exception as failure:
+            if not final:
+                raise
+            # Not without end: words that fail every night must not stop later ones.
+            done = max(since, until - _REVIEW_CATCH_UP)
+            _LOG.warning(
+                "owner memory review failed",
+                extra={"event": "assistant.memory_review_failed", "error": type(failure).__name__},
+                exc_info=True,
+            )
+        async with self._factory.begin() as session:
+            await self._next_memory_review(session, since=done, after=until)
+
+    async def _review_memory(self, since: datetime, until: datetime) -> None:
+        chat_id, thread_id = self._settings.chat_id, self._settings.message_thread_id
+        assert chat_id is not None and thread_id is not None
+        # The night's post also says that its changes are written.
+        entry_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{MEMORY_REVIEW_KEY}{chat_id}:{until}")
+        async with self._factory() as session:
+            if await session.get(AssistantEntry, entry_id) is not None:
+                return
+            messages = await owner_messages(
+                session, chat_id=chat_id, thread_id=thread_id, since=since, until=until
+            )
+            notebook, fingerprint = await owner_notebook(session)
+        if not messages:
+            return
+        review = await self._model.ask(
+            MemoryReview,
+            system=REVIEW_PROMPT,
+            user=json.dumps({**notebook, "messages": messages}, ensure_ascii=False),
+        )
+        async with self._factory.begin() as session:
+            change = await apply_review(
+                session, review, fingerprint=fingerprint, review_id=entry_id
+            )
+            if change is None:
+                return
+            session.add(
+                AssistantEntry(
+                    id=entry_id,
+                    chat_id=chat_id,
+                    message_thread_id=thread_id,
+                    role="assistant",
+                    body=change["text"],
+                    dispatches=[],
+                    offers=[change],
+                )
+            )
+            await session.flush()
+            await schedule(
+                session,
+                operation="reply",
+                key=f"assistant:memorypost:{entry_id}",
+                payload={
+                    "chat_id": chat_id,
+                    "thread_id": thread_id,
+                    "html": escape(change["text"]),
+                    "reply_to": None,
+                    "buttons": [[["↩️ Отменить", f"as:u:{entry_id.hex}"]]],
+                    "entry_id": str(entry_id),
+                },
+                delay=self._until_awake(datetime.now(self._tz())),
+            )
+
+    def _until_awake(self, local: datetime) -> float:
+        """Seconds until the quiet hours end; zero outside them."""
+        if not quiet(local.hour, self._settings.mail_quiet_hours):
+            return 0
+        clock = time(self._settings.mail_quiet_hours[1] % 24).isoformat("minutes")
+        now = local.astimezone(UTC)
+        return (watch_due(now, 24, clock, self._tz(), first=True) - now).total_seconds()
+
+    async def _undo_memory(self, entry_id: uuid.UUID) -> None:
+        async with self._factory.begin() as session:
+            entry = await session.get(AssistantEntry, entry_id, with_for_update=True)
+            if entry is None or not entry.offers or entry.offers[0]["kind"] != MEMORY_CHANGE:
+                return
+            change = dict(entry.offers[0])
+            if change["state"] != "open":
+                await self._say(session, entry, "Это уже отменено.", key="memory")
+                return
+            try:
+                async with session.begin_nested():
+                    await undo_review(session, change)
+            except DomainError:
+                await self._say(
+                    session,
+                    entry,
+                    "⚠️ Не могу отменить: прежние заметки уже не помещаются в память. "
+                    "Убери лишнее через /memory и нажми ещё раз.",
+                    key="memory",
+                )
+                return
+            entry.offers = [{**change, "state": "undone"}]
+            await self._say(session, entry, "↩️ Вернула память как было.", key="memory")
+            if entry.telegram_message_id is not None:
+                await schedule(
+                    session,
+                    operation="reply",
+                    key=f"assistant:clear:{entry.id}",
+                    payload={"clear": entry.telegram_message_id, "chat_id": entry.chat_id},
+                )
 
     async def _edit(self, entry_id: uuid.UUID) -> None:
         async with self._factory.begin() as session:
@@ -2001,6 +2375,19 @@ class AssistantWorker:
         )
 
 
+def _fitting(offers: Sequence[Offer], room: int) -> list[Offer]:
+    """Offers whose lines fit the room, the long ones cut evenly."""
+    if sum(len(offer.text) + 3 for offer in offers) <= room:
+        return list(offers)
+    share = max(80, room // len(offers) - 3)
+    return [
+        offer
+        if len(offer.text) <= share
+        else offer.model_copy(update={"text": offer.text[: share - 1].rstrip() + "…"})
+        for offer in offers
+    ]
+
+
 def _watch_days(interval_hours: int) -> int:
     return max(1, round(interval_hours / 24))
 
@@ -2068,6 +2455,7 @@ def _inbox_item(note: Note, owner: int, kinds: set[str]) -> InboxItem:
         tags=note.tags,
         fields=fields,
         event_start=note.event_start if note.event_start and note.event_start.tzinfo else None,
+        todo_state="open" if is_todo(note.title, note.tags) else None,
     )
 
 

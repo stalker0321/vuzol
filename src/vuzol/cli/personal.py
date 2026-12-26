@@ -63,6 +63,7 @@ async def run_personal_workers(
         if settings.assistant.enabled:
             assistant = build_assistant_worker(runtime, resolver, factory, bot, transcriber, owner)
             await assistant.start_mail_watch()
+            await assistant.start_memory_review()
             loops.append(
                 asyncio.create_task(
                     _poll(assistant.process_one, stop_event, interval, name="assistant"),

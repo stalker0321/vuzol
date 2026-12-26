@@ -388,7 +388,7 @@ async def _prepare_delivery(
 
 
 _NOTICE_ROLES = frozenset({"project_import_prompt", "project_source_confirmation", "chat_notice"})
-_LEAD_PROJECTION_PREFIXES = ("ls:", "la:", "lf:", "lm:")
+_LEAD_PROJECTION_PREFIXES = ("ls:", "la:", "lf:", "lm:", "td:")
 _TASK_PROJECTION_ROLES = frozenset({"intake_ack", "approval_card"})
 
 _CallbackRows = tuple[tuple[tuple[str, str], ...], ...]
@@ -2047,7 +2047,7 @@ class TelegramDeliveryService:
                     not in {PROJECT_STATUS_DASHBOARD_ROLE, WORK_PACKAGE_STATUS_ROLE}
                     and prepared.work_package_id is None
                     and not (prepared.message_role or "").startswith(
-                        ("ls:", "lq:", "lp:", "la:", "lf:", "lw:", "lr:", "lm:", "mu:")
+                        ("ls:", "lq:", "lp:", "la:", "lf:", "lw:", "lr:", "lm:", "mu:", "td:")
                     )
                 ):
                     assert prepared.task_id is not None

@@ -112,9 +112,9 @@ async def test_mail_and_briefing_end_with_the_clock(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(assistant, "_projects_view", AsyncMock(return_value=[]))
     monkeypatch.setattr(assistant, "_pending_reminders", AsyncMock(return_value=[]))
     until = datetime.now(UTC)
-    await assistant._mail_offers(until - timedelta(hours=1), until)
     monkeypatch.setattr(assistant, "_factory", _session)
-    await assistant._briefing(until - timedelta(hours=1), until)
+    await assistant._mail_offers(until - timedelta(hours=1), until)
+    await assistant._briefing(until - timedelta(hours=1), until, [], [])
 
     assert len(model.users) == 3 and all(clocked(user) for user in model.users)
     assert "enrichment" in model.users[1]

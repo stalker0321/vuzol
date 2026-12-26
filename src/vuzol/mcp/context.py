@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 
+from vuzol.inbox.todos import is_todo, open_duplicate
 from vuzol.leadership.access import ProjectAccess, ProjectApplication
 from vuzol.leadership.persistence import LIVE_GOAL_LIFECYCLES, ManagedGoal
 from vuzol.leadership.task_queue import queue_view
@@ -349,7 +350,12 @@ async def create_assistant_note(
     if url and url.strip():
         fields["url"] = url.strip()[:500]
 
+    todo = is_todo(clean_title, clean_tags)
     async with application.factory.begin() as session:
+        if todo:
+            double = await open_duplicate(session, access.user_id, clean_title)
+            if double is not None:
+                raise ValueError(f"todo_already_open: {double.title}")
         kinds = set(await session.scalars(select(InboxCategory.slug)))
         chosen_kind = kind if kind in kinds else "note"
         if chosen_kind not in kinds:
@@ -374,6 +380,7 @@ async def create_assistant_note(
             summary=clean_summary,
             tags=clean_tags,
             fields=fields,
+            todo_state="open" if todo else None,
         )
         session.add(item)
         await session.flush()

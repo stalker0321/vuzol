@@ -372,7 +372,10 @@ def create_server(application: ProjectApplication, config: MCPConfig) -> FastMCP
         tags: list[str] | None = None,
         url: str | None = None,
     ) -> CallToolResult:
-        """Save a note/decision/idea into the owner's Vuzol knowledge base."""
+        """Save a note/decision/idea into the owner's Vuzol knowledge base.
+
+        The tag "todo" puts it on the owner's todo list; a near-identical open todo is refused.
+        """
         if (denied := missing_submit_scope()) is not None:
             return denied
         _, display = client_name()

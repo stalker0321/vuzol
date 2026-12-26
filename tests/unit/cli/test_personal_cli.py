@@ -29,6 +29,7 @@ async def test_run_personal_workers_starts_enabled_workers_and_drains(
         return SimpleNamespace(
             process_one=process_one,
             start_mail_watch=AsyncMock(),
+            start_memory_review=AsyncMock(),
         )
 
     inbox_worker = make_worker("inbox")
@@ -60,6 +61,7 @@ async def test_run_personal_workers_starts_enabled_workers_and_drains(
 
     assert {"inbox", "assistant", "monitor"}.issubset(set(calls))
     assistant_worker.start_mail_watch.assert_awaited_once()
+    assistant_worker.start_memory_review.assert_awaited_once()
 
 
 @pytest.mark.anyio

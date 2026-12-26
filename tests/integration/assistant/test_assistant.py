@@ -938,6 +938,7 @@ async def test_mail_posts_leave_the_conversation_its_slots_and_a_reply_brings_on
     assert list(context) == [
         "owner_memory",
         "projects",
+        "todos",
         "reminders",
         "watches",
         "conversation",

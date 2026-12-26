@@ -4,6 +4,20 @@ This file records completed implementation changes, not plans or speculative ide
 
 ## 2026-12-26
 
+- Todos are real (migration `a4c6e8f0b2d5`): inbox records with a state, a due date and an
+  "important" flag. The assistant sees the open ones, adds, completes, changes and drops them, and
+  the morning briefing lists what is due. «Покажи туду» or `/todo` sends one message with a ✅ per
+  item, redrawn in place. A near-identical open todo is refused, over MCP too. Notes already tagged
+  `todo` or `туду` become open todos, except birthday rules («ДР …»).
+- Every night at 04:00 (`assistant.memory_review`, on by default) the assistant reviews what the
+  owner wrote that day in its topic and adds, replaces or drops notes about them within the
+  4,000-byte budget. It reads only the owner's own words: no mail, briefings, web text, forwards or
+  audio files. A change is one line, "🌙 Запомнила: …", with an undo button. `/memory` in the
+  assistant topic shows these notes and forgets one with 🗑.
+- Mail offers are quieter: the model sees the last 20 decided offers and the notes about the owner,
+  and does not repeat what was dismissed. Only what expires within 24 hours or needs a reply is
+  sent at once; the rest waits for the morning briefing, where advertised events get one line at
+  most. One-time codes are cut out of mail before the model reads it.
 - Secret redaction no longer freezes a worker on output with many private key headers: the
   pattern is linear, scans run outside the event loop, the size limit is checked first, and a
   key cut off before its end is hidden too. The server operations runner no longer hangs on

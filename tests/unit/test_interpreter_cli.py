@@ -159,7 +159,11 @@ def test_interpreter_runtime_composes_and_stops_cleanly(
     monitor_builder = Mock(return_value=Mock(process_one=AsyncMock(return_value=False)))
     monkeypatch.setattr(interpreter_cli, "build_monitor_worker", monitor_builder)
     assistant_builder = Mock(
-        return_value=Mock(process_one=AsyncMock(return_value=False), start_mail_watch=AsyncMock())
+        return_value=Mock(
+            process_one=AsyncMock(return_value=False),
+            start_mail_watch=AsyncMock(),
+            start_memory_review=AsyncMock(),
+        )
     )
     inbox_builder = Mock(return_value=Mock(process_one=AsyncMock(return_value=False)))
     monkeypatch.setattr(interpreter_cli, "build_assistant_worker", assistant_builder)
@@ -210,6 +214,7 @@ def test_interpreter_runtime_composes_and_stops_cleanly(
     assert assistant_builder.call_count == int(assistant_enabled)
     if assistant_enabled:
         assistant_builder.return_value.start_mail_watch.assert_awaited_once()
+        assistant_builder.return_value.start_memory_review.assert_awaited_once()
     assert inbox_builder.call_count == int(inbox_enabled)
 
 

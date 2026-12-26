@@ -108,7 +108,9 @@ async def test_context_includes_global_owner_memory(units: type[FakeUnits]) -> N
 
     worker = _worker()
     worker._factory = factory  # type: ignore[assignment]
-    worker._settings = SimpleNamespace(history_turns=0, chat_id=1, message_thread_id=2)  # type: ignore[assignment]
+    worker._settings = SimpleNamespace(
+        history_turns=0, chat_id=1, message_thread_id=2, timezone="Europe/Amsterdam"
+    )  # type: ignore[assignment]
     worker._projects_view = AsyncMock(return_value=[])  # type: ignore[method-assign]
     worker._pending_reminders = AsyncMock(return_value=[])  # type: ignore[method-assign]
     worker._pending_watches = AsyncMock(return_value=[])  # type: ignore[method-assign]
@@ -122,7 +124,7 @@ async def test_context_includes_global_owner_memory(units: type[FakeUnits]) -> N
         reply_to_message_id=None,
     )
 
-    context = await worker._context(entry, {})  # type: ignore[arg-type]
+    context = await worker._context(entry, {}, 1)  # type: ignore[arg-type]
 
     assert context["owner_memory"] == [{"id": str(kept.id), "text": "Живёт в Амстердаме"}]
 

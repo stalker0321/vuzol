@@ -449,6 +449,7 @@ def build_assistant_worker(
             else None
         ),
         send_photo=send_photo,
+        owner_user_id=next(iter(runtime.settings.allowed_user_ids), None),
         owner=owner,
     )
 
@@ -753,6 +754,7 @@ async def run() -> None:
                         owner,
                     )
                     await assistant.start_mail_watch()
+                    await assistant.start_memory_review()
                     loops.append(
                         asyncio.create_task(
                             _poll(

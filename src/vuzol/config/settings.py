@@ -832,6 +832,10 @@ class AssistantSettings(BaseModel):
     mail_quiet_hours: tuple[int, int] = (23, 8)
     # Owner 2026-11-25: the first check after the quiet hours is a morning briefing.
     briefing: bool = True
+    # Once a night the owner's own messages of the day are reviewed for durable facts, which
+    # go to the global memory with an undo button; memory_review_hour is local.
+    memory_review: bool = True
+    memory_review_hour: int = Field(default=4, ge=0, le=23)
     # An isolated Playwright browser (deploy/browser), reached over a unix socket the SSH tunnel
     # forwards, or a plain URL. Neither set: the assistant has no browser tool.
     browser_socket_path: Path | None = None

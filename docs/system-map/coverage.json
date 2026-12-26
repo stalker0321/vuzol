@@ -728,7 +728,7 @@
       "id": "dynamic-outbox:src/vuzol/assistant/ingress.py:ASSISTANT_DESTINATION",
       "sources": [],
       "producers": [
-        "src/vuzol/assistant/ingress.py:151"
+        "src/vuzol/assistant/ingress.py:262"
       ],
       "consumers": [],
       "scenario": "assistant"
@@ -738,7 +738,7 @@
       "sources": [],
       "producers": [],
       "consumers": [
-        "src/vuzol/assistant/service.py:262"
+        "src/vuzol/assistant/service.py:319"
       ],
       "scenario": "assistant"
     },
@@ -756,7 +756,7 @@
       "sources": [],
       "producers": [],
       "consumers": [
-        "src/vuzol/inbox/service.py:130"
+        "src/vuzol/inbox/service.py:131"
       ],
       "scenario": "inbox"
     },
@@ -890,7 +890,7 @@
     {
       "id": "mcp:create_project",
       "sources": [
-        "src/vuzol/mcp/server.py:393"
+        "src/vuzol/mcp/server.py:396"
       ],
       "producers": [],
       "consumers": [],
@@ -1124,7 +1124,7 @@
     {
       "id": "module:vuzol.cli.interpreter",
       "sources": [
-        "src/vuzol/cli/interpreter.py:783"
+        "src/vuzol/cli/interpreter.py:792"
       ],
       "producers": [],
       "consumers": [],
@@ -1187,7 +1187,7 @@
     {
       "id": "module:vuzol.cli.personal",
       "sources": [
-        "src/vuzol/cli/personal.py:146"
+        "src/vuzol/cli/personal.py:147"
       ],
       "producers": [],
       "consumers": [],
@@ -1397,7 +1397,7 @@
         "src/vuzol/discussion/chat_recovery.py:68",
         "src/vuzol/discussion/handoff.py:149",
         "src/vuzol/discussion/sequencer.py:807",
-        "src/vuzol/execution/artifact_production.py:331",
+        "src/vuzol/execution/artifact_production.py:335",
         "src/vuzol/execution/detached_runs.py:374",
         "src/vuzol/interpretation/service.py:1822",
         "src/vuzol/interpretation/service.py:1405",

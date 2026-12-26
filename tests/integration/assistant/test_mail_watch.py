@@ -1,10 +1,11 @@
 """Owner 2026-11-25: new mail is read every hour and the assistant offers what to do with it."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from tests.integration.assistant.test_assistant import (
     ASSISTANT,
@@ -16,15 +17,22 @@ from tests.integration.assistant.test_assistant import (
     press,
     reminders,
     sessions,
+    topic,
     worker_for,
 )
+from tests.integration.assistant.test_memory_review import remember
 from tests.integration.leadership.test_managed_goal_flow import OWNER, _factory
 from vuzol.assistant import service
 from vuzol.assistant.google import GoogleError
 from vuzol.assistant.mail import Briefing, MailOffers, Offer, quiet
-from vuzol.assistant.schemas import NewEvent, Reminder
+from vuzol.assistant.schemas import NewEvent, Reminder, Turn
 from vuzol.leadership.persistence import GoalDelegation, ManagedGoal
-from vuzol.storage.models import AssistantEntry, ProjectDiscussionSession, TransactionalOutbox
+from vuzol.storage.models import (
+    AssistantEntry,
+    InboxItem,
+    ProjectDiscussionSession,
+    TransactionalOutbox,
+)
 from vuzol.storage.types import DeliveryStatus
 
 pytestmark = [pytest.mark.postgresql, pytest.mark.anyio]
@@ -104,7 +112,13 @@ async def run_check(worker):
                 TransactionalOutbox.idempotency_key.like("assistant:mailcheck:%"),
                 TransactionalOutbox.status == DeliveryStatus.PENDING,
             )
-            .values(available_at=datetime.now(UTC) - timedelta(seconds=1))
+            .values(
+                available_at=datetime.now(UTC) - timedelta(seconds=1),
+                # Keys hold the minute; checks of one test run within the same one.
+                idempotency_key=func.concat(
+                    TransactionalOutbox.idempotency_key, ":", func.gen_random_uuid()
+                ),
+            )
         )
     assert await worker.process_one()
     await drain(worker)
@@ -302,3 +316,137 @@ async def test_a_quiet_morning_still_gets_its_briefing(postgres_dsn, monkeypatch
         await run_check(worker)
         (message,) = telegram.sent
         assert "День свободен." in message["html"] and message["buttons"] == []
+
+
+async def decided(factory, states):
+    """A mail post per state, the oldest first, with one offer each."""
+    async with factory.begin() as session:
+        for index, state in enumerate(states):
+            session.add(
+                AssistantEntry(
+                    chat_id=ASSISTANT.chat_id,
+                    message_thread_id=THREAD,
+                    role="assistant",
+                    body=f"📬 Из почты:\n• {index}",
+                    dispatches=[],
+                    created_at=datetime.now(UTC) - timedelta(days=9) + timedelta(minutes=index),
+                    offers=[
+                        {
+                            "kind": "event",
+                            "text": f"Афиша {index}",
+                            "label": "Афиша",
+                            "state": state,
+                        }
+                    ],
+                )
+            )
+
+
+async def test_the_mail_model_knows_past_decisions_and_the_owner(postgres_dsn):
+    async with _factory(postgres_dsn) as factory:
+        await decided(factory, ["done", "open", *["dismissed"] * 20])
+        await remember(factory, "Живёт в Амстердаме")
+        model = FakeModel(offers())
+        worker, _ = watcher(factory, model, Mailbox(), mail_quiet_hours=awake())
+        await worker.start_mail_watch()
+        await run_check(worker)
+        seen = model.calls[0]
+        assert seen["owner_memory"] == ["Живёт в Амстердаме"]
+        assert [o["text"] for o in seen["past_offers"]] == [f"Афиша {n}" for n in range(21, 1, -1)]
+        assert seen["past_offers"][0] == {
+            "kind": "event",
+            "label": "Афиша",
+            "text": "Афиша 21",
+            "outcome": "dismissed",
+        }
+
+
+async def test_what_can_wait_waits_for_the_briefing(postgres_dsn, monkeypatch):
+    urgent = PROMO_OFFER.model_copy(update={"expires_at": datetime.now(UTC) + timedelta(hours=5)})
+    monkeypatch.setattr(service, "_BRIEFING_LATEST_HOUR", 0)
+    async with _factory(postgres_dsn) as factory:
+        async with factory.begin() as session:
+            session.add(
+                InboxItem(
+                    owner_user_id=OWNER,
+                    chat_id=OWNER,
+                    kind="note",
+                    title="Купить лампу",
+                    todo_state="open",
+                )
+            )
+        model = FakeModel(
+            MailOffers(offers=[CONCERT_OFFER, urgent], promo_events=["Джаз в Paradiso 30.12"]),
+            offers(SPOTIFY_OFFER),
+            Briefing(text="День свободен.", promo="Джаз в Paradiso\n30.12", offers=[CONCERT_OFFER]),
+            offers(),
+        )
+        worker, telegram = watcher(
+            factory, model, Mailbox(), mail_quiet_hours=awake(), briefing=True
+        )
+        worker._owner_user_id = OWNER
+        await worker.start_mail_watch()
+        await run_check(worker)
+        (message,) = telegram.sent
+        assert "Промокод" in message["html"] and "Концерт" not in message["html"]
+        await run_check(worker)
+        assert len(telegram.sent) == 1
+
+        monkeypatch.setattr(service, "_BRIEFING_LATEST_HOUR", 24)
+        await run_check(worker)
+        seen = model.calls[2]
+        assert [t["title"] for t in seen["todos"]] == ["Купить лампу"]
+        assert seen["waiting_offers"] == [CONCERT_OFFER.text, SPOTIFY_OFFER.text]
+        assert seen["promo_events"] == ["Джаз в Paradiso 30.12"]
+        briefing = telegram.sent[1]
+        assert "🎟 Джаз в Paradiso 30.12" in briefing["html"]
+        # The concert was found twice and is shown once.
+        assert [row[0][0] for row in briefing["buttons"]] == [
+            "📅 Концерт 12.01",
+            "⏰ Spotify",
+            "🙅 Не надо",
+        ]
+        await run_check(worker)
+        following = (await checks(factory))[-1]
+        assert following.payload["waiting"] == [] and following.payload["promos"] == []
+
+
+async def test_a_one_time_code_reaches_neither_the_model_nor_the_topic(postgres_dsn):
+    class Codes(Mailbox):
+        async def mail(self, query, *, limit=6):
+            return [{"from": "GitHub", "subject": "Your sign-in code", "text": "Code: 493817"}]
+
+    leak = Offer(kind="notice", text="Код подтверждения GitHub: 493817", label="Код GitHub")
+    async with _factory(postgres_dsn) as factory:
+        model = FakeModel(
+            offers(leak), Turn(reply="?", mail=["код"]), Turn(reply="Код входа 493817")
+        )
+        worker, telegram = watcher(factory, model, Codes(), mail_quiet_hours=awake())
+        await worker.start_mail_watch()
+        await run_check(worker)
+        await admit(factory, topic(1, "какой код пришёл?"))
+        await drain(worker)
+        assert "493817" not in json.dumps(model.calls, ensure_ascii=False)
+        assert len(telegram.sent) == 2
+        assert not any("493817" in message["html"] for message in telegram.sent)
+        async with factory() as session:
+            entries = list(await session.scalars(select(AssistantEntry)))
+            jobs = list(await session.scalars(select(TransactionalOutbox.payload)))
+        stored = json.dumps([[e.body, e.offers] for e in entries] + jobs, ensure_ascii=False)
+        assert "493817" not in stored and "Код подтверждения GitHub" in stored
+
+
+async def test_a_long_briefing_is_cut_to_one_message(postgres_dsn, monkeypatch):
+    monkeypatch.setattr(service, "_BRIEFING_LATEST_HOUR", 24)
+    many = [Offer(kind="notice", text=f"{n} " + "я" * 880, label=str(n)) for n in range(6)]
+    async with _factory(postgres_dsn) as factory:
+        worker, telegram = watcher(
+            factory,
+            FakeModel(Briefing(text="Сводка", offers=many)),
+            Mailbox(),
+            mail_quiet_hours=awake(),
+            briefing=True,
+        )
+        await worker.start_mail_watch()
+        await run_check(worker)
+        assert len(telegram.sent[0]["html"]) < 4096

@@ -78,6 +78,7 @@ class InboxItem(IdentityMixin, TimestampMixin, Base):
         Index("ix_inbox_items_event_start", "event_start"),
         Index("ix_inbox_items_search", "search", postgresql_using="gin"),
         UniqueConstraint("batch_id", "ordinal", name="uq_inbox_item_batch"),
+        CheckConstraint("todo_state IN ('open', 'done', 'dropped')", name="todo_state"),
     )
 
     owner_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -98,6 +99,13 @@ class InboxItem(IdentityMixin, TimestampMixin, Base):
     evidence: Mapped[str] = mapped_column(Text, nullable=False, default="")
     answers: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
     removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # open | done | dropped; null for a record that is not a todo.
+    todo_state: Mapped[str | None] = mapped_column(String(10))
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    done_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    todo_important: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     search: Mapped[str] = mapped_column(
         TSVECTOR,
         Computed(

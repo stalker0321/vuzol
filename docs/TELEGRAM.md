@@ -176,7 +176,8 @@ Permanently pinned system topics, top → bottom:
 
 Additional workspace roles that are **not** part of the fixed pin stack:
 
-- `Ассистент` (`personal`): errands, dispatching tasks to projects, creating projects;
+- `Ассистент` (`personal`): errands, dispatching tasks to projects, creating projects, todos
+  (`/todo` or «покажи туду») and the notes about the owner (`/memory`);
 - `Мониторинг`: the optional monitor digest ([Monitor](MONITOR.md));
 - `Система` (`system`) for operational alerts and bounded orchestration traces;
 - one `<project>` (`project`) topic per provisioned project, with its lead.

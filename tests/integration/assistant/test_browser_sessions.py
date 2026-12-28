@@ -141,16 +141,8 @@ async def test_a_read_session_has_none_of_the_assistants_cookies(browser):
     server, client, site = browser
     context = await server.session.context()
     await context.add_cookies([{"name": "login", "value": "s3cret", "url": site.url()}])
-    # The assistant's profile resolves names itself, so its page is answered here.
-    seen = []
-
-    async def answer(route, request):
-        seen.append(await request.all_headers())
-        await route.fulfill(content_type="text/html", body="<h1>Mine</h1>")
-
-    await context.route("http://docs.example:*/**", answer)
     await client.act({"action": "open", "url": site.url("/mine")})
-    assert "login=s3cret" in seen[0]["cookie"]
+    assert site.reached("/mine") == [("GET", "docs.example", "/mine", True)]
 
     first = await opened(client)
     result = await go(client, first, site.url("/a"))
@@ -163,7 +155,40 @@ async def test_a_read_session_has_none_of_the_assistants_cookies(browser):
     await go(client, second, site.url("/b"))
     assert site.reached("/b") == [("GET", "docs.example", "/b", False)]
     # The assistant is still where it was.
-    assert "Mine" in (await client.act({"action": "state"}))["text"]
+    assert "Page /mine" in (await client.act({"action": "state"}))["text"]
+
+
+async def test_the_assistants_profile_never_follows_a_redirect_to_a_private_address(browser):
+    _server, client, site = browser
+    for path in ("/to-private", "/to-loopback"):
+        with pytest.raises(BrowserRefused, match="browser_403: url_rejected"):
+            await client.act({"action": "open", "url": site.url(path)})
+        assert site.reached(path)
+        assert (await client.act({"action": "state"}))["url"] == "about:blank"
+    await client.act({"action": "open", "url": site.url("/images")})
+    assert site.reached("/logo") and site.reached("/image-to-private")
+    assert not site.reached("/admin", "/image-admin")
+
+
+async def test_the_assistants_profile_still_posts_follows_public_redirects_and_stays_logged_in(
+    browser,
+):
+    server, client, site = browser
+    result = await client.act({"action": "open", "url": site.url("/to-evil")})
+    # Another public host is fine here: only isolated sessions have allowed_hosts.
+    assert result["url"] == site.url("/stolen", "evil.example")
+    page = take_page(await client.act({"action": "open", "url": site.url("/form")}))
+    live = await server.session.page()
+    await live.evaluate("document.cookie = 'login=1; max-age=3600'")
+    result = await client.confirm({"action": "click"}, page.target(1, None))
+    assert result["url"] == site.url("/sent")
+    assert site.reached("/form-post", "/sent") == [
+        ("POST", "docs.example", "/form-post", True),
+        ("GET", "docs.example", "/sent", True),
+    ]
+    await server.session.close()
+    await client.act({"action": "open", "url": site.url("/again")})
+    assert site.reached("/again") == [("GET", "docs.example", "/again", True)]
 
 
 async def test_a_read_session_sends_nothing_but_get_and_head(browser):

@@ -12,7 +12,7 @@ from vuzol.telegram.formatting import telegram_markdown_html
 
 def test_prompt_distinguishes_refinement_from_separate_work():
     prompt = _prompt(snapshot())
-    assert PROMPT_REVISION == "project-lead-prompt.v34"
+    assert PROMPT_REVISION == "project-lead-prompt.v35"
     assert "If the current request differs from the new message, first amend_goal" not in prompt
     assert "refining the SAME goal" in prompt
     assert "approved/proposed plan, task, result or waiting question" in prompt
@@ -33,6 +33,22 @@ def test_prompt_keeps_an_approved_plan_fixed_on_transient_failures():
     assert "Never revise_plan because of a transient error" in prompt
     assert "reviewer quota or provider failure" in prompt
     assert "owner changed the requirements" in prompt
+
+
+def test_prompt_asks_about_a_garbled_name_before_planning():
+    # Eval case a2: «пройдись скиллом, evolve и writing» was planned as if it were clear.
+    prompt = _prompt(snapshot())
+    assert "names a skill, tool or target that is garbled" in prompt
+    assert "ask_owner (or in reply) that names what was unclear" in prompt
+    assert "No request_plan or start_task until the owner has clarified it" in prompt
+
+
+def test_prompt_retries_an_empty_result_by_revising_the_plan():
+    # Eval case p1: «ну повторяй» after a review that found no files and no change.
+    prompt = _prompt(snapshot())
+    assert "(changes_required, no_change=true, missing deliverable files)" in prompt
+    assert "use revise_plan, not request_plan" in prompt
+    assert "names each missing file and required fix" in prompt
 
 
 @pytest.mark.parametrize("source", [None, str(uuid.uuid4())])

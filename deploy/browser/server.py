@@ -13,14 +13,13 @@ means that the action had begun, so its outcome is unknown.
 Page content is untrusted. Navigation is limited to public http(s) addresses: the host is
 resolved and every private, loopback, link-local, multicast, reserved or unspecified address
 is refused, before ``goto``, on every navigation request the page makes and on the address it
-ends at. Playwright does not show the hops of a redirect, so on the assistant's profile they are
-judged only by where they lead.
+ends at. Playwright does not show the hops of a redirect, so all connections, the assistant's
+too, go through a local proxy that connects only to the public address it has checked.
 
 ``POST /sessions`` opens an isolated session: a temporary context in a browser of its own, with
 none of the assistant's cookies, limited to ``allowed_hosts`` and closed by ``DELETE`` or when
-its time is up. There every redirect hop is checked before it is requested, and all connections
-go through a local proxy that connects to the address it checked. A ``read`` session also sends
-nothing but GET and HEAD and has no confirmed steps.
+its time is up. There every redirect hop is also checked against ``allowed_hosts`` before it is
+requested. A ``read`` session sends nothing but GET and HEAD and has no confirmed steps.
 
 Playwright is imported lazily, so this module can be imported (for tests) without it.
 """
@@ -70,6 +69,12 @@ MAX_SESSIONS = 2
 MAX_HOSTS = 5
 MAX_REDIRECTS = 10
 MAX_BLOCKED = 10
+CHROMIUM_ARGS = (
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    # WebRTC would otherwise send UDP past the proxy.
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+)
 # An isolated session lets the assistant's step finish first, but does not wait for ever.
 ASSISTANT_WAIT_SECONDS = 30.0
 PROXY_HEAD_BYTES = 64 * 1024
@@ -368,6 +373,7 @@ class BrowserSession:
         self._action_lock = asyncio.Lock()
         self._playwright: Playwright | None = None
         self._context: BrowserContext | None = None
+        self._proxy: PinnedProxy | None = None
         # Cleared while a step runs, so that isolated sessions can stand back.
         self.idle = asyncio.Event()
         self.idle.set()
@@ -401,20 +407,23 @@ class BrowserSession:
             from playwright.async_api import async_playwright
 
             playwright = await async_playwright().start()
+            proxy = PinnedProxy()
             try:
                 context = await playwright.chromium.launch_persistent_context(
                     os.environ.get(PROFILE_DIR_ENV, DEFAULT_PROFILE_DIR),
                     headless=True,
                     viewport={"width": 1280, "height": 800},
-                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                    proxy={"server": await proxy.start()},
+                    args=list(CHROMIUM_ARGS),
                 )
             except BaseException:
+                await proxy.close()
                 await playwright.stop()
                 raise
             context.set_default_timeout(self.timeout_ms)
             context.set_default_navigation_timeout(self.timeout_ms)
             await context.route("**/*", _guard_route)
-            self._playwright, self._context = playwright, context
+            self._playwright, self._context, self._proxy = playwright, context, proxy
             return context
 
     async def page(self) -> Page:
@@ -438,11 +447,13 @@ class BrowserSession:
 
     async def close(self) -> None:
         async with self._launch_lock:
-            context, playwright = self._context, self._playwright
-            self._context = self._playwright = None
+            context, playwright, proxy = self._context, self._playwright, self._proxy
+            self._context = self._playwright = self._proxy = None
         if context is not None:
             with contextlib.suppress(Exception):
                 await context.close()
+        if proxy is not None:
+            await proxy.close()
         if playwright is not None:
             with contextlib.suppress(Exception):
                 await playwright.stop()
@@ -588,7 +599,7 @@ async def _guard_route(route: Route, request: Request) -> None:
     await route.continue_()
 
 
-# --- Isolated sessions ----------------------------------------------------------------------
+# --- Pinned connections ---------------------------------------------------------------------
 
 
 class PinnedProxy:
@@ -683,6 +694,9 @@ async def _refuse(writer: asyncio.StreamWriter, status: bytes) -> None:
     with contextlib.suppress(OSError):
         writer.write(b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         await writer.drain()
+
+
+# --- Isolated sessions ----------------------------------------------------------------------
 
 
 class IsolatedSession(BrowserSession):
@@ -899,11 +913,9 @@ class IsolatedSessions:
             headless=True,
             proxy={"server": await self._proxy.start()},
             args=[
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
+                *CHROMIUM_ARGS,
                 # Requests of a shared worker reach no route handler.
                 "--disable-blink-features=SharedWorker",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             ],
         )
         return self._browser

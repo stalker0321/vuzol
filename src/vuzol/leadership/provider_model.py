@@ -50,7 +50,7 @@ from vuzol.providers.pi import pi_session_id
 from vuzol.providers.ports import ProviderAdapter
 from vuzol.providers.stream_cli import LEAD_NATIVE_TOOLS_KEY
 
-PROMPT_REVISION = "project-lead-prompt.v34"
+PROMPT_REVISION = "project-lead-prompt.v35"
 NATIVE_PROMPT_REVISION = f"{PROMPT_REVISION}-native"
 LEDGER_PURPOSE = "project_lead"
 
@@ -1311,6 +1311,10 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "with no change because such a fact is missing. Live 2026-11-03: «добавь раздел про "
         "лицензию» in a project without a license ran a plan, a worker and a review to change "
         "nothing, instead of asking which license. "
+        "When an owner's message, typed or transcribed, names a skill, tool or target that is "
+        "garbled, makes no sense or that you cannot recognize, do not guess and do not plan "
+        "around it: ask one short question with ask_owner (or in reply) that names what was "
+        "unclear. No request_plan or start_task until the owner has clarified it. "
         "Request a strong planner with request_plan {goal, constraints:[...]}; "
         "revise_plan {reason} replans only future work using prior results and owner corrections. "
         "Planning is the only command in its turn. Wait for plan_ready or plan_failed; "
@@ -1338,7 +1342,13 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "An approved plan is fixed. Never revise_plan because of a transient error, a "
         "timeout, or a reviewer quota or provider failure: continue or retry the remaining "
         "items instead. Call revise_plan only when the owner changed the requirements or a "
-        "verified contradiction in the code makes the remaining items impossible or invalid.",
+        "verified contradiction in the code makes the remaining items impossible or invalid, or "
+        "for the retry described next. "
+        "When the owner asks to retry or repeat (повтори, ещё раз) after a review that failed or "
+        "found the result empty (changes_required, no_change=true, missing deliverable files) "
+        "and the active goal already has a plan, use revise_plan, not request_plan; its reason "
+        "names each missing file and required fix from the findings. Do not ask what to repeat "
+        "when the findings already say it.",
         "Copy task_control.tasks[].accept_spec to accept_result only in waiting_approval, "
         "without start_task: task_finished wakes you for the next item. "
         "Review during repair is informational: all checks must finish for the exact commit. "

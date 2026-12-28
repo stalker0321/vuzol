@@ -4,6 +4,13 @@ This file records completed implementation changes, not plans or speculative ide
 
 ## 2026-12-28
 
+- The assistant's own browser profile connects through the same local proxy as the isolated sessions:
+  it reaches only the public address that was checked, so a public page can no longer redirect it to
+  a private, loopback or link-local one. Logins, cookies, forms and any public host work as before.
+  `vuzol-browser` must be rebuilt.
+- The lead asks one short question when a message names a skill, tool or target it cannot recognize,
+  and plans nothing until it is answered. Asked to retry after a failed or empty review, it revises
+  the existing plan and names the missing files and fixes (lead prompt v35).
 - Stored artifacts and the output of server operations are redacted by one list of secret formats
   (`vuzol.execution.secret_patterns`), copied into `vuzol-ops-runner.sh` by
   `python -m devtools.sync_secret_patterns`; a test compares the two. New in one or both: bearer

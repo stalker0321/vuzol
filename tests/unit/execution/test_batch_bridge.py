@@ -59,7 +59,7 @@ def test_render_policy_preserves_v1_shape_and_adds_optional_bridge() -> None:
                 "upstream_host": "opencode.ai",
                 "upstream_port": 443,
                 "upstream_path_prefix": "/inference/go/openai/v1",
-                "upstream_api_key": "upstream-key",
+                "upstream_api_key": "upstream-key",  # pragma: allowlist secret
                 "allowed_models": ["deepseek-v4.1-flash"],
                 "max_concurrency": 32,
                 "max_requests": 5000,
@@ -88,7 +88,7 @@ def test_connect_proxy_policy_loads_with_and_without_bridge(tmp_path: Path) -> N
                     "upstream_host": "opencode.ai",
                     "upstream_port": 443,
                     "upstream_path_prefix": "/inference/go/openai/v1",
-                    "upstream_api_key": "upstream-secret",
+                    "upstream_api_key": "upstream-secret",  # pragma: allowlist secret
                     "allowed_models": ["deepseek-v4.1-flash"],
                     "max_concurrency": 16,
                     "max_requests": 100,
@@ -209,7 +209,7 @@ def test_build_batch_bridge_spec_pi_and_openai_compatible(
     assert pi_spec.allowed_hosts == ("opencode.ai",)
     assert pi_spec.proxy_config["upstream_host"] == "opencode.ai"
     assert pi_spec.proxy_config["upstream_path_prefix"] == "/inference/go/openai/v1"
-    assert pi_spec.proxy_config["upstream_api_key"] == "sk-go-test"
+    assert pi_spec.proxy_config["upstream_api_key"] == "sk-go-test"  # pragma: allowlist secret
     assert pi_spec.proxy_config["upstream_headers"]["x-opencode-client"] == "vuzol"
     assert str(uuid.UUID(pi_spec.proxy_config["upstream_headers"]["x-opencode-session"]))
     assert pi_spec.sandbox_env["VUZOL_BATCH_BASE_URL"] == "http://vuzol-proxy:8888/v1"
@@ -222,7 +222,7 @@ def test_build_batch_bridge_spec_pi_and_openai_compatible(
     api_spec = build_batch_bridge_spec("inbox-flash-a", registries, resolver)
     assert api_spec.allowed_hosts == ("api.deepseek.com",)
     assert api_spec.proxy_config["upstream_path_prefix"] == "/v1"
-    assert api_spec.proxy_config["upstream_api_key"] == "sk-ds-test"
+    assert api_spec.proxy_config["upstream_api_key"] == "sk-ds-test"  # pragma: allowlist secret
     assert "upstream_headers" not in api_spec.proxy_config
 
     denied_resolver = ScopedSecretResolver(access_policy={}, secret_file_root=tmp_path)
@@ -252,7 +252,7 @@ async def test_connect_proxy_bridge_auth_model_limit_and_relay(tmp_path: Path) -
                     "upstream_host": "opencode.ai",
                     "upstream_port": 443,
                     "upstream_path_prefix": "/inference/go/openai/v1",
-                    "upstream_api_key": "real-upstream-key",
+                    "upstream_api_key": "real-upstream-key",  # pragma: allowlist secret
                     "allowed_models": ["deepseek-v4.1-flash"],
                     "max_concurrency": 4,
                     "max_requests": 2,
@@ -378,7 +378,7 @@ async def test_a_request_still_sending_its_body_already_counts(tmp_path: Path, e
         "upstream_host": "opencode.ai",
         "upstream_port": 443,
         "upstream_path_prefix": "/v1",
-        "upstream_api_key": "real-upstream-key",
+        "upstream_api_key": "real-upstream-key",  # pragma: allowlist secret
         "allowed_models": ["deepseek-v4.1-flash"],
         "max_concurrency": 4,
         "max_requests": 1,
@@ -471,7 +471,7 @@ async def test_proxy_sums_usage_and_stops_at_the_cap_without_a_way_out(
         "upstream_host": "opencode.ai",
         "upstream_port": 443,
         "upstream_path_prefix": "/v1",
-        "upstream_api_key": "real-upstream-key",
+        "upstream_api_key": "real-upstream-key",  # pragma: allowlist secret
         "allowed_models": ["m"],
         "max_concurrency": 4,
         "max_requests": 4,

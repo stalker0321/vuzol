@@ -127,6 +127,7 @@ def test_rejected_plan_names_the_defect_but_not_the_model_output():
         parse_plan_response({"plan": {"title": "Import", "items": [broken]}}, [])
     assert _failure_detail(unknown.value) == {"detail": "unknown plan dependency: gone"}
     with pytest.raises(ValueError) as malformed:
-        parse_plan_response({"plan": {"title": "Import", "items": [{"secret": "hunter2"}]}}, [])
+        broken = {"secret": "hunter2"}  # pragma: allowlist secret
+        parse_plan_response({"plan": {"title": "Import", "items": [broken]}}, [])
     detail = _failure_detail(malformed.value)["detail"]
     assert "plan.items.0.goal" in detail and "hunter2" not in detail

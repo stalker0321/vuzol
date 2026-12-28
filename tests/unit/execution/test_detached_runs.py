@@ -584,8 +584,11 @@ def bridged(docker: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, BridgeDo
     for module in ("detached_containers", "detached_bridge", "node"):
         monkeypatch.setattr(f"vuzol.execution.{module}._docker", fake)
     spec = BatchBridgeSpec(
-        proxy_config={"upstream_api_key": "sk-real", "token": "ephemeral"},
-        sandbox_env={"VUZOL_BATCH_API_KEY": "ephemeral"},
+        proxy_config={
+            "upstream_api_key": "sk-real",  # pragma: allowlist secret
+            "token": "ephemeral",
+        },
+        sandbox_env={"VUZOL_BATCH_API_KEY": "ephemeral"},  # pragma: allowlist secret
         allowed_hosts=("opencode.ai",),
     )
     monkeypatch.setattr(DetachedBridge, "_spec", lambda _self, _run: spec)

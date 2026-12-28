@@ -172,6 +172,7 @@ restore, put a package under the staging root and run, as root with the backup e
 expired artifacts and the encrypted invocation traces in `/srv/vuzol/runtime-journal` (older than
 30 days, then the oldest above 400 MB; never those under 48 hours old or of a live process; there is
 no other copy of them), and moves files with no artifact row into `/srv/vuzol/artifacts/.quarantine`
-(never emptied automatically). Run `vuzol-retention --json` without `--apply` to see what it would
-do.
+(deleted 60 days after the move). It also deletes outbox rows delivered over 90 days ago, except
+those that unfinished goals, active discussions and lists redrawn in place still look up. Run
+`vuzol-retention --json` without `--apply` to see what it would do.
 

@@ -224,6 +224,11 @@ class RetentionDefaults(BaseModel):
     # Encrypted invocation traces: by age, then the oldest first above the size.
     runtime_journal_days: int = Field(default=30, ge=3)
     runtime_journal_max_bytes: int = Field(default=400 * 1024 * 1024, ge=0)
+    # Files set aside in artifacts/.quarantine, counted from the day they were moved there.
+    quarantine_days: int = Field(default=60, ge=1)
+    # Delivered outbox rows, deleted in short transactions of this many rows.
+    delivered_outbox_days: int = Field(default=90, ge=30)
+    delivered_outbox_batch_size: int = Field(default=1_000, ge=1, le=10_000)
     sweep_batch_size: int = Field(default=50, ge=1, le=1_000)
     sweep_lock_timeout_seconds: float = Field(default=5.0, ge=0.1, le=120.0)
 

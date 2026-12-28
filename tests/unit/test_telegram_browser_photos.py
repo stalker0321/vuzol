@@ -30,7 +30,7 @@ def test_caption_names_the_page_and_marks_it_unverified():
 
 
 def test_caption_stays_short_single_line_and_without_secrets():
-    secret = "sk-" + "a1" * 15
+    secret = "sk-" + "a1" * 15  # pragma: allowlist secret
     caption = photo_caption(
         {"title": "Up\u202e\ndown " + "x" * 400, "url": f"https://e.com/?q={secret}&{'y' * 900}"},
         1,

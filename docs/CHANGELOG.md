@@ -4,6 +4,14 @@ This file records completed implementation changes, not plans or speculative ide
 
 ## 2026-12-28
 
+- `vuzol-outbox-replay --list-ambiguous` shows outbox rows whose delivery outcome is unknown, and
+  `--resolve-ambiguous UUID --as delivered|dead_letter --apply` settles one under a row lock, with an
+  `ops.outbox.ambiguous_resolved` event naming the operator. `dead_letter` makes the row eligible for
+  the usual replay. Any other state is refused. No migration.
+- Retention deletes delivered outbox rows after 90 days, in batches of 1,000 and at most 20 batches a
+  night. Rows still looked up stay: those of unfinished goals and active discussions, applied dreams,
+  todo and memory lists, lead questions. Files in `artifacts/.quarantine` go 60 days after they were
+  moved there.
 - The screenshots of a finished `browser_read` job (up to 3) arrive in the project topic as silent
   photos, captioned with the page's title and address and marked as an unverified read-only
   snapshot. The outbox names only the job and the picture; the image is read from `lead_jobs` when

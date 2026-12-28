@@ -139,8 +139,21 @@ vuzol-outbox-replay --destination telegram_ingress:main --item-id UUID --apply -
 
 The first command is read-only; `--apply` requeues with a fresh retry budget. Oversized/rejected
 bodies cannot be recovered by replay: request a new valid message. Raw authorized updates are
-private outbox content; do not expose them in logs or dashboards. This change does not add an
-automatic retention/erasure policy for those bodies.
+private outbox content; do not expose them in logs or dashboards. Delivered jobs are deleted with
+the other delivered outbox rows after 90 days (`retention.delivered_outbox_days`).
+
+A send whose outcome is unknown stays `ambiguous` and is never repeated by itself. Look in the
+chat, then settle the row:
+
+```bash
+vuzol-outbox-replay --list-ambiguous
+vuzol-outbox-replay --resolve-ambiguous UUID --as delivered --apply    # it arrived
+vuzol-outbox-replay --resolve-ambiguous UUID --as dead_letter --apply  # it did not; then replay it
+```
+
+Without `--apply` the row is only checked. `delivered` sends nothing: later parts of a long message
+are not admitted.
+
 No new broker, migration, bot token, or project-lead flag is needed. The consumer starts/stops
 with `vuzol-telegram`; outgoing delivery does not claim its destination.
 

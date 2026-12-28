@@ -177,7 +177,7 @@ async def test_call_and_byte_limits_hold_for_the_whole_session(root, row, monkey
     "error,expected",
     [
         (LeadModelUnavailable("lead_model_unavailable"), "read_authority_unavailable"),
-        (RuntimeError("postgresql://user:hunter2@db"), "tool_failed"),
+        (RuntimeError("postgresql://user:hunter2@db"), "tool_failed"),  # pragma: allowlist secret
     ],
 )
 async def test_failures_do_not_leak_details(root, row, monkeypatch, error, expected):

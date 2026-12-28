@@ -392,7 +392,7 @@ async def _seed_other_project(session, goal):
             entity_id=entity_id,
             event_type=f"other.{kind}",
             actor_type="system",
-            payload={"api_key": "do-not-show"},
+            payload={"api_key": "do-not-show"},  # pragma: allowlist secret
         )
         for kind, entity_id in entities.items()
     )

@@ -7,7 +7,8 @@ Two-phase external cleanup (never claimed atomic with PostgreSQL):
 3. Re-lock, re-validate, and finalize DB state; incomplete intents reconcile on the
    next run from durable intent markers + filesystem observation.
 
-Invocation traces (``runtime-journal``) have no database rows, so they are just unlinked.
+Invocation traces (``runtime-journal``) and files already in quarantine have no database rows,
+so they are just unlinked. Delivered outbox rows have no files, so they are just deleted.
 
 Dry-run is strictly read-only: no root creation, no row field writes, no events,
 and no filesystem side effects.
@@ -19,6 +20,7 @@ import asyncio
 import contextlib
 import os
 import shutil
+import stat
 import time
 import uuid
 from collections.abc import Collection, Mapping
@@ -28,28 +30,34 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import ColumnElement, and_, delete, func, not_, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm.attributes import flag_modified
 
 from vuzol.config.settings import RetentionDefaults
 from vuzol.execution.git import GitError, LocalGit
 from vuzol.execution.paths import PathViolation, contained, trusted_root
+from vuzol.leadership.persistence import ManagedGoal
 from vuzol.storage.models import (
     Approval,
     Artifact,
+    ConversationTurn,
     Event,
     MemoryUnit,
+    ProjectDiscussionSession,
     Run,
     Step,
     SupervisedProcess,
     Task,
+    TransactionalOutbox,
     ValidationResult,
     Worktree,
 )
 from vuzol.storage.types import (
     ApprovalStatus,
     ArtifactStorageState,
+    DeliveryStatus,
+    DiscussionSessionStatus,
     ProcessStatus,
     RunStatus,
     StepStatus,
@@ -115,6 +123,14 @@ DELIVERED_WORKTREE_STATES = frozenset(
 # A trace this fresh may still be read or written, whatever its size or the process table says.
 JOURNAL_PROTECTED_AGE = timedelta(hours=48)
 JOURNAL_SUFFIX = ".vtrace"
+# A sweep stops after this many batches of outbox rows; the next night takes the rest.
+OUTBOX_MAX_BATCHES = 20
+FINISHED_GOAL_LIFECYCLES = ("completed", "cancelled")
+# Messages redrawn in place under a revision counted from their earlier rows (todos "td:",
+# memory "lm:"), and lead questions ("lq:"), whose row holds the text of the answer buttons.
+KEPT_PROJECTION_ROLES = ("td:", "lm:", "lq:")
+# The last applied dream tells whether the notebook changed since.
+KEPT_OUTBOX_DESTINATIONS = ("project_dream",)
 INTENT_CLEANUP_REASONS = frozenset({WORKTREE_INTENT, WORKTREE_EXTERNAL_DONE})
 
 
@@ -281,6 +297,97 @@ def sweep_journal_files(
     return files, freed, failed
 
 
+def _quarantined_files(directory: Path, device: int) -> list[tuple[Path, os.stat_result]]:
+    """Files and links below ``directory``; links are not followed, nor other mounts entered."""
+
+    found: list[tuple[Path, os.stat_result]] = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            path, info = Path(entry.path), entry.stat(follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                found.append((path, info))
+            elif info.st_dev == device:
+                found.extend(_quarantined_files(path, device))
+    return found
+
+
+def sweep_quarantine_files(
+    root: Path, *, max_age: timedelta, now: datetime, apply: bool
+) -> tuple[int, int, int]:
+    """Return ``(deleted files, their bytes, failures)``; without ``apply`` only count.
+
+    Moving a file keeps its own time, so its age is that of the newer of the file and the
+    ``<token>`` directory created for the move. A directory left empty goes with its files.
+    """
+
+    root = trusted_root(root)
+    device = root.lstat().st_dev
+    expired = (now - max_age).timestamp()
+    files = freed = failed = 0
+    with os.scandir(root) as entries:
+        tops = [(Path(entry.path), entry.stat(follow_symlinks=False)) for entry in entries]
+    for top, top_info in tops:
+        if top_info.st_mtime >= expired:
+            continue
+        is_directory = stat.S_ISDIR(top_info.st_mode)
+        if is_directory and top_info.st_dev != device:
+            continue
+        try:
+            found = _quarantined_files(top, device) if is_directory else [(top, top_info)]
+        except OSError:
+            failed += 1
+            continue
+        for path, info in found:
+            if info.st_mtime >= expired:
+                continue
+            if apply:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    failed += 1
+                    continue
+            files += 1
+            freed += info.st_size
+        if apply and is_directory:
+            with contextlib.suppress(OSError):  # Still holds a newer file.
+                top.rmdir()
+    return files, freed, failed
+
+
+def _expired_outbox(days: int) -> ColumnElement[bool]:
+    """Delivered rows past their age that nothing reads any more.
+
+    Some consumers look an old delivered row up again: the lead reads the messages and
+    attention items of its unfinished goal, a discussion shows only replies whose row says
+    delivered and takes attached documents from the row of the message.
+    """
+
+    active_turn = (
+        select(ConversationTurn.id)
+        .join(ProjectDiscussionSession, ProjectDiscussionSession.id == ConversationTurn.session_id)
+        .where(ProjectDiscussionSession.status == DiscussionSessionStatus.ACTIVE)
+        .correlate(TransactionalOutbox)
+    )
+    role = func.coalesce(TransactionalOutbox.payload["projection_role"].astext, "")
+    return and_(
+        TransactionalOutbox.status == DeliveryStatus.DELIVERED,
+        TransactionalOutbox.delivered_at < func.now() - timedelta(days=days),
+        TransactionalOutbox.destination.not_in(KEPT_OUTBOX_DESTINATIONS),
+        *(not_(role.startswith(prefix)) for prefix in KEPT_PROJECTION_ROLES),
+        ~select(ManagedGoal.id)
+        .where(
+            ManagedGoal.id == TransactionalOutbox.linked_entity_id,
+            ManagedGoal.lifecycle.not_in(FINISHED_GOAL_LIFECYCLES),
+        )
+        .correlate(TransactionalOutbox)
+        .exists(),
+        ~active_turn.where(ConversationTurn.id == TransactionalOutbox.linked_entity_id).exists(),
+        ~active_turn.where(
+            ConversationTurn.intake_message_id == TransactionalOutbox.linked_entity_id
+        ).exists(),
+    )
+
+
 class RetentionSweeper:
     """Single-instance retention sweeper with crash-recoverable external phases."""
 
@@ -383,7 +490,9 @@ class RetentionSweeper:
                 actions.extend(await self._sweep_artifacts(mode=mode))
                 actions.extend(await self._reconcile_orphan_artifacts(mode=mode))
                 actions.extend(await self._reconcile_quarantine_intents(mode=mode))
+                actions.extend(await self._sweep_quarantine(mode=mode))
                 actions.extend(await self._sweep_runtime_journal(mode=mode))
+                actions.extend(await self._sweep_delivered_outbox(mode=mode))
                 if mode is RetentionSweepMode.APPLY:
                     await self._record_summary(actions, mode=mode, started_at=started)
                 finished = datetime.now(UTC)
@@ -1868,6 +1977,98 @@ class RetentionSweeper:
                     )
                 )
         return actions
+
+    async def _sweep_quarantine(self, *, mode: RetentionSweepMode) -> list[RetentionAction]:
+        """Delete files that have been in quarantine long enough; one action sums them up."""
+
+        if self._quarantine_root is None:
+            return []
+        apply = mode is RetentionSweepMode.APPLY
+        try:
+            files, size, failed = await asyncio.to_thread(
+                sweep_quarantine_files,
+                self._quarantine_root,
+                max_age=timedelta(days=self._retention.quarantine_days),
+                now=datetime.now(UTC),
+                apply=apply,
+            )
+        except (PathViolation, OSError) as error:
+            return [
+                RetentionAction(
+                    "quarantine",
+                    "root",
+                    RetentionOutcome.FAILED,
+                    "quarantine_root_unavailable",
+                    {"error": type(error).__name__},
+                )
+            ]
+        actions = []
+        if files:
+            actions.append(
+                RetentionAction(
+                    "quarantine",
+                    "files",
+                    RetentionOutcome.CLEANED if apply else RetentionOutcome.WOULD_CLEAN,
+                    "retention_expired",
+                    {"files": files, "bytes": size},
+                )
+            )
+        if failed:
+            actions.append(
+                RetentionAction(
+                    "quarantine",
+                    "files",
+                    RetentionOutcome.FAILED,
+                    "unlink_failed",
+                    {"files": failed},
+                )
+            )
+        return actions
+
+    # --- delivered outbox ----------------------------------------------------------
+
+    async def _sweep_delivered_outbox(self, *, mode: RetentionSweepMode) -> list[RetentionAction]:
+        """Delete old delivered rows, each batch in a transaction of its own."""
+
+        expired = _expired_outbox(self._retention.delivered_outbox_days)
+        rows = 0
+        if mode is RetentionSweepMode.DRY_RUN:
+            async with self._factory() as session:
+                count = select(func.count()).select_from(TransactionalOutbox).where(expired)
+                rows = await session.scalar(count) or 0
+        else:
+            batch_size = self._retention.delivered_outbox_batch_size
+            for _ in range(OUTBOX_MAX_BATCHES):
+                async with self._factory.begin() as session:
+                    ids = (
+                        await session.scalars(
+                            select(TransactionalOutbox.id)
+                            .where(expired)
+                            .order_by(TransactionalOutbox.delivered_at, TransactionalOutbox.id)
+                            .limit(batch_size)
+                            .with_for_update(skip_locked=True)
+                        )
+                    ).all()
+                    if ids:
+                        await session.execute(
+                            delete(TransactionalOutbox).where(TransactionalOutbox.id.in_(ids))
+                        )
+                rows += len(ids)
+                if len(ids) < batch_size:
+                    break
+        if not rows:
+            return []
+        return [
+            RetentionAction(
+                "outbox",
+                "delivered",
+                RetentionOutcome.CLEANED
+                if mode is RetentionSweepMode.APPLY
+                else RetentionOutcome.WOULD_CLEAN,
+                "retention_expired",
+                {"rows": rows},
+            )
+        ]
 
     # --- runtime journal -----------------------------------------------------------
 

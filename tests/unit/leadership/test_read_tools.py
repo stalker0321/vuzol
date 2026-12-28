@@ -478,9 +478,15 @@ def test_system_diagnostics_project_id_is_bounded():
 @pytest.mark.anyio
 async def test_system_diagnostics_events_redact_and_truncate(monkeypatch):
     payload = {
-        "secret": "s3cr3t-a",
+        "secret": "s3cr3t-a",  # pragma: allowlist secret
         "Token": "s3cr3t-b",
-        "nested": [{"api_key": "s3cr3t-c", "Authorization": "s3cr3t-d", "ok": "z" * 500}],
+        "nested": [
+            {
+                "api_key": "s3cr3t-c",  # pragma: allowlist secret
+                "Authorization": "s3cr3t-d",
+                "ok": "z" * 500,
+            }
+        ],
         "db_password": {"value": "s3cr3t-e"},
         "credentials": ["s3cr3t-f"],
         "count": 3,

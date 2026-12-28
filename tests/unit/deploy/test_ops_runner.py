@@ -502,8 +502,11 @@ def test_keys_and_tokens_never_leave_the_runner(host: Host) -> None:
         f"interface: wg0\n  public key: {public}\n  private key: {private}\n\n"
         f"peer: {public}\n  preshared key: {shared}\n  PrivateKey = {private}\n"
         f"  allowed ips: 10.8.0.2/32\n{stray}\npassword=hunter2hunter2\n"
-        f"ghp_{'a' * 36}\nhttps://user:hunter2hunter2@host/\n123456789:{'b' * 35}\n"
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nMIIEsecretbody\n-----END OPENSSH PRIVATE KEY-----\n"
+        f"ghp_{'a' * 36}\n"
+        "https://user:hunter2hunter2@host/\n"  # pragma: allowlist secret
+        f"123456789:{'b' * 35}\n"
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n"  # pragma: allowlist secret
+        "MIIEsecretbody\n-----END OPENSSH PRIVATE KEY-----\n"
     )
     host.request("remote_wireguard_status", {"node": "vps-ua"})
     host.run()

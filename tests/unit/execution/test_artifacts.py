@@ -143,7 +143,7 @@ def test_key_padded_past_16kb_is_still_redacted_and_rejected(tmp_path: Path) -> 
     for payload in (padded_with_end, padded_no_end):
         redacted, revision = store.redact(payload)
         assert revision is not None
-        assert b"BEGIN PRIVATE KEY" not in redacted
+        assert b"BEGIN PRIVATE KEY" not in redacted  # pragma: allowlist secret
         assert redacted.startswith(b"[REDACTED]")
         with pytest.raises(ArtifactSecretError):
             store.reject_secrets(payload)

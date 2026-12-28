@@ -48,7 +48,7 @@ def test_unknown_profile_is_refused(name: str) -> None:
         ("https://huggingface.co.evil.example/a", False),
         ("https://evil.huggingface.co/a", False),
         ("https://huggingface.co@evil.example/a", False),
-        ("https://user:pw@huggingface.co/a", False),
+        ("https://user:pw@huggingface.co/a", False),  # pragma: allowlist secret
         ("https://pypi.org/simple", False),
         ("https://169.254.169.254/latest", False),
         ("https://huggingface.co:bad/", False),

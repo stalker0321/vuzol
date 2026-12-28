@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Protocol
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
@@ -61,6 +62,7 @@ from vuzol.storage.types import (
     TaskStatus,
     WorkPackageStatus,
 )
+from vuzol.telegram.browser_photos import BROWSER_PHOTO_ROLE, load_browser_photo
 from vuzol.telegram.formatting import (
     telegram_answer_rich_html,
     telegram_markdown_parts,
@@ -114,6 +116,7 @@ TELEGRAM_DESTINATIONS = frozenset({"telegram", WORK_PACKAGE_PROJECTION_DESTINATI
 
 class DeliveryAction(StrEnum):
     SEND_DOCUMENT = "send_document"
+    SEND_PHOTO = "send_photo"
     SEND_STATUS = "send_status"
     EDIT_STATUS = "edit_status"
     EDIT_MESSAGE = "edit_message"
@@ -157,6 +160,7 @@ class PreparedDelivery:
     rich_html: str | None = None
     document_content: bytes = field(default=b"", repr=False)
     document_filename: str = ""
+    photo: bytes = field(default=b"", repr=False)
     disable_notification: bool = False
     detached_run_id: uuid.UUID | None = None
 
@@ -338,6 +342,8 @@ async def _prepare_delivery(
         raise PermanentDeliveryError("unsupported_telegram_operation")
     if role == "task_result_archive":
         return await _prepare_task_result_archive(session, item, artifacts)
+    if role == BROWSER_PHOTO_ROLE:
+        return await _prepare_browser_photo(session, item)
     if item.operation_type == "delete_message" and role == "user_command_delete":
         return _prepare_command_delete(item)
     if role == HELP_CARD_ROLE:
@@ -455,6 +461,30 @@ async def _prepare_task_result_archive(
         html="Сделано: подготовлен кандидат сайта после независимых проверок и ревью.",
         document_content=content,
         document_filename=f"candidate-{task.public_task_number or task.id}.zip",
+    )
+
+
+async def _prepare_browser_photo(
+    session: AsyncSession, item: TransactionalOutbox
+) -> PreparedDelivery:
+    try:
+        photo, caption = await load_browser_photo(session, item)
+        return PreparedDelivery(
+            DeliveryAction.SEND_PHOTO,
+            chat_id=int(item.payload["chat_id"]),
+            thread_id=int(item.payload["message_thread_id"]),
+            html=caption,
+            message_role=BROWSER_PHOTO_ROLE,
+            photo=photo,
+        )
+    except (KeyError, TypeError, ValueError):
+        raise PermanentDeliveryError("browser_photo_invalid") from None
+
+
+def _never_sent(error: NetworkError) -> bool:
+    """No connection was made, so Telegram cannot have accepted anything."""
+    return isinstance(
+        error.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
     )
 
 
@@ -1837,7 +1867,10 @@ class TelegramDeliveryService:
                 # an unknown send, so it must not become LostTelegramResponse.
                 raise
             except (TimedOut, NetworkError) as error:
+                if prepared.action == DeliveryAction.SEND_PHOTO and _never_sent(error):
+                    raise
                 if prepared.action in {
+                    DeliveryAction.SEND_PHOTO,
                     DeliveryAction.SEND_DOCUMENT,
                     DeliveryAction.SEND_STATUS,
                     DeliveryAction.SEND_CLARIFICATION,
@@ -1912,6 +1945,14 @@ class TelegramDeliveryService:
             if type(message_id) is not int or message_id <= 0:
                 raise LostTelegramResponse("document send returned no confirmed message ID")
             return message_id
+        if prepared.action == DeliveryAction.SEND_PHOTO:
+            return await self._client.send_photo(
+                chat_id=prepared.chat_id,
+                thread_id=prepared.thread_id,
+                photo=prepared.photo,
+                caption=prepared.html,
+                disable_notification=prepared.disable_notification,
+            )
         if prepared.action in {
             DeliveryAction.SEND_STATUS,
             DeliveryAction.SEND_CLARIFICATION,

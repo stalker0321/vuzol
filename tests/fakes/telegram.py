@@ -11,6 +11,10 @@ class FakeTelegramClient:
     documents: list[tuple[int, int | None, bytes, str, str]] = field(
         default_factory=list, init=False, repr=False
     )
+    photos: list[tuple[int, int | None, bytes, str]] = field(
+        default_factory=list, init=False, repr=False
+    )
+    photos_silent: list[bool] = field(default_factory=list, init=False)
     sent: list[tuple[int, int | None, str]] = field(default_factory=list, init=False)
     edited: list[tuple[int, int, str]] = field(default_factory=list, init=False)
     deleted: list[tuple[int, int]] = field(default_factory=list, init=False)
@@ -32,6 +36,23 @@ class FakeTelegramClient:
         if self.fail:
             raise self.fail
         self.documents.append((chat_id, thread_id, content, filename, caption))
+        message_id = self.next_message_id
+        self.next_message_id += 1
+        return message_id
+
+    async def send_photo(
+        self,
+        *,
+        chat_id: int,
+        thread_id: int | None,
+        photo: bytes,
+        caption: str,
+        disable_notification: bool = False,
+    ) -> int:
+        if self.fail:
+            raise self.fail
+        self.photos.append((chat_id, thread_id, photo, caption))
+        self.photos_silent.append(disable_notification)
         message_id = self.next_message_id
         self.next_message_id += 1
         return message_id

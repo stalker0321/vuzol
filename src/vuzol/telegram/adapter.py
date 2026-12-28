@@ -243,6 +243,28 @@ class PythonTelegramClient:
             raise LostTelegramResponse("document send returned no confirmed message ID")
         return message.message_id
 
+    async def send_photo(
+        self,
+        *,
+        chat_id: int,
+        thread_id: int | None,
+        photo: bytes,
+        caption: str,
+        disable_notification: bool = False,
+    ) -> int:
+        message = await self._bot.send_photo(
+            chat_id=chat_id,
+            message_thread_id=thread_id,
+            photo=BytesIO(photo),
+            filename="screenshot.jpg",
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+            disable_notification=disable_notification,
+        )
+        if type(message.message_id) is not int or message.message_id <= 0:
+            raise LostTelegramResponse("photo send returned no confirmed message ID")
+        return message.message_id
+
     async def send_rich_message(
         self,
         *,

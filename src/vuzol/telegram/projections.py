@@ -2176,6 +2176,16 @@ class TelegramClient(Protocol):
         self, *, chat_id: int, thread_id: int | None, content: bytes, filename: str, caption: str
     ) -> int: ...
 
+    async def send_photo(
+        self,
+        *,
+        chat_id: int,
+        thread_id: int | None,
+        photo: bytes,
+        caption: str,
+        disable_notification: bool = False,
+    ) -> int: ...
+
     async def send_rich_message(
         self,
         *,

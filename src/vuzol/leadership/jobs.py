@@ -18,6 +18,7 @@ from vuzol.config.settings import HardLimits
 from vuzol.discussion.domain import DomainError
 from vuzol.leadership.persistence import LIVE_GOAL_LIFECYCLES, LeadJob, ManagedGoal
 from vuzol.leadership.wakeups import enqueue_goal_wakeup
+from vuzol.telegram.browser_photos import enqueue_browser_photos
 
 RESULT_BYTES = 16 * 1024
 _TRUNCATION = "\n[truncated]"
@@ -308,6 +309,13 @@ async def complete_job(
     job.usage = dict(usage or {})
     if screenshots:
         job.screenshots = screenshots[:BROWSER_READ_SCREENSHOTS]
+        if job.state == "succeeded":
+            await enqueue_browser_photos(
+                session,
+                job,
+                discussion_session_id=goal.discussion_session_id,
+                count=len(job.screenshots),
+            )
     await _finished_wakeup(session, job)
     return True
 

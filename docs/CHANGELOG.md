@@ -4,6 +4,11 @@ This file records completed implementation changes, not plans or speculative ide
 
 ## 2026-12-28
 
+- The screenshots of a finished `browser_read` job (up to 3) arrive in the project topic as silent
+  photos, captioned with the page's title and address and marked as an unverified read-only
+  snapshot. The outbox names only the job and the picture; the image is read from `lead_jobs` when
+  it is sent. A photo is retried on a rate limit or when no connection was made, never after a send
+  whose outcome is unknown. The lead still sees only what was captured. No migration.
 - The assistant's own browser profile connects through the same local proxy as the isolated sessions:
   it reaches only the public address that was checked, so a public page can no longer redirect it to
   a private, loopback or link-local one. Logins, cookies, forms and any public host work as before.

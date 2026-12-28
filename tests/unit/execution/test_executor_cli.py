@@ -1020,8 +1020,9 @@ def test_node_model_calls_require_controlled_egress(monkeypatch, missing):
 
 @pytest.mark.parametrize("kind", ["model_calls", "providers"])
 @pytest.mark.parametrize("proxy_enabled", [False, True])
+@pytest.mark.parametrize("volume_helper", [None, "volume-helper"])
 def test_remote_lanes_admit_only_enabled_supported_pi_cli_profiles(
-    tmp_path, monkeypatch, kind, proxy_enabled
+    tmp_path, monkeypatch, kind, proxy_enabled, volume_helper
 ):
     import socket
 
@@ -1044,6 +1045,7 @@ def test_remote_lanes_admit_only_enabled_supported_pi_cli_profiles(
     settings.execution.nodes = (disabled, node)
     settings.execution.model_call_sandbox_profile = "helper" if proxy_enabled else None
     settings.execution.proxy_image = "proxy-image" if proxy_enabled else None
+    settings.execution.volume_helper_image = volume_helper
     settings.execution.rootless_docker_socket = tmp_path / "local.sock"
     settings.execution.worker_mcp_servers = {"docs": "https://docs.test"}
     registries.sandboxes.get.return_value.image = "helper-image"
@@ -1123,6 +1125,9 @@ def test_remote_lanes_admit_only_enabled_supported_pi_cli_profiles(
         assert transport.call_args.args[-1] is (proxy.return_value if proxy_enabled else None)
         ready = worker.call_args.kwargs["ready"]
     assert actual_node is node
+    assert runtime.call_args.kwargs["volume_helper_image"] == volume_helper
+    if proxy.called:
+        assert proxy.call_args.kwargs["helper_image"] == (volume_helper or "helper-image")
     assert [call.args[0].id for call in adapter.call_args_list] == ["pi-b", "pi-a"]
     assert set(registry.call_args.kwargs["adapters"]) == {"pi-a", "pi-b"}
     assert runtime.call_args.args[:3] == ("remote", path, settings.execution.rootless_docker_socket)

@@ -381,7 +381,11 @@ class DetachedContainers:
         return node
 
     def _volumes(self, run: DetachedRun) -> NodeVolumes:
-        return NodeVolumes(self._local, self._node(run).socket)
+        return NodeVolumes(
+            self._local,
+            self._node(run).socket,
+            helper_image=self._settings.execution.volume_helper_image,
+        )
 
     def _image(self, run: DetachedRun) -> str:
         project = self._registries.projects.get(run.project_id)

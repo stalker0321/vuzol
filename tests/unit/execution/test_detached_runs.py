@@ -416,6 +416,7 @@ def docker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any, FakeDo
             sandbox_seccomp_profile=SECCOMP,
             sandbox_seccomp_profile_sha256="0" * 64,
             proxy_image=None,
+            volume_helper_image=None,
         ),
     )
     registries = SimpleNamespace(

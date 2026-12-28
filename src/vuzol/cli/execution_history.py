@@ -3,11 +3,10 @@
 import argparse
 import base64
 import json
-import re
 from pathlib import Path
 
-from vuzol.execution.artifacts import BUILTIN_SECRET_PATTERNS
 from vuzol.execution.journal import ExecutionJournal
+from vuzol.execution.secret_patterns import redact_text
 
 
 def main() -> None:
@@ -35,8 +34,7 @@ def main() -> None:
         if not content:
             content = json.dumps([record.get("data") for record in selected], ensure_ascii=False)
         if not args.raw_private:
-            for pattern in BUILTIN_SECRET_PATTERNS:
-                content = re.sub(pattern, "[REDACTED]", content)
+            content = redact_text(content)
         print(json.dumps({"channel": channel, "content": content}, ensure_ascii=False))
 
 

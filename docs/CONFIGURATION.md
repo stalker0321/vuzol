@@ -58,7 +58,7 @@ process must agree on `project_lead.enabled`.
 | `inbox` | interpreter | `enabled`, `profile_id`, `fallback_profile_ids`, `brave_key_file`, `searxng_url`, `settle_seconds` |
 | `monitor` | interpreter | `enabled`, `chat_id`, `message_thread_id`, `profile_ids`, `interests`, `digest_hours`, `sources` ([Monitor](MONITOR.md)) |
 | `project_setup` | `vuzol-project-setup` (root) | `enabled`, `template_project_id` |
-| `execution` | executor | `provider_parallelism`, `model_call_parallelism`, `model_call_sandbox_profile`, `model_call_mcp_servers`, `worker_mcp_servers`, `nodes`, `detached_runs_per_node`, `detached_run_poll_seconds`, `compute`, `proxy_image`, `rootless_docker_socket` |
+| `execution` | executor | `provider_parallelism`, `model_call_parallelism`, `model_call_sandbox_profile`, `model_call_mcp_servers`, `worker_mcp_servers`, `nodes`, `detached_runs_per_node`, `detached_run_poll_seconds`, `compute`, `proxy_image`, `volume_helper_image`, `rootless_docker_socket` |
 | `chat` | interpreter | `/think` discussion mode: `enabled`, `profile_id`, `rich_messages`, `memory_enabled` |
 
 `execution.nodes` is a list of `{id, docker_socket, model_call_parallelism,
@@ -66,6 +66,19 @@ provider_parallelism, max_copy_back_bytes}`; each node's socket is forwarded by
 `vuzol-node-tunnel@<id>` from `/etc/vuzol/nodes/<id>.env` ([Second node](SECOND_NODE.md)).
 `VUZOL_NODE_OPS_SSH` in the same file is the separate login for
 [server operations](../deploy/production/README.md) on that node.
+`execution.volume_helper_image` is the small image that copies files in and out of node volumes
+(`Dockerfile.volume-helper`), pinned as `sha256:<id>` or `<name>@sha256:<digest>`. Unset, the
+sandbox image does it, so this host needs that one too. The helper is never pulled: before setting
+it, load the same image into the rootless Docker of this host and of every node:
+
+```console
+docker build -f Dockerfile.volume-helper -t vuzol-volume-helper .
+docker save vuzol-volume-helper | docker --host unix://<socket> load
+docker --host unix://<socket> image inspect --format '{{.Id}}' vuzol-volume-helper
+```
+
+The value must resolve on all of them; an image that is missing somewhere fails the copy there.
+
 `execution.compute` turns on external billed jobs and is read by the executor only:
 `{hf_namespace, hf_bucket, hf_token_reference, secrets, allowed_hardware, max_spend_usd,
 max_artifact_bytes, accept_unenforced_egress}`. `hf_namespace` pays; `hf_bucket` is an existing
@@ -75,6 +88,13 @@ read-only token, and must not contain the first one. `max_spend_usd` is the high
 job (20 by default). See [External compute](CODING_RUNTIME.md#external-compute).
 MCP server maps are `{"name": "https://..."}`: an agent can use a server only when both its
 own role lists it and the executor's allowlist has the same URL.
+
+### Secret redaction
+
+`redaction_patterns` adds regular expressions to the built-in list in
+`vuzol.execution.secret_patterns`; they redact stored artifacts and reject diffs. Of the built-in
+ones only the unmistakable formats reject a diff. After changing the built-in list run
+`python -m devtools.sync_secret_patterns`: the host's ops runner carries a copy of it.
 
 ## Registry interfaces
 

@@ -1,13 +1,12 @@
 """Trusted ingress provenance and a durable, lossless incoming-request notice."""
 # ruff: noqa: RUF001
 
-import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vuzol.execution.artifacts import BUILTIN_SECRET_PATTERNS
+from vuzol.execution.secret_patterns import redact_text
 from vuzol.leadership.persistence import ManagedGoal
 
 
@@ -24,9 +23,9 @@ def _quoted(value: str) -> str:
     """Literal request text as one quote: no line of it can pose as a system heading."""
     from vuzol.leadership.card import literal_markdown
 
-    for pattern in BUILTIN_SECRET_PATTERNS:
-        value = re.sub(pattern, "[REDACTED]", value)
-    return "\n".join(f"> {literal_markdown(line.strip())}" for line in value.splitlines())
+    return "\n".join(
+        f"> {literal_markdown(line.strip())}" for line in redact_text(value).splitlines()
+    )
 
 
 async def record_incoming_request(

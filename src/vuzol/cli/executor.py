@@ -626,7 +626,10 @@ def _node_providers(
         return ()
     # The helper image must already be on the node; model calls use the same one.
     sandbox_id = settings.execution.model_call_sandbox_profile
-    helper_image = registries.sandboxes.get(sandbox_id).image if sandbox_id else None
+    volume_helper_image = settings.execution.volume_helper_image
+    helper_image = volume_helper_image or (
+        registries.sandboxes.get(sandbox_id).image if sandbox_id else None
+    )
     groups = []
     for node in settings.execution.nodes:
         if node.provider_parallelism == 0:
@@ -639,6 +642,7 @@ def _node_providers(
             journal=journal,
             max_copy_back_bytes=node.max_copy_back_bytes,
             writable_worktree_only=True,
+            volume_helper_image=volume_helper_image,
         )
         proxy_image = settings.execution.proxy_image
         node_proxy = (
@@ -725,7 +729,8 @@ def _node_model_calls(
     proxy_image = settings.execution.proxy_image
     if sandbox_id is None or proxy_manager is None or proxy_image is None:
         return ()
-    helper_image = registries.sandboxes.get(sandbox_id).image
+    volume_helper_image = settings.execution.volume_helper_image
+    helper_image = volume_helper_image or registries.sandboxes.get(sandbox_id).image
     lanes = []
     for node in settings.execution.nodes:
         if node.model_call_parallelism == 0:
@@ -737,6 +742,7 @@ def _node_model_calls(
             local,
             journal=journal,
             max_copy_back_bytes=node.max_copy_back_bytes,
+            volume_helper_image=volume_helper_image,
         )
         node_proxy = NodeProxyServiceManager(
             node.docker_socket,

@@ -119,11 +119,18 @@ def _packing(source: Path) -> tuple[tuple[str], list[str], str | None]:
 
 
 class NodeVolumes:
-    """Owned node volumes holding copies of local mount sources."""
+    """Owned node volumes holding copies of local mount sources.
 
-    def __init__(self, local_socket: Path, node_socket: Path) -> None:
+    ``helper_image`` runs the copying instead of the ``image`` each call names. Both hosts
+    must hold whichever is used.
+    """
+
+    def __init__(
+        self, local_socket: Path, node_socket: Path, *, helper_image: str | None = None
+    ) -> None:
         self._local = local_socket
         self._node = node_socket
+        self._helper_image = helper_image
 
     async def create(self, volume: str, labels: dict[str, str]) -> None:
         arguments = ["volume", "create"]
@@ -140,6 +147,7 @@ class NodeVolumes:
         timeout_seconds: int | None = None,
     ) -> str | None:
         """Copy a local file or directory in; returns the subpath a file is mounted by."""
+        image = self._helper_image or image
         read, pack, subpath = _packing(source)
         reader, writer = os.pipe()
         processes: list[asyncio.subprocess.Process] = []
@@ -216,6 +224,7 @@ class NodeVolumes:
         ``normalize_permissions`` makes the tree readable by host users and other services
         (files 0644, directories 0755, the root left open at 0777 for the next sandbox).
         """
+        image = self._helper_image or image
         try:
             source = await asyncio.to_thread(source.resolve, strict=True)
             staging = Path(tempfile.mkdtemp(prefix=f".{source.name}-node-", dir=source.parent))
@@ -362,7 +371,7 @@ class NodeVolumes:
         argv = _helper(
             socket=self._node,
             mounts=(f"type=volume,src={volume},dst=/seed",),
-            image=image,
+            image=self._helper_image or image,
             capabilities=("CHOWN", "FOWNER", "DAC_OVERRIDE"),
         )
         await _docker(self._node, *argv[3:], "-xpf", "-", "-C", "/seed", stdin=archive.getvalue())
@@ -408,12 +417,13 @@ class NodeDockerRuntime(RootlessDockerRuntime):
         journal: ExecutionJournal | None = None,
         max_copy_back_bytes: int = DEFAULT_MAX_COPY_BACK_BYTES,
         writable_worktree_only: bool = False,
+        volume_helper_image: str | None = None,
     ) -> None:
         super().__init__(socket, journal=journal)
         self.node_id = node_id
         self._max_copy_back_bytes = max_copy_back_bytes
         self._writable_worktree_only = writable_worktree_only
-        self._volumes = NodeVolumes(local_socket, socket)
+        self._volumes = NodeVolumes(local_socket, socket, helper_image=volume_helper_image)
         self._staged: dict[str, dict[int, tuple[str, str | None]]] = {}
 
     async def run(
@@ -529,7 +539,7 @@ class NodeProxyServiceManager(ProxyServiceManager):
     ) -> None:
         super().__init__(socket, runtime_root, proxy_image)
         self._volumes = NodeVolumes(local_socket, socket)
-        # Any image both hosts hold that has tar; the sandbox image does.
+        # Any image the node holds that has tar: the volume helper or the sandbox image.
         self._helper_image = helper_image
 
     def _policy_mount(self, name: str, policy_path: Path) -> str:

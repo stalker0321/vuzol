@@ -12,6 +12,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.execution.paths import contained, trusted_root
+from vuzol.execution.secret_patterns import (
+    REJECTED_SECRET_PATTERNS,
+    SECRET_PATTERNS,
+    hide_secrets,
+)
 from vuzol.storage.models import Artifact
 from vuzol.storage.types import ArtifactStorageState
 
@@ -22,21 +27,6 @@ class ArtifactError(RuntimeError):
 
 class ArtifactSecretError(ArtifactError):
     """Artifact content matched a configured secret pattern."""
-
-
-BUILTIN_SECRET_PATTERNS = (
-    r"AKIA[0-9A-Z]{16}",
-    r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
-    r"sk-[A-Za-z0-9_-]{20,}",
-    r"(?i:authorization\s*:\s*bearer\s+)[A-Za-z0-9._~+/-]{20,}",
-    # Linear on hostile input: a body is bounded and never runs into the next BEGIN. Keys
-    # cut off before END or padded beyond 16 KB still redact/reject the header + 16 KB.
-    (
-        r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----"
-        r"(?:(?:(?!-----BEGIN )[\s\S]){0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----"
-        r"|(?:(?!-----BEGIN )[\s\S]){0,16384})"
-    ),
-)
 
 
 class ArtifactHashMismatch(ArtifactError):
@@ -55,14 +45,18 @@ class ArtifactStore:
         self._root = trusted_root(root, create=True)
         self._max_bytes = max_bytes
         self._retention_days = retention_days
-        effective_patterns = tuple(dict.fromkeys((*BUILTIN_SECRET_PATTERNS, *redaction_patterns)))
+        effective_patterns = tuple(dict.fromkeys((*SECRET_PATTERNS, *redaction_patterns)))
         self._redactors = tuple(re.compile(pattern.encode()) for pattern in effective_patterns)
+        self._rejectors = tuple(
+            re.compile(pattern.encode())
+            for pattern in dict.fromkeys((*REJECTED_SECRET_PATTERNS, *redaction_patterns))
+        )
         self._redaction_revision = hashlib.sha256(
             "\0".join(effective_patterns).encode()
         ).hexdigest()
 
     def reject_secrets(self, content: bytes) -> None:
-        if any(pattern.search(content) for pattern in self._redactors):
+        if any(pattern.search(content) for pattern in self._rejectors):
             raise ArtifactSecretError("artifact matched a configured secret pattern")
 
     @property
@@ -82,7 +76,7 @@ class ArtifactStore:
         redacted = content
         matched = False
         for pattern in self._redactors:
-            redacted, substitutions = pattern.subn(b"[REDACTED]", redacted)
+            redacted, substitutions = hide_secrets(pattern, redacted, b"[REDACTED]")
             matched = matched or substitutions > 0
         return redacted, self._redaction_revision if matched else None
 

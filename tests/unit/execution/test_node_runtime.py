@@ -875,3 +875,51 @@ async def test_failed_swap_restores_original(tmp_path, local_tar_docker, monkeyp
         )
     assert [p.name for p in source.iterdir()] == ["old"]
     assert not list(tmp_path.glob(".worktree-*"))
+
+
+HELPER = "vuzol-volume-helper@sha256:" + "e" * 64
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("configured", [None, HELPER])
+async def test_volume_copies_use_the_helper_image_or_else_the_sandbox_image(
+    tmp_path, local_tar_docker, configured
+):
+    from vuzol.execution.node import NodeVolumes
+
+    _volume, calls = local_tar_docker
+    source = tmp_path / "worktree"
+    source.mkdir()
+    (source / ".git").write_text("gitdir: trusted")
+    (source / "file").write_text("text")
+    volumes = NodeVolumes(tmp_path / "local.sock", tmp_path / "node.sock", helper_image=configured)
+    await volumes.copy(source, "volume", "sandbox")
+    await volumes.copy_back(
+        source,
+        "volume",
+        "sandbox",
+        protected=(Path(".git"),),
+        max_bytes=100_000,
+        cancellation=CancellationContext(),
+        normalize_permissions=True,
+    )
+    await volumes.write("volume", "policy.json", b"{}", "sandbox")
+    # Two for each copy, then chmod, the nested metadata, the emptied old tree, the policy.
+    assert len(calls) == 8
+    assert {argv[argv.index("--entrypoint") + 2] for argv in calls} == {configured or "sandbox"}
+    assert (source / "file").read_text() == "text"
+
+
+@pytest.mark.parametrize("configured", [None, HELPER])
+def test_node_runtime_passes_the_helper_image_on(tmp_path, configured):
+    runtime = NodeDockerRuntime(
+        "gcp", tmp_path / "node.sock", tmp_path / "local.sock", volume_helper_image=configured
+    )
+    assert runtime._volumes._helper_image == configured
+
+
+def test_volume_helper_image_is_optional_and_must_be_pinned() -> None:
+    assert ExecutionSettings().volume_helper_image is None
+    assert ExecutionSettings(volume_helper_image=HELPER).volume_helper_image == HELPER
+    with pytest.raises(ValueError, match="volume_helper_image"):
+        ExecutionSettings(volume_helper_image="vuzol-volume-helper:latest")

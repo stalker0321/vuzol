@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1.7
+#
+# Copies files in and out of node volumes (vuzol.execution.node), instead of the multi-gigabyte
+# sandbox image. Debian rather than Alpine: the same GNU tar, cp, chmod and find as in the
+# sandbox image, and BusyBox lacks the options the copying uses.
+#
+# Nothing here runs by default. The executor starts it as root of the rootless daemon's user
+# namespace, without network, on a read-only root and with only the capabilities a copy needs.
+
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends acl tar \
+    && rm -rf /var/lib/apt/lists/*
+
+ENTRYPOINT ["tar"]
+CMD ["--version"]

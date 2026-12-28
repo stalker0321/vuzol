@@ -2,6 +2,18 @@
 
 This file records completed implementation changes, not plans or speculative ideas.
 
+## 2026-12-28
+
+- Stored artifacts and the output of server operations are redacted by one list of secret formats
+  (`vuzol.execution.secret_patterns`), copied into `vuzol-ops-runner.sh` by
+  `python -m devtools.sync_secret_patterns`; a test compares the two. New in one or both: bearer
+  headers, JWTs, AWS, Google and Hugging Face keys, Telegram bot tokens, WireGuard keys,
+  `--token VALUE`, `credentials: ...`, URL passwords with `/` or `@`, and private keys that are
+  padded or lack their beginning or end. Checksums, image digests and `host:port/...@...` stay
+  readable. The formats that reject a worker's diff are the same as before.
+- `execution.volume_helper_image` names a small image (`Dockerfile.volume-helper`: GNU tar and ACL
+  tools) that copies files in and out of node volumes. Unset, the sandbox image still does it.
+
 ## 2026-12-26
 
 - The browser service itself refuses to click, type or press without an approved step. `/action` only

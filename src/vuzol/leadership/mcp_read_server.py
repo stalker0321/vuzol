@@ -27,7 +27,13 @@ from vuzol.config.settings import HardLimits
 from vuzol.leadership import mcp_read_relay
 from vuzol.leadership.invocation_context import TurnInvocationContext, current_turn
 from vuzol.leadership.model import LeadModelUnavailable, LeadSnapshot
-from vuzol.leadership.read_tools import MIN_RESULT_BYTES, pack_audits, run_tool_call, tool_specs
+from vuzol.leadership.read_tools import (
+    MIN_RESULT_BYTES,
+    completed_reads,
+    pack_audits,
+    run_tool_call,
+    tool_specs,
+)
 from vuzol.observability import get_logger
 from vuzol.providers.domain import ContextItem
 from vuzol.providers.stream_cli import LEAD_READ_RELAY, LEAD_READ_SERVER
@@ -74,6 +80,7 @@ class LeadReadSession:
         self._used_bytes = 0
         self._calls = 0
         self._audits: list[dict[str, Any]] = []
+        self._already_read: set[str] = set()
         # The CLI may call tools in parallel; the shared byte budget needs an order.
         self._lock = asyncio.Lock()
         self._connections: set[asyncio.Task[Any]] = set()
@@ -109,6 +116,7 @@ class LeadReadSession:
                     repository=self._repository,
                     refusal=refusal,
                     receipt_state="sending",
+                    already_read=self._already_read,
                 )
             except LeadModelUnavailable:
                 return {"error": "read_authority_unavailable"}, True
@@ -128,6 +136,7 @@ class LeadReadSession:
                 return {"error": refusal, "message": "Decide now with what you have."}, True
             self._used_bytes += audit["result_bytes"]
             self._audits.append(audit)
+            self._already_read |= completed_reads([audit])
             result: dict[str, Any] = audit["result"]
             return result, "error" in result
 

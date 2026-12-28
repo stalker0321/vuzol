@@ -4,6 +4,13 @@ This file records completed implementation changes, not plans or speculative ide
 
 ## 2026-12-28
 
+- A lead that repeats an identical read in one turn gets a short hint that the result is already above,
+  not a second copy. Other arguments, a read that failed and a new turn still read. This holds for JSON
+  rounds and native reads; the receipt marks such a call `duplicate`.
+- Every decided lead turn logs one `lead.turn_efficiency` event: rounds, reads executed, duplicates
+  suppressed, wall time, and input, cache-read, cache-creation and output tokens, with the profile
+  and prompt revision. It holds no arguments, results or replies. A count nobody reported is null;
+  `resumed` marks a turn continued after a restart, whose wall time is partial. No migration.
 - `vuzol-outbox-replay --list-ambiguous` shows outbox rows whose delivery outcome is unknown, and
   `--resolve-ambiguous UUID --as delivered|dead_letter --apply` settles one under a row lock, with an
   `ops.outbox.ambiguous_resolved` event naming the operator. `dead_letter` makes the row eligible for

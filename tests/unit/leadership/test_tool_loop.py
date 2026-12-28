@@ -66,6 +66,11 @@ def read(name="read_status", **args):
     return {"name": name, "args": args}
 
 
+def distinct_reads(count):
+    """Different reads: an identical one is answered with a hint, not executed."""
+    return [read("recall", query=f"topic {index}") for index in range(count)]
+
+
 FINAL = {"commands": [], "reply": "Готово"}
 
 
@@ -153,7 +158,7 @@ async def test_tool_results_reach_next_round_with_audit_and_aggregate_usage(
 
 @pytest.mark.anyio
 async def test_round_exhaustion_forces_a_decision(monkeypatch):
-    script = Scripted(*[{"tool_calls": [read()]}] * 3, FINAL)
+    script = Scripted(*[{"tool_calls": [call]} for call in distinct_reads(3)], FINAL)
     executor = AsyncMock(return_value={"lifecycle": "active"})
     monkeypatch.setattr("vuzol.leadership.read_tools.execute_read", executor, raising=False)
     await model(monkeypatch, script).decide(snapshot())
@@ -167,9 +172,9 @@ async def test_round_exhaustion_forces_a_decision(monkeypatch):
 @pytest.mark.parametrize(
     "limits,answer,calls,executed",
     [
-        ({"lead_tool_calls_per_round": 2}, {"ok": True}, [read()] * 3, 2),
+        ({"lead_tool_calls_per_round": 2}, {"ok": True}, distinct_reads(3), 2),
         ({"lead_tool_result_bytes": 128}, {"text": 'я\\"' * 5000}, [read()], 1),
-        ({"lead_tool_total_bytes": 128}, {"text": "я" * 100}, [read()] * 2, 1),
+        ({"lead_tool_total_bytes": 128}, {"text": "я" * 100}, distinct_reads(2), 1),
     ],
 )
 async def test_calls_and_utf8_byte_exhaustion_force_final(
@@ -385,7 +390,7 @@ async def test_crash_replays_saved_round_one_and_never_rereads_mutable_data(monk
 
 @pytest.mark.anyio
 async def test_byte_limit_is_cumulative_across_rounds(monkeypatch):
-    script = Scripted(*[{"tool_calls": [read()]}] * 2, FINAL)
+    script = Scripted(*[{"tool_calls": [call]} for call in distinct_reads(2)], FINAL)
     executor = AsyncMock(return_value={"text": "x" * 140})
     monkeypatch.setattr("vuzol.leadership.read_tools.execute_read", executor)
     await model(monkeypatch, script, lead_tool_total_bytes=300).decide(snapshot())
@@ -399,7 +404,7 @@ async def test_byte_limit_is_cumulative_across_rounds(monkeypatch):
 async def test_excess_call_batch_stays_replayable_and_audits_every_attempt(monkeypatch):
     from vuzol.providers.domain import ProviderRequest
 
-    script = Scripted({"tool_calls": [read()] * 60}, FINAL)
+    script = Scripted({"tool_calls": distinct_reads(60)}, FINAL)
     executor = AsyncMock(return_value={"ok": True})
     monkeypatch.setattr("vuzol.leadership.read_tools.execute_read", executor)
     await model(monkeypatch, script).decide(snapshot())

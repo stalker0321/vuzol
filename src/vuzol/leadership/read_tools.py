@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Iterable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -51,6 +53,9 @@ _PAYLOAD_KEYS = 10
 _PAYLOAD_ITEMS = 5
 # With less room than this left, a read is refused instead of truncated to nothing.
 MIN_RESULT_BYTES = 128
+# Must fit in MIN_RESULT_BYTES, or the hint itself would be truncated.
+_DUPLICATE_READ = {"hint": "already read earlier in this turn — use the result above"}
+TOOL_RESULT_SOURCE = "untrusted_lead_tool_result"
 
 
 class _Object(BaseModel):
@@ -802,6 +807,38 @@ def bounded_result(value: dict[str, Any], budget: int) -> tuple[dict[str, Any], 
     return truncated, len(_json(truncated).encode("utf-8")), True
 
 
+def _read_key(call: ToolCall) -> str:
+    """Tool name and canonical arguments: neither key order nor a spelled-out default matters."""
+    return json.dumps(call.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+
+
+def was_executed(audit: dict[str, Any]) -> bool:
+    """Whether the read ran: not refused by a limit, malformed or a suppressed duplicate."""
+    return "error" not in audit and not audit.get("duplicate")
+
+
+def completed_reads(audits: Iterable[dict[str, Any]]) -> set[str]:
+    """Keys of the reads whose result the lead already has. A failed read may be repeated."""
+    keys: set[str] = set()
+    for audit in audits:
+        if was_executed(audit) and "error" not in audit["result"]:
+            # Overlong arguments are kept only as a preview, which is not a valid call.
+            with suppress(ValidationError):
+                call = parse_tool_call({"name": audit["name"], "args": audit["args"]})
+                keys.add(_read_key(call))
+    return keys
+
+
+def context_audits(items: Iterable[ContextItem]) -> list[dict[str, Any]]:
+    """The audited calls a request carries, so a turn resumed from its receipt knows them too."""
+    return [
+        audit
+        for item in items
+        if item.source == TOOL_RESULT_SOURCE
+        for audit in json.loads(item.content)["tool_results"]
+    ]
+
+
 async def run_tool_call(
     factory: async_sessionmaker[AsyncSession],
     snapshot: LeadSnapshot,
@@ -814,8 +851,12 @@ async def run_tool_call(
     repository: Path | None = None,
     refusal: str | None = None,
     receipt_state: str = "received",
+    already_read: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """Validate, execute, bound and audit one untrusted call; a refused call is only audited."""
+    """Validate, execute, bound and audit one untrusted call; a refused call is only audited.
+
+    A call in already_read is answered with a short hint instead of the same data again.
+    """
     name = raw.get("name") if isinstance(raw, dict) else None
     args = raw.get("args") if isinstance(raw, dict) else raw
     # The full attempted call is already in this round's provider receipt.
@@ -841,12 +882,16 @@ async def run_tool_call(
             audit["error"] = "invalid_tool_call"
             value = {"error": "invalid_tool_call"}
         else:
-            try:
-                value = await execute_read(factory, snapshot, call, repository=repository)
-            except LeadModelUnavailable:
-                audit["error"] = "read_authority_unavailable"
-                await record_tool_audit(factory, round, audit, state=receipt_state)
-                raise
+            if _read_key(call) in already_read:
+                audit["duplicate"] = True
+                value = dict(_DUPLICATE_READ)
+            else:
+                try:
+                    value = await execute_read(factory, snapshot, call, repository=repository)
+                except LeadModelUnavailable:
+                    audit["error"] = "read_authority_unavailable"
+                    await record_tool_audit(factory, round, audit, state=receipt_state)
+                    raise
         audit["hit_count"] = len(value.get("hits", []))
         remaining = limits.lead_tool_total_bytes - used_bytes
         bounded, size, truncated = bounded_result(
@@ -877,8 +922,11 @@ async def run_tool_batch(
     used_bytes: int,
     limits: HardLimits,
     repository: Path | None = None,
+    earlier: tuple[ContextItem, ...] = (),
 ) -> tuple[tuple[ContextItem, ...], int, bool]:
-    audits = []
+    """Run one JSON round. earlier is the request's context, with the previous rounds' reads."""
+    audits: list[dict[str, Any]] = []
+    already_read = completed_reads(context_audits(earlier))
     exhausted = len(batch.tool_calls) >= limits.lead_tool_calls_per_round
     byte_exhausted = False
     for ordinal, raw in enumerate(batch.tool_calls):
@@ -898,7 +946,9 @@ async def run_tool_batch(
             limits=limits,
             repository=repository,
             refusal=refusal,
+            already_read=already_read,
         )
+        already_read |= completed_reads([audit])
         if refusal is None:
             used_bytes += audit["result_bytes"]
             byte_exhausted = audit["truncated"] or used_bytes >= limits.lead_tool_total_bytes
@@ -952,7 +1002,7 @@ def pack_audits(audits: list[dict[str, Any]], round: int) -> tuple[ContextItem, 
         content = _json({"tool_results": chunk})
         items.append(
             ContextItem(
-                source="untrusted_lead_tool_result",
+                source=TOOL_RESULT_SOURCE,
                 reference=f"lead-round:{round}:results:{index}",
                 content=content,
                 content_hash=hashlib.sha256(content.encode()).hexdigest(),

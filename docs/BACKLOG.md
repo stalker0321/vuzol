@@ -40,10 +40,14 @@ were found already built and removed here.
 
 ### Agent efficiency
 
-Port selected behaviors into the harness rather than as an injected skill: batched
-reconnaissance, bounded reads, one-shot dependency preflight, stopping once checks are green,
-suppressing polling and repeated failed approaches. Instrument duplicate tool work, retries,
-tokens and wall time so each change can be compared, not assumed useful.
+Built: every coding worker gets six short rules with its task (batched reconnaissance, bounded
+reads, one dependency preflight, stopping once checks are green, no polling, no unchanged retry of a
+failed command), and `execution.efficiency.measured` counts the waste of each CLI attempt. In a lead
+turn an identical read is answered with a hint instead of being run again, and
+`lead.turn_efficiency` logs rounds, reads, suppressed duplicates, tokens and wall time.
+
+Left: a recorded baseline of both events, so that each later prompt or harness change is compared
+and not assumed useful.
 
 ### Evaluation corpus for leads and planners
 

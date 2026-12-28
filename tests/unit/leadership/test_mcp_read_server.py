@@ -173,6 +173,21 @@ async def test_call_and_byte_limits_hold_for_the_whole_session(root, row, monkey
     assert sum(audit["result_bytes"] for audit in row.tool_audit) <= 300
 
 
+async def test_an_identical_native_read_returns_a_hint(root, row, monkeypatch):
+    execute = AsyncMock(return_value={"content": "text"})
+    monkeypatch.setattr(read_tools, "execute_read", execute)
+    async with serving(root, row) as session, client(session) as mcp:
+        # Parallel calls too: the first one runs, the second finds its result.
+        first, again = await asyncio.gather(
+            *(mcp.call_tool("read_file", {"path": "a.py"}) for _ in range(2))
+        )
+        other = await mcp.call_tool("read_file", {"path": "b.py"})
+    assert value(first) == value(other) == {"content": "text"}
+    assert "already read earlier in this turn" in value(again)["hint"] and not again.isError
+    assert execute.await_count == 2
+    assert [audit.get("duplicate", False) for audit in row.tool_audit] == [False, True, False]
+
+
 @pytest.mark.parametrize(
     "error,expected",
     [

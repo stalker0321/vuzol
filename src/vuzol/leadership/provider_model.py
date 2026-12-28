@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
@@ -35,6 +36,7 @@ from vuzol.leadership.node_inventory import INVENTORY_KEY
 from vuzol.leadership.notebooks import ForgetPayload, RememberPayload, render_notebooks
 from vuzol.leadership.persistence import POLICY_REVISION, LeadershipInference
 from vuzol.leadership.read_tools import ToolBatch, run_tool_batch
+from vuzol.leadership.turn_efficiency import log_turn_efficiency
 from vuzol.leadership.vocabulary import AddVocabularyPayload, RemoveVocabularyPayload
 from vuzol.ops.server_ops import (
     SERVER_OPS_PROJECT_ID,
@@ -45,7 +47,12 @@ from vuzol.ops.server_ops import (
     ServerOpId,
     can_propose_server_ops,
 )
-from vuzol.providers.domain import ContextItem, ProviderRequest, ProviderResultStatus
+from vuzol.providers.domain import (
+    ContextItem,
+    NormalizedUsage,
+    ProviderRequest,
+    ProviderResultStatus,
+)
 from vuzol.providers.pi import pi_session_id
 from vuzol.providers.ports import ProviderAdapter
 from vuzol.providers.stream_cli import LEAD_NATIVE_TOOLS_KEY
@@ -414,8 +421,11 @@ class ProviderLeadModel:
             return await self._decide(snapshot, reads)
 
     async def _decide(self, snapshot: LeadSnapshot, reads: LeadReadSession | None) -> LeadDecision:
+        started = time.monotonic()
+        usages: list[NormalizedUsage] = []
         root_id = snapshot.invocation_id or uuid.uuid4()
         request = await self._stored_request(0)
+        resumed = request is not None
         if request is None:
             try:
                 request = _request(
@@ -447,6 +457,7 @@ class ProviderLeadModel:
             )
             if result.status is not ProviderResultStatus.SUCCEEDED:
                 raise LeadModelUnavailable("lead_model_unavailable")
+            usages.append(result.usage)
             cost = result.usage.cost_units
             cost_known &= cost is not None and cost > 0
             if cost is not None:
@@ -488,6 +499,21 @@ class ProviderLeadModel:
                     request = following
                     round += 1
                     continue
+                tool_results: tuple[ContextItem, ...] | None = request.context
+                if native:
+                    # A saved native answer does not carry what its CLI session read.
+                    tool_results = (
+                        reads.results(round) if reads is not None and reads.launched else None
+                    )
+                log_turn_efficiency(
+                    snapshot,
+                    self._profile,
+                    prompt_revision=request.prompt_revision,
+                    usages=usages,
+                    reads=tool_results,
+                    wall_time_ms=int((time.monotonic() - started) * 1000),
+                    resumed=resumed,
+                )
                 return LeadDecision(
                     commands=decision.commands,
                     reply=decision.reply,
@@ -518,6 +544,7 @@ class ProviderLeadModel:
                     used_bytes=int(request.task_draft.get("lead_tool_result_bytes", 0)),
                     limits=self._limits,
                     repository=self._repository,
+                    earlier=request.context,
                 )
                 identity = uuid.uuid5(root_id, f"lead:{round + 1}")
                 # Keep one slot for a final-round instruction; a saved request must

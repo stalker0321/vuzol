@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from tests.integration.providers._test_routing_helpers import (
     AdapterRegistry,
     AsyncMock,
@@ -57,6 +59,7 @@ from tests.integration.providers._test_routing_helpers import (
     uuid,
 )
 from vuzol.config import SandboxProfileConfig
+from vuzol.context.execution import EXECUTION_DISCIPLINE
 from vuzol.execution.access import WorktreeAccessError
 from vuzol.providers.ports import ProviderAdapter
 from vuzol.providers.result_schema import result_schema_for_step
@@ -846,6 +849,8 @@ def test_execute_code_builds_system_contexts_and_succeeds(
         sources = [item.source for item in built.context]
         assert "system_skill" in sources
         assert "system_repair" in sources
+        (constraints,) = [i for i in built.context if i.source == "system_execution_constraints"]
+        assert json.loads(constraints.content)["execution_discipline"] == list(EXECUTION_DISCIPLINE)
         assert built.sandbox_reference is not None
         assert built.sandbox_reference.startswith("worktree:")
         access.revoke.assert_awaited_once()

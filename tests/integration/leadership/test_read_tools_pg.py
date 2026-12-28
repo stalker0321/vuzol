@@ -1,6 +1,7 @@
 """Real claims, receipts and ledger; scripted provider I/O only."""
 
 import json
+import logging
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -149,6 +150,37 @@ async def test_reads_share_projections_and_have_separate_receipts(postgres_dsn, 
         async with factory() as session:
             turn = await session.scalar(select(LeadershipTurn))
             assert turn.usage == {"cost_known": True, "cost_amount": 0.2}
+
+
+async def test_repeated_read_is_suppressed_audited_and_measured(postgres_dsn, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="vuzol.leadership.turn_efficiency")
+    settings = _settings(monkeypatch, "lead-local")
+    adapter = Scripted(
+        {"tool_calls": [read()]},
+        {"tool_calls": [read(), read("recall", query="unmatched")]},
+        {"reply": "", "commands": []},
+    )
+    async with _factory(postgres_dsn) as factory:
+        goal_id = await _enable(factory, await _session(factory))
+        lead = worker(factory, settings, adapter)
+        await lead._infer(await _claim(factory, lead, "reads"))
+        status, again, recall = audits(adapter.requests[2])
+        assert status["result"]["goal_id"] == str(goal_id)
+        assert again["result"] == {
+            "hint": "already read earlier in this turn — use the result above"
+        }
+        assert recall["result"]["hits"] == []
+        async with factory() as session:
+            rows = list(
+                await session.scalars(
+                    select(LeadershipInference).order_by(LeadershipInference.round)
+                )
+            )
+    assert [a.get("duplicate", False) for r in rows for a in r.tool_audit] == [False, True, False]
+    (event,) = [r for r in caplog.records if getattr(r, "event", "") == "lead.turn_efficiency"]
+    assert event.turn_id == str(rows[0].turn_id) and event.goal_id == str(goal_id)
+    assert (event.rounds, event.tool_calls_executed, event.duplicate_calls_suppressed) == (3, 2, 1)
+    assert (event.input_tokens, event.output_tokens, event.resumed) == (36, 12, False)
 
 
 async def test_recall_finds_what_the_owner_saved_in_the_inbox(postgres_dsn, monkeypatch):

@@ -39,6 +39,8 @@ async def test_run_personal_workers_starts_enabled_workers_and_drains(
     monkeypatch.setattr(personal_cli, "build_inbox_worker", lambda *_a, **_kw: inbox_worker)
     monkeypatch.setattr(personal_cli, "build_assistant_worker", lambda *_a, **_kw: assistant_worker)
     monkeypatch.setattr(personal_cli, "build_monitor_worker", lambda *_a, **_kw: monitor_worker)
+    reader = SimpleNamespace(tick=AsyncMock(return_value=False), aclose=AsyncMock())
+    monkeypatch.setattr(personal_cli, "build_browser_read_runner", lambda *_a, **_kw: reader)
 
     runtime = SimpleNamespace(
         settings=SimpleNamespace(
@@ -62,6 +64,9 @@ async def test_run_personal_workers_starts_enabled_workers_and_drains(
     assert {"inbox", "assistant", "monitor"}.issubset(set(calls))
     assistant_worker.start_mail_watch.assert_awaited_once()
     assistant_worker.start_memory_review.assert_awaited_once()
+    # Leads' page reads are claimed here, and a running one is given up on stop.
+    reader.tick.assert_awaited()
+    reader.aclose.assert_awaited_once()
 
 
 @pytest.mark.anyio

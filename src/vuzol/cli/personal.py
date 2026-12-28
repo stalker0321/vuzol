@@ -20,12 +20,14 @@ from vuzol.cli.interpreter import (
     _drain_loops,
     _poll,
     build_assistant_worker,
+    build_browser_read_runner,
     build_inbox_worker,
     build_monitor_worker,
     build_profile_transcriber,
 )
 from vuzol.config import RuntimeConfiguration, ScopedSecretResolver, get_runtime_configuration
 from vuzol.interpretation.adapters import OpenAICompatibleTranscriber
+from vuzol.leadership.job_runner import ResearchJobRunner
 from vuzol.observability import configure_logging, get_logger
 from vuzol.providers.catalog import credential_access_policy
 from vuzol.storage import create_engine, create_session_factory, resolve_database_dsn
@@ -33,6 +35,15 @@ from vuzol.storage.migration_preflight import require_migration_head
 from vuzol.telegram.adapter import resolve_bot_token
 
 _MONITOR_POLL_INTERVAL_SECONDS = 60.0
+_BROWSER_READ_POLL_SECONDS = 3.0
+
+
+async def _run_reader(reader: ResearchJobRunner, stop_event: asyncio.Event) -> None:
+    """Claim jobs until the stop; one still running then is cancelled and its session closed."""
+    try:
+        await _poll(reader.tick, stop_event, _BROWSER_READ_POLL_SECONDS, name="browser_read")
+    finally:
+        await reader.aclose()
 
 
 async def run_personal_workers(
@@ -70,6 +81,14 @@ async def run_personal_workers(
                     name="vuzol-assistant-loop",
                 )
             )
+            # Leads' browser_read jobs run here: no other container has the browser.
+            reader = build_browser_read_runner(runtime, resolver, factory, owner)
+            if reader is not None:
+                loops.append(
+                    asyncio.create_task(
+                        _run_reader(reader, stop_event), name="vuzol-browser-read-loop"
+                    )
+                )
         if settings.monitor.enabled:
             monitor = build_monitor_worker(runtime, resolver, factory, bot)
             loops.append(

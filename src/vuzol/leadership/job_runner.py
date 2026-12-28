@@ -1,4 +1,4 @@
-"""Concurrent research attempts, authorized and renewed by job leases alone."""
+"""Concurrent attempts at jobs of one kind, authorized and renewed by job leases alone."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from vuzol.leadership.invocation_context import (
     current_turn,
     invocation_current,
 )
-from vuzol.leadership.jobs import JobClaim, claim_jobs, complete_job
+from vuzol.leadership.jobs import JobClaim, JobKind, claim_jobs, complete_job
 from vuzol.leadership.model import LeadModelUnavailable
 from vuzol.leadership.persistence import LeadershipTurn, LeadJob, ManagedGoal
 from vuzol.storage.errors import LeaseLost
@@ -39,7 +39,9 @@ class ResearchJobRunner:
         concurrency: int = 2,
         lease_seconds: int = 120,
         busy_retry_delays_seconds: tuple[float, ...] = (15, 30, 60, 120),
+        kind: JobKind = "research",
     ) -> None:
+        self._kind = kind
         self._factory, self._owner, self._model = factory, owner, model
         self._busy_retry_delays = busy_retry_delays_seconds
         self._enabled, self._concurrency, self._lease_seconds = enabled, concurrency, lease_seconds
@@ -88,6 +90,7 @@ class ResearchJobRunner:
                 owner=self._owner,
                 concurrency=self._concurrency,
                 lease_seconds=self._lease_seconds,
+                kind=self._kind,
             )
         for claim in claims:
             self._attempts.add(asyncio.create_task(self._attempt(claim)))
@@ -152,8 +155,15 @@ class ResearchJobRunner:
             report, reason, usage = await call
             async with self._factory.begin() as session:
                 if await invocation_current(session, context):
+                    # Images are stored beside the usage, not in it.
+                    screenshots = usage.pop("screenshots", None)
                     applied = await complete_job(
-                        session, claim, result_text=report, failure_reason=reason, usage=usage
+                        session,
+                        claim,
+                        result_text=report,
+                        failure_reason=reason,
+                        usage=usage,
+                        **({"screenshots": screenshots} if screenshots else {}),
                     )
         finally:
             for task in (call, renewal):

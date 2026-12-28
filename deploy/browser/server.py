@@ -12,8 +12,15 @@ means that the action had begun, so its outcome is unknown.
 
 Page content is untrusted. Navigation is limited to public http(s) addresses: the host is
 resolved and every private, loopback, link-local, multicast, reserved or unspecified address
-is refused, before ``goto`` and again on every navigation request the page makes (redirects
-included).
+is refused, before ``goto``, on every navigation request the page makes and on the address it
+ends at. Playwright does not show the hops of a redirect, so on the assistant's profile they are
+judged only by where they lead.
+
+``POST /sessions`` opens an isolated session: a temporary context in a browser of its own, with
+none of the assistant's cookies, limited to ``allowed_hosts`` and closed by ``DELETE`` or when
+its time is up. There every redirect hop is checked before it is requested, and all connections
+go through a local proxy that connects to the address it checked. A ``read`` session also sends
+nothing but GET and HEAD and has no confirmed steps.
 
 Playwright is imported lazily, so this module can be imported (for tests) without it.
 """
@@ -30,22 +37,25 @@ import json
 import os
 import secrets
 import socket
+import time
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 if TYPE_CHECKING:
     from playwright.async_api import (
+        Browser,
         BrowserContext,
         Locator,
         Page,
         Playwright,
         Request,
         Route,
+        WebSocketRoute,
     )
 
 PROFILE_DIR_ENV = "VUZOL_BROWSER_PROFILE_DIR"
@@ -56,6 +66,14 @@ DEFAULT_TIMEOUT_MS = 20_000
 MAX_ELEMENTS = 40
 MAX_TEXT_CHARS = 8_000
 SCROLL_PIXELS = 700
+MAX_SESSIONS = 2
+MAX_HOSTS = 5
+MAX_REDIRECTS = 10
+MAX_BLOCKED = 10
+# An isolated session lets the assistant's step finish first, but does not wait for ever.
+ASSISTANT_WAIT_SECONDS = 30.0
+PROXY_HEAD_BYTES = 64 * 1024
+PROXY_TIMEOUT_SECONDS = 20.0
 _BLOCKED_NAMES = frozenset({"localhost", "metadata.google.internal", "metadata"})
 _BLOCKED_SUFFIXES = (".local", ".localhost", ".internal")
 
@@ -120,21 +138,26 @@ def check_url_literal(url: str) -> None:
 
 def check_url(url: str) -> None:
     """Refuse anything but a public http(s) URL. Blocking: resolves the host name."""
-    host = _host_of(url)
+    resolve_public(_host_of(url))
+
+
+def resolve_public(host: str) -> list[str]:
+    """The addresses of a host, all of them public. Blocking."""
     if _is_ip_literal(host):
         if not _address_allowed(host):
             raise UrlRejected("private or reserved address")
-        return
+        return [host]
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except OSError as error:
         raise UrlRejected("host does not resolve") from error
-    addresses = {str(info[4][0]) for info in infos}
+    addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
     if not addresses:
         raise UrlRejected("host does not resolve")
     for address in addresses:
         if not _address_allowed(address):
             raise UrlRejected("host resolves to a private or reserved address")
+    return addresses
 
 
 # --- API models -----------------------------------------------------------------------------
@@ -147,6 +170,8 @@ class ActionRequest(BaseModel):
     selector: str | None = Field(default=None, max_length=300)
     value: str | None = Field(default=None, max_length=2000)
     include_screenshot: bool = False
+    # An isolated session; without it the step is the assistant's own.
+    session_id: str | None = Field(default=None, max_length=64)
 
 
 class ElementPrint(BaseModel):
@@ -178,6 +203,25 @@ class ConfirmRequest(ActionRequest):
     expect: Expectation | None = None
 
 
+class SessionRequest(BaseModel):
+    mode: Literal["read", "act"]
+    allowed_hosts: list[str] = Field(min_length=1, max_length=MAX_HOSTS)
+    ttl_seconds: int = Field(ge=10, le=1800)
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def public_names(cls, hosts: list[str]) -> list[str]:
+        for host in hosts:
+            if _host_of(f"https://{host}/") != host:
+                raise ValueError("allowed_hosts takes plain lower-case host names")
+            check_url_literal(f"https://{host}/")
+        return hosts
+
+
+class SessionCreated(BaseModel):
+    session_id: str
+
+
 class Snapshot(BaseModel):
     url: str
     title: str
@@ -186,6 +230,8 @@ class Snapshot(BaseModel):
     screenshot_b64: str | None = None
     # The address without its fragment, as an approval names it.
     page: str = ""
+    # What an isolated session did not let the page do since the last snapshot.
+    blocked: list[str] = Field(default_factory=list)
 
 
 # Shared by the snapshot and the check before a confirmed action, so that both see an element
@@ -322,6 +368,24 @@ class BrowserSession:
         self._action_lock = asyncio.Lock()
         self._playwright: Playwright | None = None
         self._context: BrowserContext | None = None
+        # Cleared while a step runs, so that isolated sessions can stand back.
+        self.idle = asyncio.Event()
+        self.idle.set()
+
+    @asynccontextmanager
+    async def _turn(self) -> AsyncIterator[None]:
+        async with self._action_lock:
+            self.idle.clear()
+            try:
+                yield
+            finally:
+                self.idle.set()
+
+    async def _check(self, url: str) -> None:
+        await asyncio.to_thread(check_url, url)
+
+    async def _goto(self, page: Page, url: str) -> None:
+        await page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
 
     @property
     def timeout_ms(self) -> int:
@@ -368,8 +432,8 @@ class BrowserSession:
                 await popup.close()
             if target.startswith(("http://", "https://")):
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(check_url, target)
-                    await main.goto(target, wait_until="domcontentloaded")
+                    await self._check(target)
+                    await self._goto(main, target)
         return main
 
     async def close(self) -> None:
@@ -384,7 +448,7 @@ class BrowserSession:
                 await playwright.stop()
 
     async def run(self, request: ActionRequest) -> Snapshot:
-        async with self._action_lock:
+        async with self._turn():
             if request.action not in READ_ACTIONS:
                 raise HTTPException(403, "confirmation_required")
             await self._perform(await self.page(), request)
@@ -392,7 +456,7 @@ class BrowserSession:
 
     async def confirm(self, request: ConfirmRequest) -> Snapshot:
         """Do what the owner approved, or refuse before anything happens."""
-        async with self._action_lock:
+        async with self._turn():
             page = await self.page()
             target = None
             if request.action not in READ_ACTIONS:
@@ -441,7 +505,7 @@ class BrowserSession:
         page = await self.page()
         await self._settle(page)
         try:
-            await asyncio.to_thread(check_url, page.url)
+            await self._check(page.url)
         except UrlRejected:
             # A redirect or history step landed somewhere private: leave it.
             if page.url != "about:blank":
@@ -458,10 +522,10 @@ class BrowserSession:
             if not request.url:
                 raise HTTPException(422, "open needs url")
             try:
-                await asyncio.to_thread(check_url, request.url)
+                await self._check(request.url)
             except UrlRejected as error:
                 raise HTTPException(403, f"url_rejected: {error}") from error
-            await page.goto(request.url, wait_until="domcontentloaded", timeout=timeout)
+            await self._goto(page, request.url)
         elif action == "back":
             await page.go_back(wait_until="domcontentloaded", timeout=timeout)
         elif action == "scroll":
@@ -524,7 +588,341 @@ async def _guard_route(route: Route, request: Request) -> None:
     await route.continue_()
 
 
+# --- Isolated sessions ----------------------------------------------------------------------
+
+
+class PinnedProxy:
+    """A forward proxy on loopback that connects only to the public address it has checked.
+
+    It sees what route handlers do not: redirect hops of images and scripts, and a host name
+    that resolves to something else the second time.
+    """
+
+    def __init__(self) -> None:
+        self._server: asyncio.Server | None = None
+
+    async def start(self) -> str:
+        self._server = await asyncio.start_server(
+            self._serve, "127.0.0.1", 0, limit=PROXY_HEAD_BYTES
+        )
+        port = self._server.sockets[0].getsockname()[1]
+        return f"http://127.0.0.1:{port}"
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            self._server = None
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        upstream: asyncio.StreamWriter | None = None
+        try:
+            async with asyncio.timeout(PROXY_TIMEOUT_SECONDS):
+                head = await reader.readuntil(b"\r\n\r\n")
+                host, port, forward = _proxy_target(head)
+                addresses = await asyncio.to_thread(resolve_public, host)
+                source, upstream = await _connect(addresses, port)
+            if forward is None:
+                writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            else:
+                upstream.write(forward)
+            await asyncio.gather(_pipe(reader, upstream), _pipe(source, writer))
+        except (UrlRejected, ValueError):
+            await _refuse(writer, b"403 Forbidden")
+        except (OSError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            await _refuse(writer, b"502 Bad Gateway")
+        finally:
+            for end in (upstream, writer):
+                if end is not None:
+                    end.close()
+
+
+def _proxy_target(head: bytes) -> tuple[str, int, bytes | None]:
+    """Host, port and, for a plain http request, the head to send on."""
+    first, _, headers = head.decode("latin-1").partition("\r\n")
+    method, target, version = first.split(" ")
+    if method == "CONNECT":
+        parts = urlsplit(f"//{target}")
+        return _host_of(f"https://{target}/"), parts.port or 443, None
+    host, parts = _host_of(target), urlsplit(target)
+    if parts.scheme != "http":
+        raise UrlRejected("only plain http is forwarded")
+    kept = [
+        line
+        for line in headers.split("\r\n")
+        if line and line.split(":", 1)[0].lower() not in {"connection", "proxy-connection"}
+    ]
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    # One request per connection: the next one may be for another host.
+    lines = [f"{method} {path} {version}", *kept, "Connection: close", "", ""]
+    return host, parts.port or 80, "\r\n".join(lines).encode("latin-1")
+
+
+async def _connect(
+    addresses: list[str], port: int
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    failure: OSError | None = None
+    for address in addresses:
+        try:
+            return await asyncio.open_connection(address, port)
+        except OSError as error:
+            failure = error
+    raise failure or OSError("no address")
+
+
+async def _pipe(source: asyncio.StreamReader, target: asyncio.StreamWriter) -> None:
+    with contextlib.suppress(OSError):
+        while data := await source.read(64 * 1024):
+            target.write(data)
+            await target.drain()
+    with contextlib.suppress(OSError, RuntimeError):
+        if target.can_write_eof():
+            target.write_eof()
+
+
+async def _refuse(writer: asyncio.StreamWriter, status: bytes) -> None:
+    with contextlib.suppress(OSError):
+        writer.write(b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+
+
+class IsolatedSession(BrowserSession):
+    """A temporary context without cookies, limited to the hosts it was opened for."""
+
+    def __init__(self, request: SessionRequest, assistant: BrowserSession) -> None:
+        super().__init__()
+        self._mode = request.mode
+        self._hosts = frozenset(request.allowed_hosts)
+        self._assistant = assistant
+        self._closed = False
+        self._redirect: str | None = None
+        self._refused: str | None = None
+        self._answered = False
+        self._blocked: list[str] = []
+
+    async def start(self, browser: Browser) -> None:
+        context = await browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            accept_downloads=False,
+            service_workers="block",
+        )
+        context.set_default_timeout(self.timeout_ms)
+        context.set_default_navigation_timeout(self.timeout_ms)
+        await context.route("**/*", self._route)
+        # A socket is neither GET nor HEAD in effect, and no handler sees what it sends.
+        await context.route_web_socket("**/*", self._refuse_socket)
+        self._context = context
+
+    async def context(self) -> BrowserContext:
+        if self._context is None or self._closed:
+            raise HTTPException(404, "session_not_found")
+        return self._context
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._context is not None:
+            with contextlib.suppress(Exception):
+                await self._context.close()
+
+    async def run(self, request: ActionRequest) -> Snapshot:
+        await self._stand_back()
+        return await super().run(request)
+
+    async def confirm(self, request: ConfirmRequest) -> Snapshot:
+        if self._mode == "read":
+            raise HTTPException(403, "read_only_session")
+        await self._stand_back()
+        return await super().confirm(request)
+
+    async def _stand_back(self) -> None:
+        """The assistant's step goes first; it never waits for an isolated one."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._assistant.idle.wait(), ASSISTANT_WAIT_SECONDS)
+
+    async def _check(self, url: str) -> None:
+        if _host_of(url) not in self._hosts:
+            raise UrlRejected("host is not in allowed_hosts")
+        await super()._check(url)
+
+    async def _goto(self, page: Page, url: str) -> None:
+        """Open a page, taking each redirect as a navigation of its own."""
+        for _ in range(MAX_REDIRECTS):
+            self._redirect = self._refused = None
+            self._answered = False
+            try:
+                await super()._goto(page, url)
+            except Exception:
+                # A page that came and then tried to leave for a refused address stays.
+                stays = self._answered and self._refused is not None
+                if self._redirect is None and not stays:
+                    if self._refused is not None:
+                        raise UrlRejected(self._refused) from None
+                    raise
+            if self._redirect is None:
+                return
+            url = self._redirect
+        raise UrlRejected("too many redirects")
+
+    async def _settle(self, page: Page) -> None:
+        await super()._settle(page)
+        target, self._redirect = self._redirect, None
+        if target is not None:  # The page itself, or a sent form, went to a redirect.
+            await self._goto(page, target)
+            await super()._settle(page)
+
+    async def _snapshot(self, page: Page, request: ActionRequest) -> Snapshot:
+        snapshot = await super()._snapshot(page, request)
+        snapshot.blocked, self._blocked = self._blocked, []
+        return snapshot
+
+    def _note(self, what: str) -> None:
+        if len(self._blocked) < MAX_BLOCKED and what not in self._blocked:
+            self._blocked.append(what)
+
+    async def _refuse_socket(self, socket_route: WebSocketRoute) -> None:
+        self._note(f"websocket {socket_route.url[:200]}")
+        await socket_route.close()
+
+    async def _route(self, route: Route, request: Request) -> None:
+        url, navigation = request.url, request.is_navigation_request()
+        try:
+            if self._mode == "read" and request.method not in {"GET", "HEAD"}:
+                raise UrlRejected("only GET and HEAD are allowed")
+            if navigation:
+                await self._check(url)
+                await self._navigate(route, request)
+                return
+            if url.startswith(("http://", "https://")):
+                await asyncio.to_thread(check_url, url)
+        except UrlRejected as error:
+            self._note(f"{request.method} {url[:200]}: {error}")
+            if navigation and _is_main_frame(request):
+                self._refused = str(error)
+            # An aborted navigation leaves the page where it was, not on an error page.
+            await route.abort("aborted" if navigation else "blockedbyclient")
+            return
+        except Exception:
+            # The site did not answer, or the session was closed meanwhile.
+            with contextlib.suppress(Exception):
+                await route.abort("failed")
+            return
+        await route.continue_()
+
+    async def _navigate(self, route: Route, request: Request) -> None:
+        """Answer a navigation without following its redirect, which nobody would check."""
+        response = await route.fetch(max_redirects=0, timeout=self.timeout_ms)
+        location = response.headers.get("location")
+        if response.status not in {301, 302, 303, 307, 308} or not location:
+            if _is_main_frame(request):
+                self._answered = True
+            await route.fulfill(response=response)
+            return
+        if response.status in {307, 308} and request.method not in {"GET", "HEAD"}:
+            raise UrlRejected("a redirect that sends the form again")
+        target = urljoin(request.url, location)
+        await self._check(target)
+        if _is_main_frame(request):
+            self._redirect = target
+        await route.abort("aborted")
+
+
+def _is_main_frame(request: Request) -> bool:
+    try:
+        return request.frame.parent_frame is None
+    except Exception:  # A new page has no frame yet.
+        return True
+
+
+class IsolatedSessions:
+    """At most MAX_SESSIONS temporary contexts in one browser, which lives as long as they do."""
+
+    def __init__(self, assistant: BrowserSession) -> None:
+        self._assistant = assistant
+        self._lock = asyncio.Lock()
+        self._live: dict[str, IsolatedSession] = {}
+        self._timers: dict[str, asyncio.Task[None]] = {}
+        self._playwright: Playwright | None = None
+        self._browser: Browser | None = None
+        self._proxy: PinnedProxy | None = None
+
+    def get(self, session_id: str) -> IsolatedSession:
+        found = self._live.get(session_id)
+        if found is None:
+            raise HTTPException(404, "session_not_found")
+        return found
+
+    async def open(self, request: SessionRequest) -> str:
+        if len(self._live) >= MAX_SESSIONS:
+            raise HTTPException(429, "session_limit")
+        session_id = secrets.token_urlsafe(24)
+        # Takes its place before the first await, so that two requests cannot share one.
+        opened = self._live[session_id] = IsolatedSession(request, self._assistant)
+        deadline = time.monotonic() + request.ttl_seconds
+        try:
+            async with self._lock:
+                await opened.start(await self._launch())
+        except BaseException:
+            await self.close(session_id)
+            raise
+        self._timers[session_id] = asyncio.create_task(self._expire(session_id, deadline))
+        return session_id
+
+    async def close(self, session_id: str) -> bool:
+        found = self._live.pop(session_id, None)
+        if found is None:
+            return False
+        timer = self._timers.pop(session_id, None)
+        if timer is not None and timer is not asyncio.current_task():
+            timer.cancel()
+        await found.close()
+        async with self._lock:
+            if not self._live:
+                await self._stop()
+        return True
+
+    async def shutdown(self) -> None:
+        for session_id in list(self._live):
+            await self.close(session_id)
+
+    async def _expire(self, session_id: str, deadline: float) -> None:
+        await asyncio.sleep(max(0.0, deadline - time.monotonic()))
+        await self.close(session_id)
+
+    async def _launch(self) -> Browser:
+        if self._browser is not None and self._browser.is_connected():
+            return self._browser
+        await self._stop()
+        from playwright.async_api import async_playwright
+
+        self._playwright = await async_playwright().start()
+        self._proxy = PinnedProxy()
+        self._browser = await self._playwright.chromium.launch(
+            headless=True,
+            proxy={"server": await self._proxy.start()},
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                # Requests of a shared worker reach no route handler.
+                "--disable-blink-features=SharedWorker",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ],
+        )
+        return self._browser
+
+    async def _stop(self) -> None:
+        browser, proxy, playwright = self._browser, self._proxy, self._playwright
+        self._browser = self._proxy = self._playwright = None
+        for ending in (
+            browser.close if browser is not None else None,
+            proxy.close if proxy is not None else None,
+            playwright.stop if playwright is not None else None,
+        ):
+            if ending is not None:
+                with contextlib.suppress(Exception):
+                    await ending()
+
+
 session = BrowserSession()
+sessions = IsolatedSessions(session)
 
 
 @asynccontextmanager
@@ -534,6 +932,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await sessions.shutdown()
         await session.close()
 
 
@@ -564,12 +963,16 @@ async def _answer(running: Awaitable[Snapshot]) -> Snapshot:
         raise HTTPException(422, _reason(error)) from error
 
 
+def _session(request: ActionRequest) -> BrowserSession:
+    return session if request.session_id is None else sessions.get(request.session_id)
+
+
 @app.post("/action")
 async def action(
     request: ActionRequest, authorization: Annotated[str | None, Header()] = None
 ) -> Snapshot:
     _authorize(authorization)
-    return await _answer(session.run(request))
+    return await _answer(_session(request).run(request))
 
 
 @app.post("/confirm")
@@ -577,4 +980,27 @@ async def confirm(
     request: ConfirmRequest, authorization: Annotated[str | None, Header()] = None
 ) -> Snapshot:
     _authorize(authorization)
-    return await _answer(session.confirm(request))
+    return await _answer(_session(request).confirm(request))
+
+
+@app.post("/sessions")
+async def open_session(
+    request: SessionRequest, authorization: Annotated[str | None, Header()] = None
+) -> SessionCreated:
+    _authorize(authorization)
+    try:
+        return SessionCreated(session_id=await sessions.open(request))
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(503, _reason(error)) from error
+
+
+@app.delete("/sessions/{session_id}")
+async def close_session(
+    session_id: str, authorization: Annotated[str | None, Header()] = None
+) -> dict[str, bool]:
+    _authorize(authorization)
+    if not await sessions.close(session_id):
+        raise HTTPException(404, "session_not_found")
+    return {"closed": True}

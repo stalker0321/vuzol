@@ -356,7 +356,13 @@ class LeadJob(IdentityMixin, Base):
 
     __tablename__ = "lead_jobs"
     __table_args__ = (
-        CheckConstraint("kind = 'research'", name="lead_job_kind"),
+        CheckConstraint("kind IN ('research', 'browser_read')", name="lead_job_kind"),
+        CheckConstraint(
+            "CASE WHEN screenshots IS NULL THEN true "
+            "WHEN kind <> 'browser_read' OR jsonb_typeof(screenshots) <> 'array' THEN false "
+            "ELSE jsonb_array_length(screenshots) <= 3 END",
+            name="lead_job_screenshots",
+        ),
         CheckConstraint(
             "state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')",
             name="lead_job_state",
@@ -410,6 +416,11 @@ class LeadJob(IdentityMixin, Base):
     )
     result_text: Mapped[str | None] = mapped_column(Text)
     failure_reason: Mapped[str | None] = mapped_column(String(512))
+    # What a browser_read job kept: address, title, hash, size and the JPEG in base64. Deferred,
+    # because every lead turn lists its jobs.
+    screenshots: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSONB(none_as_null=True), deferred=True
+    )
     usage: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, default=dict, server_default=JSON_OBJECT
     )

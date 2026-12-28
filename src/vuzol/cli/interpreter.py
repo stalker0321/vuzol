@@ -21,6 +21,7 @@ from telegram.constants import ParseMode
 from telegram.error import TelegramError
 
 from vuzol.assistant.browser import BrowserClient
+from vuzol.assistant.browser_read import BrowserReader
 from vuzol.assistant.google import GoogleAccount
 from vuzol.assistant.research import Researcher
 from vuzol.assistant.service import AssistantWorker, ProjectRef
@@ -31,6 +32,7 @@ from vuzol.config import (
     get_runtime_configuration,
 )
 from vuzol.config.models import LaunchMode, TopicKind
+from vuzol.config.settings import AssistantSettings
 from vuzol.experiments.canary import canary_policy_from_settings
 from vuzol.inbox.fetch import describe_link
 from vuzol.inbox.model import ChatModel, InboxModel, ModelChain, UsageHook, stable_session_id
@@ -46,6 +48,7 @@ from vuzol.interpretation.evaluation import require_eligible_report
 from vuzol.interpretation.jev import JevDecisionsInterpreter
 from vuzol.interpretation.service import InterpretationPipeline, transcription_keywords
 from vuzol.leadership.access import ProjectAccess, ProjectApplication, WorkRequest
+from vuzol.leadership.job_runner import ResearchJobRunner
 from vuzol.leadership.provenance import RequestOrigin
 from vuzol.model_calls.client import RelayedModel
 from vuzol.model_calls.system_role import SystemRoleModel
@@ -439,18 +442,58 @@ def build_assistant_worker(
             if config.mail_profile_ids
             else None
         ),
-        browser=(
-            BrowserClient(
-                socket_path=config.browser_socket_path,
-                base_url=config.browser_url,
-                token_file=config.browser_token_file,
-            )
-            if config.browser_socket_path is not None or config.browser_url
-            else None
-        ),
+        browser=build_browser_client(config),
         send_photo=send_photo,
         owner_user_id=next(iter(runtime.settings.allowed_user_ids), None),
         owner=owner,
+    )
+
+
+def build_browser_client(
+    config: AssistantSettings, *, timeout_seconds: float = 35.0
+) -> BrowserClient | None:
+    if config.browser_socket_path is None and not config.browser_url:
+        return None
+    return BrowserClient(
+        socket_path=config.browser_socket_path,
+        base_url=config.browser_url,
+        token_file=config.browser_token_file,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def build_browser_read_runner(
+    runtime: RuntimeConfiguration,
+    resolver: ScopedSecretResolver,
+    factory: async_sessionmaker[AsyncSession],
+    owner: str,
+) -> ResearchJobRunner | None:
+    """Reads web pages for project leads, where the browser and a cheap model are configured."""
+    config = runtime.settings.assistant
+    lead = runtime.settings.project_lead
+    # A step may first wait for the assistant's own, and follow several redirects.
+    browser = build_browser_client(config, timeout_seconds=120.0)
+    if browser is None or not config.research_profile_ids or not lead.enabled:
+        return None
+    first, *rest = config.research_profile_ids
+    model = build_model_chain(
+        runtime,
+        resolver,
+        profile_id=first,
+        fallback_profile_ids=tuple(rest),
+        org_ids=config.opencode_org_ids,
+        timeout_seconds=config.timeout_seconds,
+        factory=factory,
+        purpose="lead_browser_read",
+    )
+    return ResearchJobRunner(
+        factory,
+        owner=f"{owner}:browser-read",
+        model=BrowserReader(browser, model),
+        enabled=lambda: lead.enabled,
+        concurrency=1,
+        lease_seconds=lead.lease_seconds,
+        kind="browser_read",
     )
 
 

@@ -7,13 +7,16 @@ untrusted data: this client only moves JSON and never interprets what a page say
 Reading goes through ``act``. A step the owner approved goes through ``confirm``, with a
 fingerprint of the page and the element instead of the element's number, which the next
 snapshot gives to something else. An older service has no such endpoint and refuses.
+
+``open_session`` gives a temporary context without the assistant's cookies. Steps name it with
+``session_id``; without one a step runs on the assistant's own profile.
 """
 
 from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -100,6 +103,8 @@ def take_page(result: dict[str, Any]) -> BrowserPage | None:
     None from a service too old to give them, or for a page that cannot be named.
     """
     page = result.pop("page", None)
+    # What an isolated session blocked; its caller has read it by now.
+    result.pop("blocked", None)
     elements = result.get("elements")
     prints = {
         element.get("ref"): element.pop("fingerprint")
@@ -187,14 +192,39 @@ class BrowserClient:
         expect = target.model_dump(mode="json") if target is not None else None
         return await self._post("/confirm", {**payload, "expect": expect}, confirmed=True)
 
+    async def open_session(
+        self,
+        allowed_hosts: list[str],
+        *,
+        ttl_seconds: int,
+        mode: Literal["read", "act"] = "read",
+    ) -> str:
+        """A temporary context, limited to these hosts; the caller closes it."""
+        body = await self._post(
+            "/sessions",
+            {"mode": mode, "allowed_hosts": allowed_hosts, "ttl_seconds": ttl_seconds},
+        )
+        session_id = body.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            raise BrowserError("browser_bad_response")
+        return session_id
+
+    async def close_session(self, session_id: str) -> None:
+        await self._send("DELETE", f"/sessions/{session_id}", None)
+
     async def _post(
         self, path: str, payload: dict[str, Any], *, confirmed: bool = False
+    ) -> dict[str, Any]:
+        return await self._send("POST", path, payload, confirmed=confirmed)
+
+    async def _send(
+        self, method: str, path: str, payload: dict[str, Any] | None, *, confirmed: bool = False
     ) -> dict[str, Any]:
         lost = BrowserOutcomeUnknown if confirmed else BrowserError
         headers = self._auth()
         try:
             async with self._http() as http:
-                response = await http.post(path, json=payload, headers=headers)
+                response = await http.request(method, path, json=payload, headers=headers)
         except (httpx.ConnectError, httpx.ConnectTimeout) as error:
             raise BrowserError(f"browser_unreachable: {type(error).__name__}") from error
         except httpx.TimeoutException as error:

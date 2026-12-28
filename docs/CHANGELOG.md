@@ -11,6 +11,15 @@ This file records completed implementation changes, not plans or speculative ide
   `--token VALUE`, `credentials: ...`, URL passwords with `/` or `@`, and private keys that are
   padded or lack their beginning or end. Checksums, image digests and `host:port/...@...` stay
   readable. The formats that reject a worker's diff are the same as before.
+- A lead can have public web pages read for it: `start_job {kind: "browser_read", goal, start_urls,
+  allowed_hosts, max_steps}` (migration `e0a2c4d6f8b1`), up to 5 hosts and 12 steps. The `personal`
+  service runs the job with the assistant's research model and returns a short answer, the addresses
+  visited and up to 3 screenshots, marked as untrusted, through `job_finished`. The lead sees what
+  was captured, not the images. A job nobody reads within an hour fails with `browser_unavailable`.
+- The browser service has isolated sessions, `POST /sessions` and `DELETE /sessions/{id}`: at most
+  two, with a time limit, no cookies of the assistant and only the named hosts. A `read` session
+  sends nothing but GET and HEAD, checks every redirect before following it, and connects only to
+  the public address it checked. `vuzol-browser` must be rebuilt; with an old one the jobs fail.
 - `execution.volume_helper_image` names a small image (`Dockerfile.volume-helper`: GNU tar and ACL
   tools) that copies files in and out of node volumes. Unset, the sandbox image still does it.
 

@@ -13,7 +13,7 @@ import re
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.config.models import ProviderProfileConfig
@@ -23,8 +23,15 @@ from vuzol.leadership.persistence import (
     LeadershipTurn,
     ManagedGoal,
 )
-from vuzol.storage.models import Step, SupervisedProcess, Task, TransactionalOutbox
-from vuzol.storage.types import DeliveryStatus, ProcessStatus
+from vuzol.storage.models import (
+    PlanRevisionItem,
+    Step,
+    SupervisedProcess,
+    Task,
+    TransactionalOutbox,
+    WorkPackage,
+)
+from vuzol.storage.types import DeliveryStatus, ProcessStatus, WorkPackageStatus
 
 # Model families, longest prefix first.
 _FAMILIES = (
@@ -164,10 +171,16 @@ async def _now_line(session: AsyncSession, project_id: str, labels: Mapping[str,
         action, profile = running[0]
         same = sum(1 for other, _ in running if other == action)
         count = f" ×{same}" if same > 1 else ""  # noqa: RUF001 - a count, as the owner reads it
+        progress = await _plan_progress(session, project_id)
+        step = f" {progress}" if progress else ""
         label = labels.get(profile, account_alias(profile))
-        return f"{action}{count} · {label}"
+        return f"{action}{count}{step} · {label}"
     thinking = await _thinking_line(session, project_id, labels)
     if thinking:
+        progress = await _plan_progress(session, project_id)
+        if progress:
+            head, sep, tail = thinking.partition(" · ")
+            return f"{head} {progress}{sep}{tail}" if sep else f"{thinking} {progress}"
         return thinking
     goals = list(
         await session.scalars(
@@ -192,8 +205,47 @@ async def _now_line(session: AsyncSession, project_id: str, labels: Mapping[str,
         ):
             return "⏳ Ждёт тебя"
         if goal.lifecycle in {"active", "waiting"}:
-            return "🎯 В работе"  # noqa: RUF001 - Russian text
+            progress = await _plan_progress(session, project_id)
+            return f"🎯 В работе {progress}" if progress else "🎯 В работе"  # noqa: RUF001 - Russian text
     return "💤 Свободен"
+
+
+async def _plan_progress(session: AsyncSession, project_id: str) -> str | None:
+    """Compact step counter (e.g. '2/5') for the project's running plan, if any."""
+    package_id = await session.scalar(
+        select(ManagedGoal.current_package_id)
+        .where(
+            ManagedGoal.project_id == project_id,
+            ManagedGoal.lifecycle.in_(LIVE_GOAL_LIFECYCLES),
+            ManagedGoal.current_package_id.is_not(None),
+        )
+        .order_by(ManagedGoal.created_at.desc())
+        .limit(1)
+    )
+    if package_id is None:
+        return None
+    row = (
+        await session.execute(
+            select(WorkPackage.status, WorkPackage.head_revision_id, WorkPackage.cursor_ordinal)
+            .where(WorkPackage.id == package_id)
+            .limit(1)
+        )
+    ).first()
+    if row is None:
+        return None
+    status, head_revision_id, cursor_ordinal = row
+    if status is not WorkPackageStatus.RUNNING or head_revision_id is None:
+        return None
+    total = await session.scalar(
+        select(func.count())
+        .select_from(PlanRevisionItem)
+        .where(PlanRevisionItem.plan_revision_id == head_revision_id)
+    )
+    if not total or int(total) < 1:
+        return None
+    total_int = int(total)
+    position = min(max(int(cursor_ordinal or 1), 1), total_int)
+    return f"{position}/{total_int}"
 
 
 async def _thinking_line(

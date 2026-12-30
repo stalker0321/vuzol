@@ -19,13 +19,15 @@ from vuzol.config.models import ProviderProfileConfig
 from vuzol.leadership.persistence import LeadershipInference, LeadershipTurn, ManagedGoal
 from vuzol.storage.base import Base
 from vuzol.storage.models import (
+    PlanRevisionItem,
     ProjectTaskQueueItem,
     Step,
     SupervisedProcess,
     Task,
     TransactionalOutbox,
+    WorkPackage,
 )
-from vuzol.storage.types import DeliveryStatus
+from vuzol.storage.types import DeliveryStatus, ProcessStatus, WorkPackageStatus
 from vuzol.telegram.topic_line import profile_labels, topic_line
 
 PROJECT = "vuzol"
@@ -64,6 +66,8 @@ def session() -> Iterator[Session]:
         Task,
         Step,
         ProjectTaskQueueItem,
+        WorkPackage,
+        PlanRevisionItem,
     ):
         source = Base.metadata.tables[model.__tablename__]
         Table(
@@ -197,3 +201,112 @@ def test_claude_and_agy_profiles_get_short_labels() -> None:
     labels = profile_labels(cast(list[ProviderProfileConfig], profiles))
     assert labels == {"claude-a-opus-medium": "opus·cl-a", "agy-a-neon": "neon·ag-a"}
     assert all(len(f"🧭 Лид думает · {label}") <= 30 for label in labels.values())
+
+
+def _attach_plan(
+    session: Session,
+    goal: ManagedGoal,
+    *,
+    status: WorkPackageStatus,
+    total_items: int,
+    cursor_ordinal: int | None,
+) -> WorkPackage:
+    package_id = uuid.uuid4()
+    revision_id = uuid.uuid4()
+    package = WorkPackage(
+        id=package_id,
+        session_id=goal.discussion_session_id,
+        project_id=PROJECT,
+        managed_goal_id=goal.id,
+        title="Plan",
+        status=status,
+        head_revision_id=revision_id,
+        cursor_ordinal=cursor_ordinal,
+    )
+    session.add(package)
+    for ordinal in range(1, total_items + 1):
+        session.add(
+            PlanRevisionItem(
+                id=uuid.uuid4(),
+                plan_revision_id=revision_id,
+                item_id=uuid.uuid4(),
+                ordinal=ordinal,
+                summary=f"Step {ordinal}",
+                goal=f"Goal {ordinal}",
+                expected_outcome=f"Outcome {ordinal}",
+                allowed_scope="src/",
+            )
+        )
+    goal.current_package_id = package_id
+    session.flush()
+    return package
+
+
+@pytest.mark.anyio
+async def test_running_plan_shows_step_progress_across_states(session: Session) -> None:
+    goal = draft_goal(session)
+    goal.lifecycle = "active"
+    _attach_plan(session, goal, status=WorkPackageStatus.RUNNING, total_items=5, cursor_ordinal=2)
+
+    # Idle active goal shows progress.
+    assert await shown(session) == "🎯 В работе 2/5"  # noqa: RUF001
+
+    # Claimed/thinking lead keeps progress before the model label.
+    claimed_turn(session, goal, "agy-a-neon")
+    assert await shown(session) == "🧭 Лид думает 2/5 · ag-a"
+
+    # Active worker sandbox beats thinking and keeps progress before the model label.
+    task_id, step_id = uuid.uuid4(), uuid.uuid4()
+    session.add(
+        Task(
+            id=task_id,
+            project_id=PROJECT,
+            user_id=1,
+            original_text="work",
+            task_type="code",
+        )
+    )
+    session.add(
+        Step(
+            id=step_id,
+            run_id=uuid.uuid4(),
+            ordinal=1,
+            step_type="execute_code",
+            idempotency_class="idempotent",
+            timeout_seconds=60,
+        )
+    )
+    session.add(
+        SupervisedProcess(
+            id=uuid.uuid4(),
+            task_id=task_id,
+            step_id=step_id,
+            profile_id="pi-opencode-go-c-deepseek",
+            status=ProcessStatus.RUNNING,
+            lease_generation=1,
+            provider_attempt=1,
+            idempotency_key=f"proc:{step_id}",
+            command_envelope_hash="0" * 64,
+            command_envelope={},
+            sandbox_spec_hash="0" * 64,
+            container_runtime="docker",
+            image_digest="sha256:test",
+            working_directory="/workspace",
+        )
+    )
+    session.flush()
+    assert await shown(session, {"pi-opencode-go-c-deepseek": "ds·oc-c"}) == "🔨 Код 2/5 · ds·oc-c"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "status",
+    [WorkPackageStatus.DRAFT, WorkPackageStatus.PAUSED, WorkPackageStatus.COMPLETED],
+)
+async def test_non_running_plan_omits_step_progress(
+    session: Session, status: WorkPackageStatus
+) -> None:
+    goal = draft_goal(session)
+    goal.lifecycle = "active"
+    _attach_plan(session, goal, status=status, total_items=5, cursor_ordinal=2)
+    assert await shown(session) == "🎯 В работе"  # noqa: RUF001

@@ -387,6 +387,14 @@ def render_question(
     )
 
 
+def render_answered_question(question: str, answer: str) -> str:
+    parts = ["✅ **ОТВЕТ ПРИНЯТ · Руководитель**"]
+    if question.strip():
+        parts.append(literal_markdown(owner_text(question)))
+    parts.append(f"**Твой ответ:** {literal_markdown(short_owner_text(answer, 200))}")
+    return "\n\n".join(parts)
+
+
 def render_goal_details(view: Mapping[str, object]) -> str:
     covered, missing = view.get("covered"), view.get("missing")
     done = len(covered) if isinstance(covered, list) else 0

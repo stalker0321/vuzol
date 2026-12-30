@@ -369,6 +369,7 @@ async def answer_question_message(
             if not 0 <= option < len(buttons):
                 return IngressResult(status=IngressStatus.REJECTED, reason="answer_required")
             answer = buttons[option][0]
+        question_text = str((goal.wakeup_condition or {}).get("question") or "")
         receipt = await uow.session.scalar(
             select(LeadershipCommandReceipt).where(
                 LeadershipCommandReceipt.actor_kind == "human",
@@ -392,6 +393,20 @@ async def answer_question_message(
             uow=uow,
         )
         accepted = result.status in {"applied", "duplicate"}
+        if result.status == "applied":
+            from vuzol.leadership.card import render_answered_question
+
+            await enqueue_chat_notice(
+                uow.session,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                key=f"lead:question-answered:{goal.id}:{version}",
+                text=render_answered_question(question_text, answer),
+                markdown=True,
+                projection_role=link.message_role,
+                revision=version + 1,
+                callback_buttons=(),
+            )
         if not accepted:
             await enqueue_chat_notice(
                 uow.session,

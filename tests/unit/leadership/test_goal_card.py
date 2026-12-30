@@ -279,3 +279,13 @@ def test_plan_approval_wording_is_folded(question):
 
     assert is_plan_approval_question(question)
     assert not is_plan_approval_question("Как назвать новый раздел?")
+
+
+def test_render_answered_question_shows_choice_without_prompt_for_buttons() -> None:
+    from vuzol.leadership.card import render_answered_question
+
+    rendered = render_answered_question("Разрешить отправку?", "Да")
+    assert "✅ **ОТВЕТ ПРИНЯТ · Руководитель**" in rendered
+    assert "Разрешить отправку\\?" in rendered
+    assert "**Твой ответ:** Да" in rendered
+    assert "выбери кнопку ниже" not in rendered

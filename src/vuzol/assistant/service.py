@@ -102,6 +102,7 @@ from vuzol.inbox.todos import (
     open_todos,
     todos_view,
 )
+from vuzol.interpretation.ports import TranscriptionUnavailable
 from vuzol.interpretation.service import voice_heard_text
 from vuzol.leadership.card import open_question, reason_text
 from vuzol.leadership.notebooks import NOTEBOOK_BYTES, check_budget
@@ -442,7 +443,10 @@ class AssistantWorker:
         voice = payload.get("voice")
         if voice and not entry.body.strip():
             # Every voice in a burst is heard, even when a later message answers the burst.
-            entry = await self._hear(entry, voice)
+            heard = await self._hear(entry, voice)
+            if heard is None:
+                return
+            entry = heard
         async with self._factory() as session:
             newer = await session.scalar(
                 select(AssistantEntry.id).where(
@@ -535,12 +539,38 @@ class AssistantWorker:
             context.setdefault("research", []).extend(findings)
         raise AssertionError("unreachable")
 
-    async def _hear(self, entry: AssistantEntry, voice: dict[str, Any]) -> AssistantEntry:
+    async def _hear(self, entry: AssistantEntry, voice: dict[str, Any]) -> AssistantEntry | None:
         if self._download is None or self._transcribe is None:
             text = "[голосовое: расшифровка недоступна]"
         else:
-            content = await self._download(str(voice["file_id"]))
-            text = await self._transcribe(content, str(voice.get("mime") or "audio/ogg"))
+            try:
+                content = await self._download(str(voice["file_id"]))
+                text = await self._transcribe(content, str(voice.get("mime") or "audio/ogg"))
+            except TranscriptionUnavailable as error:
+                _LOG.warning(
+                    "assistant.voice_transcription_failed",
+                    extra={"entry_id": str(entry.id), "error": str(error)},
+                )
+                async with self._factory.begin() as session:
+                    stored = await session.get(AssistantEntry, entry.id, with_for_update=True)
+                    assert stored is not None
+                    stored.body = "[голосовое не удалось расшифровать]"
+                    await schedule(
+                        session,
+                        operation="reply",
+                        key=f"assistant:heard-failed:{entry.id}",
+                        payload={
+                            "chat_id": entry.chat_id,
+                            "thread_id": entry.message_thread_id,
+                            "html": (
+                                "Не удалось расшифровать голосовое — сервис распознавания речи "
+                                "вернул ошибку. Проверь ключ доступа или напиши текстом."
+                            ),
+                            "reply_to": entry.telegram_message_id,
+                            "buttons": [],
+                        },
+                    )
+                return None
         async with self._factory.begin() as session:
             stored = await session.get(AssistantEntry, entry.id, with_for_update=True)
             assert stored is not None

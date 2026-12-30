@@ -45,3 +45,33 @@ def test_evidence_not_recorded_reason_text_is_explicit() -> None:
     text = reason_text("evidence_not_recorded")
     assert text != "Руководитель остановился: следующее действие не прошло."
     assert "автоматическая проверка" in text
+
+
+def test_lead_inference_reconciliation_text_is_human_readable(monkeypatch) -> None:
+    import asyncio
+    import uuid
+    from unittest.mock import AsyncMock
+
+    from vuzol.leadership.persistence import ManagedGoal
+    from vuzol.leadership.service import request_owner_recovery
+
+    text = reason_text("lead_inference_reconciliation")
+    assert "прервался" in text
+    assert "исход прошлого обращения" not in text.lower()
+
+    goal = ManagedGoal(
+        id=uuid.uuid4(),
+        project_id="demo",
+        lifecycle="waiting",
+        scope_revision=1,
+        version=2,
+        fence_epoch=1,
+        constraints={},
+        criteria=[],
+    )
+    monkeypatch.setattr("vuzol.leadership.service._enqueue_owner_question", AsyncMock())
+    asyncio.run(request_owner_recovery(AsyncMock(), goal, "lead_inference_reconciliation"))
+    assert goal.wakeup_condition is not None
+    question = str(goal.wakeup_condition["question"])
+    assert "продолжай" in question
+    assert "запусти следующий шаг" not in question

@@ -494,6 +494,7 @@ class _TurnModels:
                     jev_credential=jev_credential,
                     jev_endpoint=jev_endpoint,
                     data_root=self._settings.execution.data_root,
+                    auto_start=self._settings.project_lead.auto_start_plans,
                 )
             try:
                 pins = await self._pins()
@@ -515,6 +516,7 @@ class _TurnModels:
                 jev_credential=jev_credential,
                 jev_endpoint=jev_endpoint,
                 data_root=self._settings.execution.data_root,
+                auto_start=self._settings.project_lead.auto_start_plans,
             )
             fallbacks = self._settings.project_lead.planner_fallback_profile_ids
             for index, fallback_id in enumerate(fallbacks, start=1):
@@ -538,6 +540,7 @@ class _TurnModels:
                     jev_credential=jev_credential,
                     jev_endpoint=jev_endpoint,
                     data_root=self._settings.execution.data_root,
+                    auto_start=self._settings.project_lead.auto_start_plans,
                 )
             outcome = decision.planning_outcome or {}
             if outcome.get("reason") == "planner_quota_exhausted":

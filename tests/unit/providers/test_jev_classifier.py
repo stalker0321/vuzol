@@ -233,3 +233,25 @@ async def test_planning_downgrade_rules(
         jev_endpoint=None,
     )
     assert (items[0]["suggested_risk"], items[0]["needs_approval"]) == expected
+
+
+@pytest.mark.anyio
+async def test_sanity_check_risk_runs_with_auto_start_without_auto_approve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vuzol.leadership.planning import _sanity_check_risk
+
+    async def fake_call(**_: object) -> dict[str, str]:
+        return {"plan_risk": "routine_local_dev"}
+
+    monkeypatch.setattr("vuzol.providers.jev_classifier._call_jev_decisions", fake_call)
+    items: list[dict[str, object]] = [{"suggested_risk": "high", "needs_approval": True}]
+    await _sanity_check_risk(
+        items,
+        request_text="Add Gradle build files on branch",
+        constraints={},
+        jev_credential=SecretStr("sk-jev-test"),
+        jev_endpoint=None,
+        auto_start=True,
+    )
+    assert (items[0]["suggested_risk"], items[0]["needs_approval"]) == ("medium", False)

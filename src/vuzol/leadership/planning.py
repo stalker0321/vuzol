@@ -256,6 +256,7 @@ async def generate_plan(
     jev_credential: SecretStr | None = None,
     jev_endpoint: str | None = None,
     data_root: Path | None = None,
+    auto_start: bool = False,
 ) -> LeadDecision:
     context = current_turn.get()
     assert context is not None
@@ -354,6 +355,7 @@ async def generate_plan(
             constraints=data.get("constraints"),
             jev_credential=jev_credential,
             jev_endpoint=jev_endpoint,
+            auto_start=auto_start,
         )
         return outcome_decision(
             snapshot,
@@ -554,9 +556,10 @@ async def _sanity_check_risk(
     constraints: object,
     jev_credential: SecretStr | None,
     jev_endpoint: str | None,
+    auto_start: bool = False,
 ) -> None:
-    """With auto-approve on, let Jev relax risk flags on routine local development."""
-    if not (isinstance(constraints, dict) and constraints.get("auto_approve_plan")):
+    """With auto-approve or auto-start on, let Jev relax risk flags on routine local development."""
+    if not (auto_start or (isinstance(constraints, dict) and constraints.get("auto_approve_plan"))):
         return
     flagged = [
         item
@@ -667,9 +670,10 @@ def planner_request(
         "the owner answers before any work starts. A plan of ordinary work starts "
         "without the owner, so these flags are what stops a risky one. suggested_risk low: "
         "edits of project files, docs and tests, data processing in the sandbox, reading and "
-        "research; medium: the same work when it is intricate. Set high or privileged and "
+        "research; medium: the same work when it is intricate, or adds local build configs and "
+        "project dependencies on the isolated branch. Set high or privileged and "
         "needs_approval for deploys, server changes, paid services, external effects, secrets, "
-        "new dependencies, deleting data or anything that cannot be undone, and set "
+        "deleting data or anything that cannot be undone, and set "
         "needs_approval when the owner asked to see the plan first. "
         "The owner's card shows one sentence per field, so start expected_outcome with what the "
         "owner gets, allowed_scope with which files change (e.g. 'Меняется только README.md.'), "

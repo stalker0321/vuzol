@@ -1,4 +1,5 @@
 # ruff: noqa: RUF001 - owner-facing Russian text
+from vuzol.leadership.card import reason_text
 from vuzol.leadership.service import evidence_question
 
 CRITERIA = [
@@ -25,3 +26,22 @@ def test_several_are_listed_and_an_unknown_id_still_shows() -> None:
         "Что делаем дальше?",
     ]
     assert evidence_question(None, ["x"]).count("«x»") == 1
+
+
+def test_lead_reply_and_review_notes_replace_generic_template() -> None:
+    question = evidence_question(
+        CRITERIA,
+        ["requested-outcome"],
+        lead_reply="Первый этап готов, Android SDK в среде отсутствует.",
+        review_notes=["Сборка Android не проверялась без JDK."],
+    )
+    assert "Первый этап готов, Android SDK в среде отсутствует." in question
+    assert "Проверка не подтвердила: Сборка Android не проверялась без JDK." in question
+    assert "Принять результат в таком виде или доработать?" in question
+    assert "requested-outcome" not in question
+
+
+def test_evidence_not_recorded_reason_text_is_explicit() -> None:
+    text = reason_text("evidence_not_recorded")
+    assert text != "Руководитель остановился: следующее действие не прошло."
+    assert "автоматическая проверка" in text

@@ -303,7 +303,7 @@ async def build_work_package_plan_card(
     compact = led and package.status is not WorkPackageStatus.DRAFT
     if compact:
         page = 1
-    page_size = max(1, len(items)) if compact else 2 if led else PLAN_PAGE_SIZE
+    page_size = max(1, len(items)) if compact else 10 if led else PLAN_PAGE_SIZE
     page_count = max(1, math.ceil(len(items) / page_size))
     if page > page_count:
         raise WorkPackageProjectionError("page_out_of_range")
@@ -558,20 +558,12 @@ async def build_work_package_plan_card(
                 if isinstance(entry, dict) and isinstance(entry.get("ordinal"), int)
             }
             for item in visible:
-                check = (item.trusted_checks or item.completion_criteria or [""])[0]
-                lines.extend(
-                    (
-                        f"<b>{item.ordinal}. {telegram_html(owner_text(item.summary))}</b>",
-                        "🎯 <b>Результат:</b> "
-                        + telegram_html(owner_sentence(item.expected_outcome)),
-                        "📂 <b>Файлы:</b> "
-                        + telegram_html(owner_sentence(item.allowed_scope, prefer=_FILES_SENTENCE)),
-                        f"🔍 <b>Проверка:</b> {telegram_html(owner_sentence(check))}",
-                    )
-                )
                 kind_label = card_label(parse_work_kind(item.work_kind))
-                if kind_label is not None:
-                    lines.append(f"🧩 <b>Тип:</b> {telegram_html(kind_label)}")
+                prefix = f"{telegram_html(kind_label)}: " if kind_label is not None else ""
+                lines.append(
+                    f"<b>{item.ordinal}.</b> {prefix}"
+                    f"{telegram_html(short_owner_text(item.summary, width=180))}"
+                )
                 override_line = _format_item_override_line(
                     raw_items_by_ordinal.get(item.ordinal, {})
                 )
@@ -590,13 +582,11 @@ async def build_work_package_plan_card(
                     else None
                 )
                 warning = warning or {
-                    "medium": "Есть риск, который нужно учесть перед запуском.",
                     "high": "Планировщик отметил высокий риск.",
                     "privileged": "Потребуются дополнительные разрешения.",
                 }.get(item.suggested_risk.value)
                 if warning:
                     lines.append("⚠️ <b>Важно:</b> " + telegram_html(warning))
-                lines.append("")
         else:
             lines.extend(
                 f"<b>{item.ordinal}.</b> {telegram_html(item.summary)}" for item in visible

@@ -19,6 +19,9 @@ _SETTLED = frozenset({"completed", "cancelled"})
 _ESCAPES = str.maketrans({character: "\\" + character for character in punctuation})
 _REASONS = {
     "owner": "Нужно твоё решение, чтобы продолжить.",
+    "evidence_not_recorded": (
+        "Нужно твоё решение: автоматическая проверка не подтвердила результат."
+    ),
     "owner_pause": "Ты поставил работу на паузу.",
     "lead_pause": "Руководитель поставил работу на паузу и ждёт твоего решения.",
     "delegation_revoked": "Разрешение руководителю отозвано.",

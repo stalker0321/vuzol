@@ -132,3 +132,33 @@ async def test_finished_verification_without_verdict_asks_instead_of_looping(
     assert outcome.reason == "evidence_not_recorded"
     h.enqueue.assert_not_awaited()
     assert "вердикта не дала" in h.goal.wakeup_condition["question"]
+
+
+@pytest.mark.anyio
+async def test_missing_evidence_includes_lead_reply_and_review_notes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _setup(monkeypatch, pending=False)
+    wakeup_id = uuid.uuid4()
+    h.ctx.claim = SimpleNamespace(wakeup_id=wakeup_id)
+    h.ctx.session.scalar = AsyncMock(
+        return_value={"reply": "Этап готов, но без JDK сборку не проверить."}
+    )
+
+    async def _scalars(stmt: object) -> list[object]:
+        if "managed_goal_evidence" in str(stmt):
+            return [
+                SimpleNamespace(
+                    observation={"verdict": {"explanation": "Нет запуска Gradle в песочнице."}}
+                )
+            ]
+        return []
+
+    h.ctx.session.scalars = AsyncMock(side_effect=_scalars)
+    outcome = await h.service._propose_completion(h.ctx)
+    assert outcome.status is CommandStatus.WAITING
+    assert outcome.reason == "evidence_not_recorded"
+    question = h.goal.wakeup_condition["question"]
+    assert "Этап готов, но без JDK сборку не проверить." in question
+    assert "Проверка не подтвердила: Нет запуска Gradle в песочнице." in question
+    assert "Принять результат в таком виде или доработать?" in question

@@ -784,7 +784,19 @@ class LeadershipCommandService:
                         kind="goal_verify",
                     )
                     return _Outcome(CommandStatus.APPLIED, "verification_enqueued", {}, goal)
-        question = evidence_question(goal.criteria, assessment.missing, note=note)
+        lead_reply = await _turn_lead_reply(session, goal.id, ctx)
+        review_notes = (
+            await _completion_review_notes(session, goal, head, assessment.missing)
+            if head is not None and assessment.missing
+            else ()
+        )
+        question = evidence_question(
+            goal.criteria,
+            assessment.missing,
+            note=note,
+            lead_reply=lead_reply,
+            review_notes=review_notes,
+        )
         goal.wakeup_condition = {
             "kind": "owner",
             "missing": list(assessment.missing),
@@ -2429,12 +2441,97 @@ def _version_of(result: Mapping[str, Any]) -> int | None:
     return version if isinstance(version, int) else None
 
 
-def evidence_question(criteria: object, missing: Sequence[str], *, note: str | None = None) -> str:
+async def _turn_lead_reply(
+    session: AsyncSession, goal_id: uuid.UUID, ctx: _CommandContext
+) -> str | None:
+    command = getattr(ctx, "command", None)
+    payload = getattr(command, "payload", None)
+    if isinstance(payload, Mapping):
+        direct = payload.get("lead_reply")
+        if isinstance(direct, str) and direct.strip():
+            return direct.strip()
+    claim = getattr(ctx, "claim", None)
+    wakeup_id = getattr(claim, "wakeup_id", None)
+    if not isinstance(wakeup_id, uuid.UUID):
+        return None
+    from vuzol.leadership.persistence import LeadershipTurn
+
+    decision = await session.scalar(
+        select(LeadershipTurn.decision).where(
+            LeadershipTurn.goal_id == goal_id,
+            LeadershipTurn.wakeup_id == wakeup_id,
+        )
+    )
+    if isinstance(decision, Mapping):
+        reply = decision.get("reply")
+        if isinstance(reply, str) and reply.strip():
+            return reply.strip()
+    return None
+
+
+async def _completion_review_notes(
+    session: AsyncSession,
+    goal: ManagedGoal,
+    head: str,
+    missing: Sequence[str],
+) -> tuple[str, ...]:
+    from vuzol.leadership.evidence import GOAL_HEAD_CHECKER
+
+    rows = await session.scalars(
+        select(ManagedGoalEvidence).where(
+            ManagedGoalEvidence.goal_id == goal.id,
+            ManagedGoalEvidence.scope_revision == goal.scope_revision,
+            ManagedGoalEvidence.result_commit == head,
+            ManagedGoalEvidence.checker == GOAL_HEAD_CHECKER,
+            ManagedGoalEvidence.criterion_id.in_(tuple(missing)),
+        )
+    )
+    notes: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        observation = getattr(row, "observation", None)
+        verdict = observation.get("verdict") if isinstance(observation, Mapping) else None
+        explanation = verdict.get("explanation") if isinstance(verdict, Mapping) else None
+        if isinstance(explanation, str):
+            text = explanation.strip()
+            if text and text not in seen:
+                seen.add(text)
+                notes.append(text)
+    return tuple(notes)
+
+
+def evidence_question(
+    criteria: object,
+    missing: Sequence[str],
+    *,
+    note: str | None = None,
+    lead_reply: str | None = None,
+    review_notes: Sequence[str] = (),
+) -> str:
     """Name unconfirmed criteria by what the owner asked for, never by their identifiers.
 
     Live 2026-11-03: the owner was asked about "requested-outcome", an internal id.
+    When the lead already explained the result or the reviewer recorded why verification
+    did not pass, show those instead of a generic template.
     """
     from vuzol.leadership.text import short_owner_text
+
+    cleaned_reply = lead_reply.strip() if isinstance(lead_reply, str) else ""
+    cleaned_notes = [
+        item.strip() for item in review_notes if isinstance(item, str) and item.strip()
+    ]
+    if cleaned_reply or cleaned_notes:
+        parts: list[str] = []
+        if cleaned_reply:
+            parts.append(short_owner_text(cleaned_reply, width=800))
+        if cleaned_notes:
+            parts.append(
+                "Проверка не подтвердила: " + short_owner_text("; ".join(cleaned_notes), width=400)
+            )
+        if note:
+            parts.append(note)
+        parts.append("Принять результат в таком виде или доработать?")
+        return "\n\n".join(parts)
 
     described = (
         {

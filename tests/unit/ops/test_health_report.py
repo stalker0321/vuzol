@@ -203,7 +203,7 @@ def test_plan_alert_message_deduplicates_and_announces_recovery() -> None:
     assert msg.startswith("🚨")
     assert "🔴 Зависших шагов: 2" in msg
     assert "🟡 vuzol-applier.service: перезапусков 3" in msg
-    assert active == sorted([fail.text, warn.text])
+    assert active == ["vuzol-applier.service: перезапусков", "Зависших шагов"]
 
     # Unchanged active set emits nothing.
     msg2, active2 = health_report.plan_alert_message([fail, warn], active)
@@ -213,7 +213,7 @@ def test_plan_alert_message_deduplicates_and_announces_recovery() -> None:
     # Partial recovery stays silent but shrinks tracked active set.
     msg3, active3 = health_report.plan_alert_message([warn], active)
     assert msg3 is None
-    assert active3 == [warn.text]
+    assert active3 == ["vuzol-applier.service: перезапусков"]
 
     # Full recovery emits quiet green notice.
     msg4, active4 = health_report.plan_alert_message([], active3)
@@ -224,6 +224,71 @@ def test_plan_alert_message_deduplicates_and_announces_recovery() -> None:
     msg5, active5 = health_report.plan_alert_message([], [])
     assert msg5 is None
     assert active5 == []
+
+
+def test_plan_alert_message_ignores_changing_counts_and_legacy_state() -> None:
+    legacy = [
+        "vuzol-executor.service: перезапусков 687",
+        "Сообщения не доставлены за сутки: telegram: 1, work_package_projection: 1",
+        "Зависших шагов: 2",
+        "Диск занят на 92%",
+        "Бэкапа не было 27 ч",
+    ]
+    updated = [
+        Finding("warn", "vuzol-executor.service: перезапусков 689"),
+        Finding(
+            "warn",
+            "Сообщения не доставлены за сутки: telegram: 5, work_package_projection: 3",
+        ),
+        Finding("fail", "Зависших шагов: 7"),
+        Finding("fail", "Диск занят на 95%"),
+        Finding("fail", "Бэкапа не было 31 ч"),
+    ]
+
+    msg, active = health_report.plan_alert_message(updated, legacy)
+    assert msg is None
+    assert active == [
+        "vuzol-executor.service: перезапусков",
+        "Бэкапа не было",
+        "Диск занят",
+        "Зависших шагов",
+        "Сообщения не доставлены за сутки: telegram, work_package_projection",
+    ]
+
+    # A new destination in undelivered or a new failing service alerts again.
+    msg_new_dest, active_new_dest = health_report.plan_alert_message(
+        [
+            Finding(
+                "warn",
+                "Сообщения не доставлены за сутки: "
+                "telegram: 5, work_package_projection: 3, email: 1",
+            )
+        ],
+        active,
+    )
+    assert msg_new_dest is not None
+    assert "email: 1" in msg_new_dest
+    assert active_new_dest == [
+        "Сообщения не доставлены за сутки: telegram, work_package_projection, email"
+    ]
+
+    msg_new_svc, active_new_svc = health_report.plan_alert_message(
+        [
+            Finding("warn", "vuzol-executor.service: перезапусков 690"),
+            Finding("warn", "vuzol-applier.service: перезапусков 2"),
+        ],
+        active,
+    )
+    assert msg_new_svc is not None
+    assert "vuzol-applier.service: перезапусков 2" in msg_new_svc
+    assert active_new_svc == [
+        "vuzol-applier.service: перезапусков",
+        "vuzol-executor.service: перезапусков",
+    ]
+
+    msg_ok, active_ok = health_report.plan_alert_message([], active_new_svc)
+    assert msg_ok == "🟢 <b>Vuzol: оперативные алерты сняты</b>"
+    assert active_ok == []
 
 
 def test_alert_state_roundtrip_and_corrupt_recovery(tmp_path) -> None:

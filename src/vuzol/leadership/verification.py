@@ -209,11 +209,8 @@ class GoalVerifier:
         if self._fallback_round > 0:
             review_key = f"{review_key}:r{self._fallback_round}"
         invocation_id = uuid.uuid5(claim.wakeup_id, review_key)
-        result = await invoke(
-            self._factory,
-            self._profile,
-            self._adapter,
-            ProviderRequest(
+        try:
+            request = ProviderRequest(
                 task_id=invocation_id,
                 run_id=invocation_id,
                 step_id=invocation_id,
@@ -230,7 +227,14 @@ class GoalVerifier:
                 max_output_tokens=output_tokens,
                 reserved_cost_units=Decimal(0),
                 reserved_quota_units=Decimal(0),
-            ),
+            )
+        except ValidationError as error:
+            raise LeadModelUnavailable("goal_review_context_limit") from error
+        result = await invoke(
+            self._factory,
+            self._profile,
+            self._adapter,
+            request,
             purpose="project_goal_review",
             limits=self._limits,
             round=self._fallback_round,

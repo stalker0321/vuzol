@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import subprocess
 from collections import Counter
 from collections.abc import Collection, Sequence
@@ -260,14 +261,43 @@ def evaluate_alerts(host: HostFacts, db: DatabaseFacts, *, now: datetime) -> lis
     return urgent
 
 
+_RESTARTS_RE = re.compile(r"^(.+: перезапусков) \d+$")
+_UNDELIVERED_RE = re.compile(r"^Сообщения не доставлены за сутки: (.+)$")
+_UNDELIVERED_ITEM_COUNT_RE = re.compile(r":\s*\d+$")
+_STUCK_STEPS_RE = re.compile(r"^Зависших шагов: \d+$")
+_DISK_USED_RE = re.compile(r"^Диск занят на \d+%$")
+_BACKUP_MISSING_RE = re.compile(r"^Бэкапа не было .+$")
+
+
+def alert_fingerprint(text: str) -> str:
+    """Normalize volatile counters/ages so ongoing incidents do not re-alert."""
+
+    if match := _RESTARTS_RE.match(text):
+        return match.group(1)
+    if match := _UNDELIVERED_RE.match(text):
+        items = [
+            _UNDELIVERED_ITEM_COUNT_RE.sub("", item.strip()) for item in match.group(1).split(",")
+        ]
+        return f"Сообщения не доставлены за сутки: {', '.join(items)}"
+    if _STUCK_STEPS_RE.match(text):
+        return "Зависших шагов"
+    if _DISK_USED_RE.match(text):
+        return "Диск занят"
+    if _BACKUP_MISSING_RE.match(text):
+        return "Бэкапа не было"
+    return text
+
+
 def plan_alert_message(
     alerts: Sequence[Finding], previous_active: Sequence[str]
 ) -> tuple[str | None, list[str]]:
     """Decide whether to emit an alert or recovery message without repeating noise."""
 
-    current = sorted({finding.text for finding in alerts})
-    previous = set(previous_active)
-    new_findings = [finding for finding in alerts if finding.text not in previous]
+    current = sorted({alert_fingerprint(finding.text) for finding in alerts})
+    previous = {alert_fingerprint(item) for item in previous_active}
+    new_findings = [
+        finding for finding in alerts if alert_fingerprint(finding.text) not in previous
+    ]
     if new_findings:
         worst = "fail" if any(f.level == "fail" for f in alerts) else "warn"
         icon = {"fail": "🔴", "warn": "🟡"}

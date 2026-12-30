@@ -108,3 +108,125 @@ def test_review_body_trims_an_old_oversized_snapshot():
     body = review_body(goal, "a" * 40, files, None, "+x\n" * 40_000)
     assert len(json.dumps(body, ensure_ascii=False)) < 40_000 - 3_000
     assert "src/m0.py" in body["files"]
+
+
+def test_goal_verifier_invokes_adapter_for_prompt_with_outputs_over_40k(monkeypatch):
+    import uuid
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from tests.unit.providers.test_pi_adapter import profile as pi_profile
+
+    from vuzol.config.models import ProviderRole
+    from vuzol.config.settings import HardLimits
+    from vuzol.leadership import verification as verification_mod
+    from vuzol.leadership.evidence import PENDING_CHECKER, observation_digest
+    from vuzol.leadership.fencing import TurnClaim
+    from vuzol.leadership.verification import GoalVerifier
+    from vuzol.providers.domain import NormalizedUsage, ProviderResult, ProviderResultStatus
+
+    goal_id = uuid.uuid4()
+    head = "a" * 40
+    criteria = [{"id": "c1", "description": "Работает"}]
+    files = {
+        "src/m0.py": "x" * 12_000,
+        "src/m1.py": "y" * 7_500,
+    }
+    changes = "diff --git a/src/m0.py b/src/m0.py\n" + ("+z = 1\n" * 1_500)
+    validation = [{"evidence_path": "runtime/validation/1", "command": "pytest", "exit_code": 0}]
+    outputs = [{"evidence_path": "runtime/outputs/1", "summary": "ok " * 1_500}]
+    digest = observation_digest(files, validation, changes, outputs)
+
+    goal = SimpleNamespace(
+        id=goal_id,
+        lifecycle="active",
+        scope_revision=1,
+        fence_epoch=1,
+        original_request="Сделать " * 600,
+        scope_text="Описание " * 600,
+        criteria=criteria,
+        constraints={},
+    )
+    row = SimpleNamespace(
+        id=uuid.uuid4(),
+        criterion_id="c1",
+        description="Работает",
+        artifact_digest=digest,
+        observation={
+            "files": files,
+            "runtime_validation": validation,
+            "changes": changes,
+            "outputs": outputs,
+        },
+        verdict="pending",
+        checker=PENDING_CHECKER,
+        explanation="",
+        evidence_paths=[],
+    )
+
+    class _FakeSession:
+        async def get(self, model, key, **_kwargs):
+            if key == goal_id:
+                return goal
+            if key == row.id:
+                return row
+            return None
+
+        async def scalars(self, _stmt):
+            return [row]
+
+        def add(self, _obj):
+            return None
+
+    class _FakeFactory:
+        @asynccontextmanager
+        async def __call__(self):
+            yield _FakeSession()
+
+        begin = __call__
+
+    monkeypatch.setattr(verification_mod, "_current_head", AsyncMock(return_value=head))
+    monkeypatch.setattr(verification_mod, "claim_current", AsyncMock(return_value=True))
+
+    captured_requests = []
+
+    async def _fake_invoke(_factory, _profile, _adapter, request, **_kwargs):
+        captured_requests.append(request)
+        return ProviderResult(
+            status=ProviderResultStatus.SUCCEEDED,
+            adapter_version="test-v1",
+            structured_output={
+                "result_commit": head,
+                "criteria": [
+                    {
+                        "criterion_id": "c1",
+                        "verdict": "pass",
+                        "explanation": "ok",
+                        "evidence_paths": ["src/m0.py"],
+                    }
+                ],
+            },
+            usage=NormalizedUsage(duration_ms=10),
+        )
+
+    monkeypatch.setattr(verification_mod, "invoke", _fake_invoke)
+    reviewer_profile = pi_profile().model_copy(
+        update={
+            "roles": frozenset({ProviderRole.REVIEWER}),
+            "context_limit": 200_000,
+            "output_limit": 4_000,
+        }
+    )
+    verifier = GoalVerifier(
+        _FakeFactory(),
+        reviewer_profile,
+        AsyncMock(),
+        limits=HardLimits(),
+    )
+    claim = TurnClaim(goal_id, uuid.uuid4(), "worker", 1, 1)
+    assert PENDING_CHECKER == "goal_snapshot_v2"
+    asyncio.run(verifier.verify(goal_id, claim=claim))
+    assert len(captured_requests) == 1
+    prompt_len = len(captured_requests[0].original_input or "")
+    assert 40_000 < prompt_len <= 46_000
+    assert captured_requests[0].role is ProviderRole.REVIEWER

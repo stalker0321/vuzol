@@ -463,6 +463,44 @@ def dashboard_revision_for(html_body: str, *, rich_html: str | None = None) -> i
     return int(digest[:8], 16) % (2**31 - 1) or 1
 
 
+def _dashboard_task_icon(status: TaskStatus) -> str:
+    if status in {
+        TaskStatus.EXECUTING,
+        TaskStatus.VALIDATING,
+        TaskStatus.REVIEWING,
+        TaskStatus.RETRYING,
+    }:
+        return "🔨"
+    if status in {TaskStatus.WAITING_APPROVAL, TaskStatus.AWAITING_USER}:
+        return "⏳"
+    if status is TaskStatus.PAUSED:
+        return "⏸"
+    if status in {TaskStatus.BLOCKED, TaskStatus.QUOTA_EXHAUSTED}:
+        return "🔴"
+    return "⚙️"
+
+
+async def _task_plan_progress(session: AsyncSession, task_id: uuid.UUID) -> str | None:
+    row = (
+        await session.execute(
+            select(MaterializationLink.ordinal, MaterializationLink.plan_revision_id)
+            .where(MaterializationLink.task_id == task_id)
+            .limit(1)
+        )
+    ).first()
+    if row is None:
+        return None
+    ordinal, plan_revision_id = row
+    total = await session.scalar(
+        select(func.count())
+        .select_from(PlanRevisionItem)
+        .where(PlanRevisionItem.plan_revision_id == plan_revision_id)
+    )
+    if not total or int(total) < 1:
+        return None
+    return f"{int(ordinal)}/{int(total)}"
+
+
 async def build_project_status_dashboard(
     session: AsyncSession,
     chat_id: int,
@@ -517,9 +555,12 @@ async def build_project_status_dashboard(
                 project_label = project_names[project_id]
             else:
                 project_label = project_id or "без проекта"
+            icon = _dashboard_task_icon(task.status)
+            progress = await _task_plan_progress(session, task.id)
+            step = f" · {progress}" if progress else ""
             lines.append(
-                f"• <b>{telegram_html(project_label)}</b> · "
-                f"#{telegram_html(task_number_label(task))} · {telegram_html(model)}"
+                f"{icon} <b>{telegram_html(project_label)}</b> · "
+                f"#{telegram_html(task_number_label(task))}{step} · {telegram_html(model)}"
             )
             lines.append(f"  {telegram_html(task_sense_sentence(task))}")
 

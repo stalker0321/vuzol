@@ -90,6 +90,10 @@ async def test_dashboard_surfaces_project_default_executor_pin() -> None:
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr("vuzol.telegram.projections._active_executor_profile", fake_active)
     monkeypatch.setattr("vuzol.telegram.projections._latest_step_model", fake_step_model)
+    monkeypatch.setattr(
+        "vuzol.telegram.projections._task_plan_progress",
+        AsyncMock(return_value="2/5"),
+    )
     monkeypatch.setattr("vuzol.telegram.projections.load_preference", fake_pref)
     monkeypatch.setattr(
         "vuzol.telegram.projections.load_subscription_limits",
@@ -119,8 +123,20 @@ async def test_dashboard_surfaces_project_default_executor_pin() -> None:
         assert renamed.revision != changed.revision
     finally:
         monkeypatch.undo()
-    assert "• <b>Bill Buddy</b> · #200001 · Grok (по умолчанию для проекта)" in card.html
+    assert "🔨 <b>Bill Buddy</b> · #200001 · 2/5 · Grok (по умолчанию для проекта)" in card.html
     assert "Модель:" not in card.html
+
+
+def test_dashboard_task_icons_reflect_real_state() -> None:
+    from vuzol.telegram.projections import _dashboard_task_icon
+
+    assert _dashboard_task_icon(TaskStatus.EXECUTING) == "🔨"
+    assert _dashboard_task_icon(TaskStatus.VALIDATING) == "🔨"
+    assert _dashboard_task_icon(TaskStatus.WAITING_APPROVAL) == "⏳"
+    assert _dashboard_task_icon(TaskStatus.AWAITING_USER) == "⏳"
+    assert _dashboard_task_icon(TaskStatus.PAUSED) == "⏸"
+    assert _dashboard_task_icon(TaskStatus.BLOCKED) == "🔴"
+    assert _dashboard_task_icon(TaskStatus.PLANNED) == "⚙️"
 
 
 def test_model_label_is_friendly() -> None:

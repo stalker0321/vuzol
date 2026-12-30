@@ -291,6 +291,53 @@ def test_plan_alert_message_ignores_changing_counts_and_legacy_state() -> None:
     assert active_ok == []
 
 
+def test_run_alerts_mirrors_only_new_fail_alerts_to_attention_topic(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vuzol.cli import health_report as cli_hr
+
+    sent: list[tuple[str, int | None]] = []
+
+    async def fake_send(text: str, *, thread_id: int | None = None) -> None:
+        sent.append((text, thread_id))
+
+    async def fake_collect(**_kwargs: object) -> tuple[HostFacts, DatabaseFacts, datetime]:
+        return host, db, NOW
+
+    monkeypatch.setenv("VUZOL_HEALTH_ATTENTION_THREAD_ID", "7")
+    monkeypatch.setattr(cli_hr, "_send", fake_send)
+    monkeypatch.setattr(cli_hr, "_collect", fake_collect)
+    state_file = tmp_path / "alert-state.json"
+
+    # Warn-only alert stays in System topic only.
+    host = healthy_host(services={"vuzol-executor.service": UnitState("active", restarts=3)})
+    db = DatabaseFacts()
+    cli_hr._run_alerts(
+        services=("vuzol-executor.service",),
+        backup_unit="vuzol-backup.service",
+        usage_dir=None,
+        containers_file=None,
+        state_file=state_file,
+        dry_run=False,
+    )
+    assert len(sent) == 1
+    assert sent[0][1] is None
+
+    # New red (fail) alert mirrors to attention thread 7.
+    sent.clear()
+    host = healthy_host(services={"vuzol-executor.service": UnitState("failed")})
+    cli_hr._run_alerts(
+        services=("vuzol-executor.service",),
+        backup_unit="vuzol-backup.service",
+        usage_dir=None,
+        containers_file=None,
+        state_file=state_file,
+        dry_run=False,
+    )
+    assert [thread for _, thread in sent] == [None, 7]
+    assert "🔴" in sent[1][0]
+
+
 def test_alert_state_roundtrip_and_corrupt_recovery(tmp_path) -> None:
     state_file = tmp_path / "nested" / "state.json"
     assert health_report.load_alert_state(state_file) == []

@@ -16,6 +16,7 @@ from vuzol.ops.health_report import (
     TUNNEL_PATTERNS,
     DatabaseFacts,
     HostFacts,
+    alert_fingerprint,
     database_facts,
     evaluate,
     evaluate_alerts,
@@ -113,7 +114,8 @@ def _run_alerts(
         )
     )
     previous = load_alert_state(state_file) if state_file is not None else []
-    message, next_active = plan_alert_message(evaluate_alerts(host, db, now=now), previous)
+    alerts = evaluate_alerts(host, db, now=now)
+    message, next_active = plan_alert_message(alerts, previous)
     if message is None:
         if state_file is not None and not dry_run and next_active != previous:
             save_alert_state(state_file, next_active)
@@ -122,6 +124,17 @@ def _run_alerts(
         print(message)
         return
     asyncio.run(_send(message))
+    attention_thread = os.environ.get("VUZOL_HEALTH_ATTENTION_THREAD_ID", "").strip()
+    previous_fps = {alert_fingerprint(item) for item in previous}
+    if (
+        attention_thread
+        and message.startswith("🚨")
+        and any(
+            finding.level == "fail" and alert_fingerprint(finding.text) not in previous_fps
+            for finding in alerts
+        )
+    ):
+        asyncio.run(_send(message, thread_id=int(attention_thread)))
     if state_file is not None:
         save_alert_state(state_file, next_active)
 
@@ -174,14 +187,17 @@ async def _report(
     return render(evaluate(host, db, now=now))
 
 
-async def _send(text: str) -> None:
+async def _send(text: str, *, thread_id: int | None = None) -> None:
     token = os.environ["VUZOL_TELEGRAM_BOT_TOKEN"]
+    target_thread = (
+        thread_id if thread_id is not None else int(os.environ["VUZOL_HEALTH_THREAD_ID"])
+    )
     async with httpx.AsyncClient(timeout=20) as client:
         response = await client.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
             json={
                 "chat_id": int(os.environ["VUZOL_HEALTH_CHAT_ID"]),
-                "message_thread_id": int(os.environ["VUZOL_HEALTH_THREAD_ID"]),
+                "message_thread_id": target_thread,
                 "text": text,
                 "parse_mode": "HTML",
                 "disable_notification": text.startswith("🟢"),

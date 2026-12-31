@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from datetime import datetime, time, timedelta
+from html import escape
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -99,6 +100,11 @@ _OFFER_RULES = (
     "confirmation, cancellation): anticipate the action and propose kind email with a ready "
     "draft in email (to, subject, body in the email's language) AND show a concise draft summary "
     "in text (who, subject, gist) so the owner can send it with one tap.\n"
+    "- NEVER create kind email if the recipient is a noreply/no-reply/do-not-reply address "
+    "(e.g. Booking.com or automated platform notifications) or if the reply needs personal "
+    "details you do not have (phone number, address, booking choice): NEVER put placeholders "
+    "like [insert phone] in a draft — use kind notice instead so the owner replies in the "
+    "service/app.\n"
     "- Urgent time-sensitive one-off links: data exports ready for download (e.g. ChatGPT / "
     "OpenAI / Google Takeout data export), expiring archive links, verification/confirmation "
     "links or invites — ALWAYS surface as kind notice with a clear warning that export/download "
@@ -125,6 +131,66 @@ _OFFER_RULES = (
     "No offers is the usual and right answer. label names the thing in a few words "
     "(«Концерт 12.12», «Отказ Roboflow», «Spotify»)."
 )
+
+_NOREPLY_LOCAL = re.compile(
+    r"^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|bounces?"
+    r"|auto[-_.]?reply|notifications?)(?:[+.].*)?$"
+)
+_PLACEHOLDER_BRACKET = re.compile(
+    r"\[[^\]\n]{1,80}"
+    r"(?:встав|укаж|напиш|введ|ваш|твой|номер|телефон|имя|фамили|адрес|дата"
+    r"|insert|enter|your |phone|number|name|placeholder|todo|tbd|xxx)"
+    r"[^\]\n]{0,80}\]",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_BRACKET_PREFIX = re.compile(
+    r"\["
+    r"(?:встав|укаж|напиш|введ|ваш|твой|номер|телефон|имя|фамили|адрес|дата"
+    r"|insert|enter|your |phone|number|name|placeholder|todo|tbd|xxx)"
+    r"[^\]\n]{0,80}\]",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_ANGLE = re.compile(
+    r"<[^>\n]{0,80}"
+    r"(?:phone|number|номер|телефон|встав|укаж|your |insert|name|имя|placeholder)"
+    r"[^>\n]{0,80}>",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_CURLY = re.compile(r"\{\{[^}\n]{1,80}\}\}")
+_PLACEHOLDER_TOKEN = re.compile(r"\b(?:TODO|TBD|XXX)\b")
+
+
+def is_noreply_address(address: str) -> bool:
+    local = address.strip().lower().partition("@")[0]
+    return bool(_NOREPLY_LOCAL.match(local))
+
+
+def draft_has_placeholder(draft: EmailDraft) -> bool:
+    combined = f"{draft.subject}\n{draft.body}"
+    return bool(
+        _PLACEHOLDER_BRACKET.search(combined)
+        or _PLACEHOLDER_BRACKET_PREFIX.search(combined)
+        or _PLACEHOLDER_ANGLE.search(combined)
+        or _PLACEHOLDER_CURLY.search(combined)
+        or _PLACEHOLDER_TOKEN.search(combined)
+    )
+
+
+def email_draft_block_reason(draft: EmailDraft) -> Literal["noreply", "placeholder"] | None:
+    if is_noreply_address(draft.to):
+        return "noreply"
+    if draft_has_placeholder(draft):
+        return "placeholder"
+    return None
+
+
+def format_email_draft_html(draft: EmailDraft) -> str:
+    return (
+        f"<blockquote><b>Кому:</b> {escape(draft.to)}\n"
+        f"<b>Тема:</b> {escape(draft.subject)}\n\n"
+        f"{escape(draft.body)}</blockquote>"
+    )
+
 
 MAIL_PROMPT = (
     "You read the owner's new email for their personal assistant and find what they should "

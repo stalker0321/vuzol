@@ -45,6 +45,8 @@ from vuzol.assistant.mail import (
     Briefing,
     MailOffers,
     Offer,
+    email_draft_block_reason,
+    format_email_draft_html,
     hide_codes,
     mail_query,
     mail_view,
@@ -303,6 +305,13 @@ def plan_html(
 
 class TopicController(Protocol):
     async def __call__(self, *, chat_id: int, thread_id: int) -> None: ...
+
+
+def _render_offer_html(offer: Offer) -> str:
+    base = f"• {telegram_markdown_html(offer.text)}"
+    if offer.email is not None:
+        return f"{base}\n{format_email_draft_html(offer.email)}"
+    return base
 
 
 class AssistantWorker:
@@ -1499,6 +1508,14 @@ class AssistantWorker:
 
     async def _send_email(self, draft: EmailDraft) -> str:
         assert self._google is not None
+        block = email_draft_block_reason(draft)
+        if block == "noreply":
+            return (
+                f"⚠️ Не отправляю письмо на {draft.to}: это автоматический адрес без ответа "
+                "(noreply). Ответь через сайт или приложение сервиса."
+            )
+        if block == "placeholder":
+            return "⚠️ Не отправляю письмо: в тексте остались незаполненные заглушки."
         try:
             await self._google.send_email(to=draft.to, subject=draft.subject, body=draft.body)
         except GoogleError as error:
@@ -1804,12 +1821,22 @@ class AssistantWorker:
         }
 
     def _usable(self, offers: Sequence[Offer], until: datetime) -> list[Offer]:
-        return [
-            without_codes_in_offer(offer)
-            for offer in offers
-            if (offer.expires_at is None or offer.expires_at > until)
-            and self._complete(offer, until)
-        ]
+        usable: list[Offer] = []
+        for offer in offers:
+            if not (
+                (offer.expires_at is None or offer.expires_at > until)
+                and self._complete(offer, until)
+            ):
+                continue
+            cleaned = without_codes_in_offer(offer)
+            if (
+                cleaned.kind == "email"
+                and cleaned.email is not None
+                and email_draft_block_reason(cleaned.email) is not None
+            ):
+                cleaned = cleaned.model_copy(update={"kind": "notice", "email": None})
+            usable.append(cleaned)
+        return usable
 
     @staticmethod
     def _complete(offer: Offer, until: datetime) -> bool:
@@ -1917,7 +1944,7 @@ class AssistantWorker:
                     [
                         f"<b>{escape(header)}</b>",
                         *([telegram_markdown_html(intro)] if intro else []),
-                        *(f"• {telegram_markdown_html(offer.text)}" for offer in offers),
+                        *(_render_offer_html(offer) for offer in offers),
                     ]
                 ),
                 "reply_to": None,

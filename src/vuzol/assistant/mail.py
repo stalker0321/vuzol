@@ -104,7 +104,9 @@ _OFFER_RULES = (
     "(e.g. Booking.com or automated platform notifications) or if the reply needs personal "
     "details you do not have (phone number, address, booking choice): NEVER put placeholders "
     "like [insert phone] in a draft — use kind notice instead so the owner replies in the "
-    "service/app.\n"
+    "service/app. When a notice includes a suggested reply text for the owner to paste "
+    "manually, put that reply text in a fenced code block (``` ... ```) — never a blockquote "
+    "(>) — so it copies with one tap on mobile.\n"
     "- Urgent time-sensitive one-off links: data exports ready for download (e.g. ChatGPT / "
     "OpenAI / Google Takeout data export), expiring archive links, verification/confirmation "
     "links or invites — ALWAYS surface as kind notice with a clear warning that export/download "
@@ -186,9 +188,9 @@ def email_draft_block_reason(draft: EmailDraft) -> Literal["noreply", "placehold
 
 def format_email_draft_html(draft: EmailDraft) -> str:
     return (
-        f"<blockquote><b>Кому:</b> {escape(draft.to)}\n"
-        f"<b>Тема:</b> {escape(draft.subject)}\n\n"
-        f"{escape(draft.body)}</blockquote>"
+        f"<b>Кому:</b> {escape(draft.to)}\n"
+        f"<b>Тема:</b> {escape(draft.subject)}\n"
+        f"<pre>{escape(draft.body)}</pre>"
     )
 
 

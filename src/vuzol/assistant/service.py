@@ -1834,7 +1834,11 @@ class AssistantWorker:
                 and cleaned.email is not None
                 and email_draft_block_reason(cleaned.email) is not None
             ):
-                cleaned = cleaned.model_copy(update={"kind": "notice", "email": None})
+                body = cleaned.email.body.strip().replace("```", "")
+                text = cleaned.text
+                if body and "```" not in text and len(text) + len(body) + 10 <= 900:
+                    text = f"{text}\n\n```\n{body}\n```"
+                cleaned = cleaned.model_copy(update={"kind": "notice", "email": None, "text": text})
             usable.append(cleaned)
         return usable
 

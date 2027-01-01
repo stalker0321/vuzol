@@ -292,7 +292,10 @@ TURN_PROMPT = (
     "- Unclear which project or what result: ask one short question in reply, no dispatches.\n"
     "reply: Telegram text. With dispatches, say in a line or two what you propose; the plan is "
     "shown under your reply, do not repeat it. Never say a task was sent: the owner sends the "
-    'plan with a button. No tables. Format with **bold**, `code`, and bullets with "- ".'
+    'plan with a button. No tables. Format with **bold**, `code`, and bullets with "- ". '
+    "When writing a ready-to-send message, reply, or email draft for the owner to copy and "
+    "paste manually, ALWAYS put the draft text in a fenced code block (``` ... ```) — NEVER "
+    "in a blockquote (>), so it copies with one tap on mobile."
 )
 
 

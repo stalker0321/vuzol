@@ -127,7 +127,9 @@ def test_usable_downgrades_unsafe_email_offers_to_notice() -> None:
     result = worker._usable([noreply_offer, placeholder_offer, valid_offer], datetime.now(UTC))
     assert len(result) == 3
     assert result[0].kind == "notice" and result[0].email is None
+    assert "```\nPhone: +31612103531\n```" in result[0].text
     assert result[1].kind == "notice" and result[1].email is None
+    assert "```\nPhone: [вставьте ваш номер]\n```" in result[1].text
     assert result[2].kind == "email" and result[2].email is not None
 
 
@@ -137,9 +139,10 @@ async def test_offer_renders_exact_email_draft_preview(monkeypatch: pytest.Monke
     offer = Offer(kind="email", text="Отказ от арбитража", label="Отправить", email=draft)
 
     preview_html = _render_offer_html(offer)
-    assert "<blockquote><b>Кому:</b> legal@company.com" in preview_html
+    assert "<b>Кому:</b> legal@company.com" in preview_html
     assert "<b>Тема:</b> Opt-out &lt;now&gt;" in preview_html
-    assert "I opt out &amp; confirm.</blockquote>" in preview_html
+    assert "<pre>I opt out &amp; confirm.</pre>" in preview_html
+    assert "<blockquote>" not in preview_html
     assert format_email_draft_html(draft) in preview_html
 
     scheduled: list[dict[str, object]] = []
@@ -170,6 +173,7 @@ async def test_offer_renders_exact_email_draft_preview(monkeypatch: pytest.Monke
     payload = scheduled[0]["payload"]
     assert isinstance(payload, dict)
     html = str(payload["html"])
-    assert "<blockquote><b>Кому:</b> legal@company.com" in html
+    assert "<b>Кому:</b> legal@company.com" in html
     assert "<b>Тема:</b> Opt-out &lt;now&gt;" in html
-    assert "I opt out &amp; confirm.</blockquote>" in html
+    assert "<pre>I opt out &amp; confirm.</pre>" in html
+    assert "<blockquote>" not in html

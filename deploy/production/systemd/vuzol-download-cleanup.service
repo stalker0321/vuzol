@@ -1,0 +1,7 @@
+# Managed by deploy/production. Do not add drop-ins; edit this file and redeploy.
+[Unit]
+Description=Vuzol cleanup of expired temporary download links and staged file deliveries
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ -d /srv/vuzol/downloads ]; then find /srv/vuzol/downloads -mindepth 1 -maxdepth 1 -type d -mmin +1440 -exec rm -rf {} +; fi; if [ -d /srv/vuzol/artifacts/deliveries ]; then find /srv/vuzol/artifacts/deliveries -mindepth 1 -maxdepth 1 -type d -mmin +1440 -exec rm -rf {} +; fi'

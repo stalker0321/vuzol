@@ -68,6 +68,11 @@ _REASONS = {
     "compute_egress_unknown": "такого набора разрешённых сайтов нет",
     "compute_host_not_allowed": "команда обращается к сайту не из разрешённого набора",
     "detached_run_topic_missing": "у цели нет темы, где показать ход прогона",
+    "deliver_file_topic_missing": "у цели нет темы в Telegram для отправки файла",
+    "deliver_file_path_invalid": "указан недопустимый путь к файлу",
+    "deliver_file_not_found": "файл или папка для отправки не найдены",
+    "deliver_file_empty": "файл или папка для отправки пусты",
+    "deliver_file_too_large": "файл превышает максимально допустимый размер для передачи",
     "feature_disabled": "управление задачами через лида отключено",
 }
 

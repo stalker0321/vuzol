@@ -122,9 +122,14 @@ _PAUSED_ADMITTED = (
         LeadCommandName.ANSWER_PERMISSION,
         LeadCommandName.REQUEST_PERMISSION,
         LeadCommandName.PROPOSE_SERVER_OP,
+        LeadCommandName.DELIVER_FILE,
     }
 )
-_SELF_CONFIRMING_COMMANDS = READ_COMMANDS | MEMORY_COMMANDS | {LeadCommandName.PROPOSE_SERVER_OP}
+_SELF_CONFIRMING_COMMANDS = (
+    READ_COMMANDS
+    | MEMORY_COMMANDS
+    | {LeadCommandName.PROPOSE_SERVER_OP, LeadCommandName.DELIVER_FILE}
+)
 _WORK_ADMISSION_COMMANDS = frozenset(
     {
         LeadCommandName.START_BATCH,
@@ -161,8 +166,20 @@ class LeadershipCommandService:
         nodes: Sequence[ExecutionNode] = (),
         compute: ComputeSettings | None = None,
         auto_start_plans: bool = False,
+        data_root: Path | None = None,
+        artifact_root: Path = Path("/srv/vuzol/artifacts"),
+        downloads_root: Path = Path("/srv/vuzol/downloads"),
+        downloads_base_url: str = "https://hryshyn.dev/download",
+        telegram_file_max_bytes: int = 45 * 1024 * 1024,
+        download_file_max_bytes: int = 500 * 1024 * 1024,
     ) -> None:
         self._auto_start_plans = auto_start_plans
+        self._data_root = data_root
+        self._artifact_root = artifact_root
+        self._downloads_root = downloads_root
+        self._downloads_base_url = downloads_base_url
+        self._telegram_file_max_bytes = telegram_file_max_bytes
+        self._download_file_max_bytes = download_file_max_bytes
         self._factory = session_factory
         self._enabled = enabled
         self._branch_prefix = branch_prefix
@@ -269,6 +286,7 @@ class LeadershipCommandService:
                     LeadCommandName.REVOKE_DELEGATION,
                     LeadCommandName.CLOSE_GOAL,
                     LeadCommandName.PROPOSE_SERVER_OP,
+                    LeadCommandName.DELIVER_FILE,
                 }
             ):
                 return await store(
@@ -409,6 +427,8 @@ class LeadershipCommandService:
             return await self._apply_detached_run(ctx)
         if name is LeadCommandName.PROPOSE_SERVER_OP:
             return await _propose_server_op(ctx)
+        if name is LeadCommandName.DELIVER_FILE:
+            return await self._deliver_file(ctx)
         if name is LeadCommandName.PARK_GOAL:
             return await _park_goal(ctx)
         if name is LeadCommandName.CLOSE_GOAL:
@@ -416,6 +436,24 @@ class LeadershipCommandService:
         if name is LeadCommandName.SKIP_ITEM:
             return await _skip_item(ctx)
         return None
+
+    async def _deliver_file(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.file_delivery import deliver_project_file
+
+        goal = ctx.goal
+        body = await deliver_project_file(
+            ctx.uow,
+            goal,
+            ctx.command.payload,
+            repository=self._repository_paths.get(goal.project_id),
+            data_root=self._data_root,
+            artifact_root=self._artifact_root,
+            downloads_root=self._downloads_root,
+            downloads_base_url=self._downloads_base_url,
+            telegram_file_max_bytes=self._telegram_file_max_bytes,
+            download_file_max_bytes=self._download_file_max_bytes,
+        )
+        return _Outcome(CommandStatus.APPLIED, None, body, goal)
 
     async def _apply_job(self, ctx: _CommandContext) -> _Outcome:
         from vuzol.leadership.jobs import cancel_job, enqueue_job
@@ -1972,7 +2010,7 @@ def _view(name: LeadCommandName, goal: ManagedGoal, delegation: GoalDelegation) 
             "actions": sorted(
                 set(delegation.allowed_actions)
                 | {c.value for c in MEMORY_COMMANDS | JOB_COMMANDS}
-                | {LeadCommandName.PROPOSE_SERVER_OP.value}
+                | {LeadCommandName.PROPOSE_SERVER_OP.value, LeadCommandName.DELIVER_FILE.value}
             ),
             "integration_branch": goal.integration_branch,
             "environments": list(delegation.environments),

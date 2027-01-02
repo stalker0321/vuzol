@@ -33,6 +33,7 @@ class LeadCommandName(StrEnum):
     DROP_QUEUED_TASK = "drop_queued_task"
     CANCEL_TASK = "cancel_task"
     PROPOSE_SERVER_OP = "propose_server_op"
+    DELIVER_FILE = "deliver_file"
     START_JOB = "start_job"
     CANCEL_JOB = "cancel_job"
     START_DETACHED_RUN = "start_detached_run"
@@ -135,6 +136,7 @@ DELEGATED_ACTIONS = frozenset(
         LeadCommandName.PROPOSE_COMPLETION.value,
         LeadCommandName.PAUSE_GOAL.value,
         LeadCommandName.CANCEL_GOAL.value,
+        LeadCommandName.DELIVER_FILE.value,
         "apply_integration",
     }
 )
@@ -152,6 +154,7 @@ DRAFT_ACTIONS = frozenset(c.value for c in READ_COMMANDS) | frozenset(
         "request_permission",
         "pause_goal",
         "cancel_goal",
+        "deliver_file",
     }
 )
 

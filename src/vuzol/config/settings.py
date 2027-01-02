@@ -942,6 +942,10 @@ class Settings(BaseSettings):
     worktree_root: Path = Path("/srv/vuzol/worktrees")
     artifact_root: Path = Path("/srv/vuzol/artifacts")
     artifact_delivery_uid: int | None = Field(default=None, ge=1)
+    downloads_root: Path = Path("/srv/vuzol/downloads")
+    downloads_base_url: str = "https://hryshyn.dev/download"
+    telegram_file_max_bytes: int = Field(default=45 * 1024 * 1024, ge=1)
+    download_file_max_bytes: int = Field(default=500 * 1024 * 1024, ge=1)
     # Static publishing: the publisher refuses to start without both public URLs.
     static_site_root: Path = Path("/srv/vuzol/sites/public")
     static_site_base_url: HttpUrl | None = None
@@ -978,6 +982,7 @@ class Settings(BaseSettings):
         "repository_root",
         "worktree_root",
         "artifact_root",
+        "downloads_root",
         "static_site_root",
         "preview_site_root",
         "secret_file_root",

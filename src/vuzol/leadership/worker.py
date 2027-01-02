@@ -103,7 +103,8 @@ _SERVER_OP_WAKEUP = "server_op_finished"
 _STANDALONE_WAKEUPS = frozenset({_SERVER_OP_WAKEUP, DETACHED_RUN_WAKEUP})
 # Requests that are finished once the command itself is applied.
 _DONE_IN_PLACE = frozenset(
-    name.value for name in MEMORY_COMMANDS | {LeadCommandName.PROPOSE_SERVER_OP}
+    name.value
+    for name in MEMORY_COMMANDS | {LeadCommandName.PROPOSE_SERVER_OP, LeadCommandName.DELIVER_FILE}
 )
 # Each redelivery follows a goal change; a goal that keeps moving answers the newest.
 _MAX_FENCE_REDELIVERIES = 3
@@ -197,8 +198,18 @@ class ProjectLeadWorker:
         compute: ComputeSettings | None = None,
         profiles: ProfileRegistry | None = None,
         auto_start_plans: bool = False,
+        artifact_root: Path = Path("/srv/vuzol/artifacts"),
+        downloads_root: Path = Path("/srv/vuzol/downloads"),
+        downloads_base_url: str = "https://hryshyn.dev/download",
+        telegram_file_max_bytes: int = 45 * 1024 * 1024,
+        download_file_max_bytes: int = 500 * 1024 * 1024,
     ) -> None:
         self._auto_start_plans = auto_start_plans
+        self._artifact_root = artifact_root
+        self._downloads_root = downloads_root
+        self._downloads_base_url = downloads_base_url
+        self._telegram_file_max_bytes = telegram_file_max_bytes
+        self._download_file_max_bytes = download_file_max_bytes
         self._profiles = profiles
         self._data_root = data_root
         self._nodes = tuple(nodes)
@@ -1699,6 +1710,12 @@ class ProjectLeadWorker:
             nodes=self._nodes,
             compute=self._compute,
             auto_start_plans=self._auto_start_plans,
+            data_root=self._data_root,
+            artifact_root=self._artifact_root,
+            downloads_root=self._downloads_root,
+            downloads_base_url=self._downloads_base_url,
+            telegram_file_max_bytes=self._telegram_file_max_bytes,
+            download_file_max_bytes=self._download_file_max_bytes,
         )
 
     async def _release_outbox(self, token: OutboxLeaseToken) -> None:

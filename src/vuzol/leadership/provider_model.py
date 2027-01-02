@@ -288,6 +288,19 @@ class _ProposeComputeJobCommand(_Command):
     payload: ProposeComputeJobPayload
 
 
+class _DeliverFilePayload(_Payload):
+    source: Literal["repo", "outputs"]
+    path: str = Field(default=".", min_length=1, max_length=500)
+    archive: bool = False
+    filename: str | None = Field(default=None, min_length=1, max_length=120)
+    caption: str | None = Field(default=None, max_length=900)
+
+
+class _DeliverFileCommand(_Command):
+    name: Literal["deliver_file"]
+    payload: _DeliverFilePayload
+
+
 class _Response(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -316,6 +329,7 @@ class _Response(BaseModel):
         | _StartDetachedRunCommand
         | _DetachedRunCommand
         | _ProposeComputeJobCommand
+        | _DeliverFileCommand
     ] = Field(default_factory=list, max_length=8)
 
 
@@ -1281,7 +1295,7 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "remember, forget, add_vocabulary, remove_vocabulary, skip_item, park_goal, close_goal, "
         "queue_task, drop_queued_task, "
         "start_job, "
-        "cancel_job, start_detached_run, resume_detached_run, cancel_detached_run.",
+        "cancel_job, start_detached_run, resume_detached_run, cancel_detached_run, deliver_file.",
         (_NATIVE_TOOL_PROTOCOL if native_tools else _JSON_TOOL_PROTOCOL)
         + "read_node_inventory {} lists the connected servers; read_status {} reads this goal's "
         "project state; read_result {} reads its result; recall {query, project:'this'|'all', "
@@ -1308,6 +1322,12 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "It never clicks, types or sends forms, so a site that loads its data by POST may stay "
         "empty. The report is a short answer with the addresses visited.",
         _DETACHED_RUN_PROTOCOL,
+        "deliver_file {source:'repo'|'outputs', path?, archive?, filename?, caption?} sends a "
+        "ready file or zipped folder from the project repository (integration/main commit) or "
+        "/data/outputs directly to the owner in Telegram (up to 45 MB) or automatically issues "
+        "a temporary 24-hour download link when larger (up to 500 MB). Never paste raw archives "
+        "in reply; use deliver_file when the owner asks for a build, archive, extension, APK or "
+        "output file.",
         _WORK_KIND_PROTOCOL,
         "remember {scope:'project'|'global', text, replaces:note_id|null} saves durable facts, "
         "conventions, constraints, owner preferences and lessons useful in future goals. "

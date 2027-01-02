@@ -8,7 +8,7 @@ REPO=${VUZOL_SOURCE_REPO:-/srv/vuzol/repo}
 UV=${UV:-/usr/local/bin/uv}
 RELEASES=/opt/vuzol/releases
 UNITS="vuzol-executor.service vuzol-applier.service vuzol-static-publisher-worker.service vuzol-project-setup.service"
-TIMERS="vuzol-opencode-usage.timer vuzol-backup.timer vuzol-retention.timer vuzol-health-report.timer vuzol-health-alert.timer vuzol-deploy-runner.timer"
+TIMERS="vuzol-opencode-usage.timer vuzol-backup.timer vuzol-retention.timer vuzol-health-report.timer vuzol-health-alert.timer vuzol-deploy-runner.timer vuzol-download-cleanup.timer"
 KEEP=2
 
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
@@ -84,6 +84,8 @@ install -d -o 1000 -g 10001 -m 0700 /var/lib/vuzol/google
 # Owner 2026-11-25: the usage exporter (the owner's account) adds a directory per OpenCode
 # account here; setgid keeps them readable by the executor.
 install -d -o 1000 -g vuzol-executor -m 2750 /var/lib/vuzol/usage-export
+# Temporary 24h file downloads written by the executor and served by Caddy.
+install -d -o vuzol-executor -g vuzol-executor -m 0755 /srv/vuzol/downloads
 /usr/local/bin/vuzol-compose up -d --remove-orphans --wait postgres
 /usr/local/bin/vuzol-compose up -d --remove-orphans
 systemctl restart $UNITS

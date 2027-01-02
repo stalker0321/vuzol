@@ -342,6 +342,8 @@ async def _prepare_delivery(
         raise PermanentDeliveryError("unsupported_telegram_operation")
     if role == "task_result_archive":
         return await _prepare_task_result_archive(session, item, artifacts)
+    if role == "lead_file_delivery":
+        return _prepare_lead_file_delivery(item, artifacts)
     if role == BROWSER_PHOTO_ROLE:
         return await _prepare_browser_photo(session, item)
     if item.operation_type == "delete_message" and role == "user_command_delete":
@@ -461,6 +463,53 @@ async def _prepare_task_result_archive(
         html="Сделано: подготовлен кандидат сайта после независимых проверок и ревью.",
         document_content=content,
         document_filename=f"candidate-{task.public_task_number or task.id}.zip",
+    )
+
+
+_LEAD_FILE_MAX_BYTES = 48 * 1024 * 1024
+
+
+def _prepare_lead_file_delivery(
+    item: TransactionalOutbox, artifacts: ArtifactStore | None
+) -> PreparedDelivery:
+    from vuzol.execution.paths import contained
+
+    if artifacts is None:
+        raise PermanentDeliveryError("lead_file_delivery_artifacts_unconfigured")
+    try:
+        chat_id = int(item.payload["chat_id"])
+        thread_id = int(item.payload["message_thread_id"])
+        rel_path = str(item.payload["delivery_rel_path"])
+        expected_sha = str(item.payload["sha256"])
+        filename = str(item.payload["filename"])
+        caption = str(item.payload.get("caption") or "")
+    except (KeyError, TypeError, ValueError) as error:
+        raise PermanentDeliveryError("lead_file_delivery_payload_invalid") from error
+    if not rel_path.startswith("deliveries/") or not filename:
+        raise PermanentDeliveryError("lead_file_delivery_payload_invalid")
+    deliveries_root = artifacts.root / "deliveries"
+    try:
+        file_path = contained(deliveries_root, artifacts.root / rel_path, must_exist=True)
+        if not file_path.is_file():
+            raise PermanentDeliveryError("lead_file_delivery_missing")
+        size_bytes = file_path.stat().st_size
+        if size_bytes <= 0 or size_bytes > _LEAD_FILE_MAX_BYTES:
+            raise PermanentDeliveryError("lead_file_delivery_size_invalid")
+        content = file_path.read_bytes()
+    except (PathViolation, OSError):
+        raise PermanentDeliveryError("lead_file_delivery_bytes_invalid") from None
+    import hashlib
+
+    if hashlib.sha256(content).hexdigest() != expected_sha:
+        raise PermanentDeliveryError("lead_file_delivery_hash_mismatch")
+    return PreparedDelivery(
+        DeliveryAction.SEND_DOCUMENT,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        message_role="lead_file_delivery",
+        html=telegram_html(caption) if caption else "",
+        document_content=content,
+        document_filename=filename,
     )
 
 

@@ -87,7 +87,8 @@ def authorize(
     # A server operation is only proposed here: propose_server_op keeps each project to its
     # own operations, and the owner's button decides.
     if command in MEMORY_COMMANDS | JOB_COMMANDS | QUEUE_COMMANDS | {
-        LeadCommandName.PROPOSE_SERVER_OP
+        LeadCommandName.PROPOSE_SERVER_OP,
+        LeadCommandName.DELIVER_FILE,
     }:
         return PolicyDecision(True, "applied")
     if command in {

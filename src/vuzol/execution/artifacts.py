@@ -60,6 +60,10 @@ class ArtifactStore:
             raise ArtifactSecretError("artifact matched a configured secret pattern")
 
     @property
+    def root(self) -> Path:
+        return self._root
+
+    @property
     def max_bytes(self) -> int:
         return self._max_bytes
 

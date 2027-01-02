@@ -109,6 +109,11 @@ def build_project_lead_worker(
         compute=settings.execution.compute,
         profiles=profiles,
         auto_start_plans=settings.project_lead.auto_start_plans,
+        artifact_root=settings.artifact_root,
+        downloads_root=settings.downloads_root,
+        downloads_base_url=settings.downloads_base_url,
+        telegram_file_max_bytes=settings.telegram_file_max_bytes,
+        download_file_max_bytes=settings.download_file_max_bytes,
         job_runner=ResearchJobRunner(
             session_factory,
             owner=f"{owner}:jobs",

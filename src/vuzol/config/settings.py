@@ -647,6 +647,8 @@ class ProjectLeadSettings(BaseModel):
     # Empty means the feature can be on while no model is selected. The worker
     # then parks the goal with an explicit blocker instead of inventing a plan.
     profile_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]*$")
+    planner_profile_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]*$")
+    planner_strong_profile_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]*$")
     reviewer_profile_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]*$")
     reviewer_fallback_profile_ids: list[str] = Field(default_factory=list)
     # Empty preserves the project's planner_strong assignment.

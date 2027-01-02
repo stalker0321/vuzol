@@ -193,6 +193,7 @@ class _TurnModels:
         self._injected = {
             "lead": adapter,
             "goal_reviewer": reviewer_adapter,
+            "planner_light": planner_adapter,
             "planner_strong": planner_adapter,
         }
         self._repositories = dict(repository_paths or {})
@@ -204,7 +205,8 @@ class _TurnModels:
         return (
             ("lead", self._settings.project_lead.profile_id),
             ("goal_reviewer", self._settings.project_lead.reviewer_profile_id),
-            ("planner_strong", None),
+            ("planner_light", self._settings.project_lead.planner_profile_id),
+            ("planner_strong", self._settings.project_lead.planner_strong_profile_id),
         )
 
     def _default_pin(self, profile_id: str) -> dict[str, Any]:
@@ -504,9 +506,20 @@ class _TurnModels:
                 )
             try:
                 pins = await self._pins()
-                if "planner_strong" not in pins:
+                req = (snapshot.result_context.get("event") or {}).get("request") or {}
+                tier = (
+                    str(req.get("planner_tier") or "default")
+                    if isinstance(req, Mapping)
+                    else "default"
+                )
+                chosen_slot = "planner_strong" if tier == "strong" else "planner_light"
+                if chosen_slot not in pins:
+                    chosen_slot = (
+                        "planner_strong" if chosen_slot == "planner_light" else "planner_light"
+                    )
+                if chosen_slot not in pins:
                     raise LeadModelUnavailable("planner_profile_unselected")
-                profile, adapter = self._resolve(pins["planner_strong"], "planner_strong")
+                profile, adapter = self._resolve(pins[chosen_slot], chosen_slot)
             except LeadModelUnavailable:
                 return outcome_decision(snapshot, {"reason": "planner_profile_unselected"})
             decision = await generate_plan(

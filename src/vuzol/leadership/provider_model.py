@@ -69,10 +69,12 @@ class _Payload(BaseModel):
 class _PlanningPayload(_Payload):
     goal: str = Field(min_length=1, max_length=8000)
     constraints: list[str] = Field(default_factory=list, max_length=30)
+    planner_tier: Literal["default", "strong"] = "default"
 
 
 class _RevisionPayload(_Payload):
     reason: str = Field(min_length=1, max_length=4000)
+    planner_tier: Literal["default", "strong"] = "default"
 
 
 class _QuestionPayload(_Payload):
@@ -1404,8 +1406,11 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "garbled, makes no sense or that you cannot recognize, do not guess and do not plan "
         "around it: ask one short question with ask_owner (or in reply) that names what was "
         "unclear. No request_plan or start_task until the owner has clarified it. "
-        "Request a strong planner with request_plan {goal, constraints:[...]}; "
-        "revise_plan {reason} replans only future work using prior results and owner corrections. "
+        "Request a planner with request_plan {goal, constraints:[...], planner_tier?}; "
+        "revise_plan {reason, planner_tier?} replans only future work using prior results and "
+        "owner corrections. Both default to planner_tier:'default' (fast Sonnet planner). Pass "
+        "planner_tier:'strong' (Opus) only for genuinely complex architecture, security or "
+        "multi-service tasks, or whenever the owner asks to use Opus / think deeper. "
         "Planning is the only command in its turn. Wait for plan_ready or plan_failed; "
         "on failure explain the reason and retry later if appropriate. "
         "The planner supplies concrete task contracts, stable local_id and dependencies; "

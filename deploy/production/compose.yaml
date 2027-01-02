@@ -30,6 +30,8 @@ x-roles: &roles
   # Every process must agree on the lead switch; the interpreter checks it too.
   VUZOL_PROJECT_LEAD__ENABLED: "true"
   VUZOL_PROJECT_LEAD__PROFILE_ID: pi-opencode-go-a
+  VUZOL_PROJECT_LEAD__PLANNER_PROFILE_ID: claude-a-sonnet
+  VUZOL_PROJECT_LEAD__PLANNER_STRONG_PROFILE_ID: claude-a-opus-medium
   VUZOL_PROJECT_LEAD__REVIEWER_PROFILE_ID: claude-a-sonnet
   VUZOL_PROJECT_LEAD__PLANNER_FALLBACK_PROFILE_IDS: ${VUZOL_PROJECT_LEAD__PLANNER_FALLBACK_PROFILE_IDS:-["agy-a-neon","pi-opencode-go-a"]}
   VUZOL_PROJECT_LEAD__INFERENCE_TIMEOUT_SECONDS: "180"

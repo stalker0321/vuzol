@@ -710,7 +710,12 @@ def planner_request(
         "create a GitHub repository or push to it, to trigger or poll GitHub Actions CI, to ask "
         "for the owner's permission as a standalone step, or to deliver files or APKs to "
         "Telegram. Plan items contain ONLY work a sandbox worker can execute: code, tests, "
-        "workflow YAML, data and experiment scripts."
+        "workflow YAML, data and experiment scripts. "
+        "Vuzol pushes intermediate CI builds to branch ci (and final code to main), so any "
+        ".github/workflows/*.yml you plan to create or update MUST include ci in "
+        "on.push.branches (e.g. branches: [main, ci]) and workflow_dispatch:. A CI result "
+        "no_run means no workflow run started: plan adding ci to on.push.branches and "
+        "pushing a new commit."
     )
     input_tokens = (
         len(json.dumps(data).encode())

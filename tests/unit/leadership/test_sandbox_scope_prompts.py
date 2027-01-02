@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 
+import pytest
 from tests.unit.leadership.test_tool_loop import profile as lead_profile
 from tests.unit.leadership.test_tool_loop import snapshot
 
@@ -41,6 +43,24 @@ def test_lead_requests_only_sandbox_steps_and_plans_ci_fixes() -> None:
     assert "When last_ci_conclusion is 'failure'" in prompt
     assert "call request_plan with the CI error excerpt in constraints" in prompt
     assert "A failed GitHub Actions build is also a reason to plan a fix" in prompt
+
+
+@pytest.mark.parametrize("build", (_planner_prompt, lambda: _prompt(snapshot())))
+def test_prompts_require_the_ci_branch_trigger_and_explain_no_run(
+    build: Callable[[], str],
+) -> None:
+    prompt = build()
+    assert "intermediate CI builds to branch ci (and final code to main)" in prompt
+    assert "MUST include ci in on.push.branches" in prompt
+    assert "branches: [main, ci]" in prompt
+    assert "workflow_dispatch:" in prompt
+    assert "no_run" in prompt
+
+
+def test_lead_does_not_poll_a_no_run_commit_again() -> None:
+    prompt = _prompt(snapshot())
+    assert "(no workflow run started), do NOT call check_github_ci again" in prompt
+    assert "call request_plan to add ci to on.push.branches" in prompt
 
 
 def test_lead_appends_to_a_blocked_item_without_skipping_on_its_own() -> None:

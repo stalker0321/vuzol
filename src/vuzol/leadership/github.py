@@ -158,7 +158,9 @@ async def push_github_repo(
     branch = str(payload.get("branch") or "ci").strip()
     if branch not in {"ci", "main"}:
         raise DomainError("github_branch_invalid", "Target branch must be ci or main")
-    local_ref = "main" if branch == "main" else (goal.integration_branch or "main")
+    # Both targets take the goal's accepted work, as repo creation does: local main may be
+    # an old ancestor of what is already on the remote.
+    local_ref = goal.integration_branch or "main"
     try:
         commit_sha = await resolve_branch_commit(repository, local_ref)
     except GitHubPublishError:
@@ -236,14 +238,14 @@ async def check_github_ci(
     if not commit_sha:
         raise DomainError("github_commit_missing", "No pushed commit recorded for CI sync")
     if (
-        remote.last_ci_status == "completed"
+        remote.last_ci_status in {"completed", "no_run"}
         and remote.last_pushed_commit == commit_sha
         and remote.last_ci_summary
     ):
         raise DomainError(
             "github_ci_already_synced",
             "CI result for this commit is already in github_remote.last_ci_summary; "
-            "fix the code or workflow and push a new commit",
+            "do not poll it again: fix the code or the workflow trigger and push a new commit",
         )
 
     open_item = await open_sync_ci(

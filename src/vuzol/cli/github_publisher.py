@@ -45,6 +45,8 @@ from vuzol.storage.types import DeliveryStatus
 from vuzol.telegram.projections import enqueue_chat_notice, telegram_html
 
 _MAX_CI_POLLS = 45
+# No run at all after ~2 minutes means no workflow is triggered by this push.
+_MAX_NO_RUN_POLLS = 5
 _CI_POLL_DELAY_SECONDS = 20.0
 _LEASE_SECONDS = 180
 
@@ -418,7 +420,8 @@ class GitHubPublisherConsumer:
                 )
             return
 
-        if sync.status != "completed" and poll_count < _MAX_CI_POLLS:
+        max_polls = _MAX_NO_RUN_POLLS if sync.run_id is None else _MAX_CI_POLLS
+        if sync.status != "completed" and poll_count < max_polls:
             async with self._factory.begin() as session:
                 row = await session.get(TransactionalOutbox, token.item_id, with_for_update=True)
                 if row is not None:
@@ -448,7 +451,19 @@ class GitHubPublisherConsumer:
         payload: dict[str, Any],
         sync: ActionsSyncResult,
     ) -> None:
-        final_status = sync.status if sync.status == "completed" else "timeout"
+        summary = sync.summary
+        if sync.status == "completed":
+            final_status = sync.status
+        elif sync.run_id is None:
+            final_status = "no_run"
+            summary = (
+                "GitHub Actions не запустил ни одного workflow для коммита "
+                f"{str(payload['commit_sha'])[:7]}. Вероятнее всего, ветки ci нет в "
+                "on.push.branches в .github/workflows/*.yml: добавьте ci "
+                "(branches: [main, ci]) и отправьте новый коммит."
+            )
+        else:
+            final_status = "timeout"
         async with self._factory.begin() as session:
             remote = await session.get(ProjectRemote, remote_id, with_for_update=True)
             changed = remote is None or (
@@ -460,7 +475,7 @@ class GitHubPublisherConsumer:
                 remote.last_ci_run_id = sync.run_id
                 remote.last_ci_status = final_status
                 remote.last_ci_conclusion = sync.conclusion
-                remote.last_ci_summary = sync.summary
+                remote.last_ci_summary = summary
                 remote.last_ci_artifacts = list(sync.artifacts)
             chat_id = payload.get("chat_id")
             thread_id = payload.get("thread_id")
@@ -476,6 +491,12 @@ class GitHubPublisherConsumer:
             ):
                 if sync.conclusion == "success":
                     msg = f"✅ GitHub Actions завершился успешно ({len(sync.artifacts)} арт.)."
+                elif final_status == "no_run":
+                    msg = (
+                        "⚠️ GitHub Actions не запустил ни одного workflow для отправленного "
+                        f"коммита {str(payload['commit_sha'])[:7]}. Скорее всего, в "
+                        ".github/workflows не настроен запуск для этой ветки (ci)."
+                    )
                 elif final_status == "timeout":
                     msg = "⏳ Сборка GitHub Actions идёт слишком долго — проверь статус чуть позже."
                 else:

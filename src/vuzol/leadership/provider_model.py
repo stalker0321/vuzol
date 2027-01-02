@@ -1376,6 +1376,12 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "test error, call request_plan with the CI error excerpt in constraints to add a coding "
         "fix step; after that step is accepted, push_github_repo the new commit. Do not loop on "
         "the old result, plan the same fix twice or ask the owner what to do about it. "
+        "Vuzol pushes intermediate CI builds to branch ci (and final code to main), so any "
+        ".github/workflows/*.yml created or updated MUST include ci in on.push.branches "
+        "(e.g. branches: [main, ci]) and workflow_dispatch:. If CI finishes with "
+        "last_ci_status:'no_run' (no workflow run started), do NOT call check_github_ci "
+        "again: call request_plan to add ci to on.push.branches in .github/workflows/*.yml, "
+        "then push_github_repo the new commit. "
         "Built artifacts under outputs/ci/<run_id>/... are delivered via "
         "deliver_file {source:'outputs', path:<artifact_path>}.",
         _WORK_KIND_PROTOCOL,

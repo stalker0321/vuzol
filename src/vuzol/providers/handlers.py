@@ -149,9 +149,12 @@ def executor_blocker(text: str | None) -> str | None:
 
 
 def _refused_before_generation(failure: ProviderFailure) -> bool:
-    """An account refusal that reports no tokens generated none."""
+    """An account refusal or unavailable provider reporting no tokens generated none."""
     usage = failure.usage
-    if failure.category is ProviderErrorCategory.AUTHENTICATION:
+    if failure.category in {
+        ProviderErrorCategory.AUTHENTICATION,
+        ProviderErrorCategory.PROVIDER_UNAVAILABLE,
+    }:
         return usage is None
     return failure.category is ProviderErrorCategory.QUOTA_EXHAUSTED and (
         usage is None

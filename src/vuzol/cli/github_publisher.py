@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vuzol.config import RuntimeConfiguration, get_runtime_configuration
 from vuzol.config.settings import GitHubPublisherSettings
+from vuzol.leadership.github import open_sync_ci
 from vuzol.leadership.wakeups import enqueue_goal_wakeup
 from vuzol.observability import configure_logging, get_logger
 from vuzol.ops.github_publisher import (
@@ -490,10 +491,13 @@ class GitHubPublisherConsumer:
                     text=msg,
                 )
             if goal_id is not None:
+                # One wakeup per run result, however many chains observed it.
+                run_key = sync.run_id or payload["commit_sha"]
+                result_key = sync.conclusion or final_status
                 await enqueue_goal_wakeup(
                     session,
                     goal_id=goal_id,
-                    idempotency_key=f"lead:gh-ci:{token.item_id}",
+                    idempotency_key=f"lead:gh-ci:{goal_id}:{run_key}:{result_key}",
                     package_id=None,
                     kind="github_ci_finished",
                     extra={
@@ -546,6 +550,8 @@ async def _enqueue_sync_ci(
     thread_id: int | None,
     delay_seconds: float,
 ) -> None:
+    if await open_sync_ci(session, remote_id=remote_id, goal_id=goal_id, commit_sha=commit_sha):
+        return
     key = f"gh:ci-auto:{remote_id}:{commit_sha}:{uuid.uuid4().hex[:8]}"
     session.add(
         TransactionalOutbox(

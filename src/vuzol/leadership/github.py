@@ -23,7 +23,8 @@ from vuzol.ops.github_publisher import (
     scan_git_commits_for_secrets,
     validate_repo_name,
 )
-from vuzol.storage.models import GitHubRepoRequest, ProjectRemote
+from vuzol.storage.models import GitHubRepoRequest, ProjectRemote, TransactionalOutbox
+from vuzol.storage.types import DeliveryStatus
 from vuzol.storage.unit_of_work import UnitOfWork
 
 _REASON_LIMIT = 500
@@ -189,6 +190,31 @@ async def push_github_repo(
     return {"remote_url": remote.url, "branch": branch, "commit": commit_sha}
 
 
+async def open_sync_ci(
+    session: AsyncSession,
+    *,
+    remote_id: uuid.UUID,
+    goal_id: uuid.UUID | None,
+    commit_sha: str,
+) -> TransactionalOutbox | None:
+    """The poll chain already following this commit for this goal, locked for update."""
+    item: TransactionalOutbox | None = await session.scalar(
+        select(TransactionalOutbox)
+        .where(
+            TransactionalOutbox.destination == GITHUB_PUBLISH_DESTINATION,
+            TransactionalOutbox.operation_type == "sync_ci",
+            TransactionalOutbox.linked_entity_id == remote_id,
+            TransactionalOutbox.status.in_((DeliveryStatus.PENDING, DeliveryStatus.LEASED)),
+            TransactionalOutbox.payload["commit_sha"].as_string() == commit_sha,
+            TransactionalOutbox.payload["goal_id"].as_string()
+            == (None if goal_id is None else str(goal_id)),
+        )
+        .limit(1)
+        .with_for_update()
+    )
+    return item
+
+
 async def check_github_ci(
     uow: UnitOfWork,
     goal: ManagedGoal,
@@ -219,6 +245,13 @@ async def check_github_ci(
             "CI result for this commit is already in github_remote.last_ci_summary; "
             "fix the code or workflow and push a new commit",
         )
+
+    open_item = await open_sync_ci(
+        session, remote_id=remote.id, goal_id=goal.id, commit_sha=commit_sha
+    )
+    if open_item is not None:
+        open_item.payload = {**open_item.payload, "notify_owner": True}
+        return {"remote_url": remote.url, "commit": commit_sha, "queued": True}
 
     sync_id = uuid.uuid4()
     await uow.outbox.enqueue(

@@ -764,6 +764,13 @@ class LeadershipCommandService:
                 )
                 assert requested is not None
                 requested.payload = {**requested.payload, "owner_corrections": source.payload}
+        if (
+            goal.lifecycle == "waiting"
+            and goal.waiting_reason == "continuation_without_progress"
+            and source is not None
+            and source.payload.get("wakeup_kind") == "github_ci_finished"
+        ):
+            await _resume_after_ci_result(session, goal)
         _bump(goal, ctx.actor)
         return _Outcome(CommandStatus.APPLIED, None, {"version": goal.version, **result}, goal)
 
@@ -1092,8 +1099,17 @@ async def _waiting_plan_permitted(ctx: _CommandContext) -> bool:
     chosen = ctx.command.payload.get("source_event_id")
     key = uuid.UUID(str(chosen)) if chosen else ctx.claim.wakeup_id if ctx.claim else None
     source = await ctx.session.get(TransactionalOutbox, key) if key else None
+    # A finished CI run is new evidence for a lead stopped only for lack of it.
+    new_ci_result = (
+        ctx.goal.waiting_reason == "continuation_without_progress"
+        and ctx.claim is not None
+        and key == ctx.claim.wakeup_id
+        and source is not None
+        and source.payload.get("wakeup_kind") == "github_ci_finished"
+    )
     return planning and (
-        ctx.goal.waiting_reason == "plan_approval"
+        new_ci_result
+        or ctx.goal.waiting_reason == "plan_approval"
         or ctx.actor.kind is ActorKind.HUMAN
         or (
             source is not None
@@ -1469,6 +1485,19 @@ def _transition(
         {"version": goal.version, "lifecycle": goal.lifecycle, "previous": previous},
         goal,
     )
+
+
+async def _resume_after_ci_result(session: AsyncSession, goal: ManagedGoal) -> None:
+    """Lift the no-progress stop and restart its count; the caller bumps the version."""
+    from vuzol.leadership.persistence import has_owner_mandate
+    from vuzol.telegram.attention import sync_goal_attention
+
+    goal.lifecycle = "active" if has_owner_mandate(goal) else "draft"
+    goal.waiting_reason = None
+    goal.wakeup_condition = None
+    goal.constraints = {k: v for k, v in goal.constraints.items() if k != "continuation"}
+    await sync_goal_attention(session, goal)
+    await enqueue_goal_status(session, goal)
 
 
 def _bump(goal: ManagedGoal, actor: Actor) -> None:

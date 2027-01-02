@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import re
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.execution.detached_runs import goal_has_active_run
 from vuzol.leadership.persistence import ManagedGoal
 from vuzol.leadership.service import request_owner_recovery
 from vuzol.leadership.wakeups import continuation_wakeup_key, enqueue_goal_wakeup
+from vuzol.ops.github_publisher import GITHUB_PUBLISH_DESTINATION
 from vuzol.storage.models import (
     Event,
     MaterializationLink,
@@ -141,6 +142,21 @@ async def continue_if_idle(
 
     if await proof_underway(session, goal):
         # The owner's button and the end of the operation bring the next turn.
+        return
+    publishing = await session.scalar(
+        select(TransactionalOutbox.id)
+        .where(
+            TransactionalOutbox.destination == GITHUB_PUBLISH_DESTINATION,
+            # Push and CI rows link to the remote or request; the goal is in the payload.
+            or_(
+                TransactionalOutbox.linked_entity_id == goal.id,
+                TransactionalOutbox.payload["goal_id"].as_string() == str(goal.id),
+            ),
+            TransactionalOutbox.status.in_((DeliveryStatus.PENDING, DeliveryStatus.LEASED)),
+        )
+        .limit(1)
+    )
+    if publishing is not None:
         return
     outstanding = await session.scalar(
         select(TransactionalOutbox.id)

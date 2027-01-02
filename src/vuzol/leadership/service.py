@@ -62,7 +62,7 @@ from vuzol.leadership.policy import (
     integration_branch_rejection,
 )
 from vuzol.leadership.wakeups import enabled_wakeup_key, enqueue_goal_wakeup, resume_wakeup_key
-from vuzol.storage.models import Event, Step, Task, WorkPackage
+from vuzol.storage.models import Event, ProjectDiscussionSession, Step, Task, WorkPackage
 from vuzol.storage.types import WorkPackageStatus
 from vuzol.storage.unit_of_work import UnitOfWork
 from vuzol.workflows.application import Principal
@@ -2390,6 +2390,11 @@ async def _settle_children(
             package.status = WorkPackageStatus.STOPPED
             package.pause_reason = None
             package.version += 1
+            discussion = await session.get(
+                ProjectDiscussionSession, package.session_id, with_for_update=True
+            )
+            if discussion is not None and discussion.active_work_package_id == package.id:
+                discussion.active_work_package_id = None
             event_type = WorkPackageEvent.PACKAGE_STOPPED.value
             new_state = WorkPackageStatus.STOPPED.value
         else:

@@ -97,8 +97,15 @@ class WorkPackageService:
         discussion = await self._uow.discussions.get_session(session_id, for_update=True)
         if discussion.project_id != project_id:
             raise DomainError("project_mismatch")
-        if await self._uow.work_packages.active_package_id(session_id=session_id) is not None:
-            raise DomainError("active_package_exists")
+        active_id = await self._uow.work_packages.active_package_id(session_id=session_id)
+        if active_id is not None:
+            await self._reap_orphaned_terminal_package(
+                discussion=discussion,
+                active_id=active_id,
+                managed_goal_id=managed_goal_id,
+            )
+            if await self._uow.work_packages.active_package_id(session_id=session_id) is not None:
+                raise DomainError("active_package_exists")
         if await self.is_duplicate_terminal_plan(
             session_id=session_id, project_id=project_id, plan=plan
         ):
@@ -133,6 +140,50 @@ class WorkPackageService:
         package.intent_revision = result.content_hash
         discussion.active_work_package_id = package_id
         return result
+
+    async def _reap_orphaned_terminal_package(
+        self,
+        *,
+        discussion: ProjectDiscussionSession,
+        active_id: uuid.UUID,
+        managed_goal_id: uuid.UUID | None,
+    ) -> bool:
+        """Stop an orphaned live package when its owning managed goal is already terminal."""
+        assert self._uow.session is not None
+        active_pkg = await self._uow.session.get(WorkPackage, active_id, with_for_update=True)
+        if (
+            active_pkg is None
+            or active_pkg.managed_goal_id is None
+            or active_pkg.managed_goal_id == managed_goal_id
+        ):
+            return False
+        from vuzol.leadership.persistence import ManagedGoal
+
+        goal_lifecycle = await self._uow.session.scalar(
+            select(ManagedGoal.lifecycle).where(ManagedGoal.id == active_pkg.managed_goal_id)
+        )
+        if goal_lifecycle not in {None, "cancelled", "completed"}:
+            return False
+        previous = active_pkg.status
+        active_pkg.status = WorkPackageStatus.STOPPED
+        active_pkg.pause_reason = None
+        active_pkg.version += 1
+        if discussion.active_work_package_id == active_pkg.id:
+            discussion.active_work_package_id = None
+        await self._event(
+            active_pkg.id,
+            WorkPackageEvent.PACKAGE_STOPPED,
+            "system",
+            previous_state=previous.value,
+            new_state=WorkPackageStatus.STOPPED.value,
+            payload={
+                "reason": "orphaned_terminal_goal",
+                "status_generation": active_pkg.version,
+                "managed_goal_id": str(active_pkg.managed_goal_id),
+            },
+        )
+        await self._uow.session.flush()
+        return True
 
     async def is_duplicate_terminal_plan(
         self, *, session_id: uuid.UUID, project_id: str, plan: PlanDraft

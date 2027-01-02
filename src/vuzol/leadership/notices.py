@@ -228,6 +228,7 @@ async def planner_failure_notice(
         "source_repository_unavailable": "не удалось безопасно прочитать исходный код",
         "work_package_limit_reached": "достигнут твой лимит пакетов работы",
         "work_item_limit_reached": "в плане больше задач, чем разрешает твой лимит",
+        "active_package_exists": "в проекте ещё открыт предыдущий пакет работ",
     }
     detail = reasons.get(reason, "планировщик не смог подготовить план")
     await enqueue_chat_notice(

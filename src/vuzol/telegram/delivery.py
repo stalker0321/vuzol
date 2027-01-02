@@ -396,7 +396,7 @@ async def _prepare_delivery(
 
 
 _NOTICE_ROLES = frozenset({"project_import_prompt", "project_source_confirmation", "chat_notice"})
-_LEAD_PROJECTION_PREFIXES = ("ls:", "la:", "lf:", "lm:", "td:")
+_LEAD_PROJECTION_PREFIXES = ("ls:", "la:", "lf:", "lm:", "lq:", "td:")
 _TASK_PROJECTION_ROLES = frozenset({"intake_ack", "approval_card"})
 
 _CallbackRows = tuple[tuple[tuple[str, str], ...], ...]

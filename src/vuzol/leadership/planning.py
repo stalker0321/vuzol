@@ -704,7 +704,13 @@ def planner_request(
         "Worker sandboxes have no open internet access: never plan a pip install during "
         "execution. Workers use the standard library or installed packages, or the item "
         "declares external packages in requirements.txt or pyproject.toml so dependency "
-        "provisioning installs them before execution."
+        "provisioning installs them before execution. "
+        "Sandbox workers are offline and have no GitHub or Telegram access: the project lead "
+        "runs those actions directly, between or after plan items. Never create a plan item to "
+        "create a GitHub repository or push to it, to trigger or poll GitHub Actions CI, to ask "
+        "for the owner's permission as a standalone step, or to deliver files or APKs to "
+        "Telegram. Plan items contain ONLY work a sandbox worker can execute: code, tests, "
+        "workflow YAML, data and experiment scripts."
     )
     input_tokens = (
         len(json.dumps(data).encode())

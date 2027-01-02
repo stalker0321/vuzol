@@ -342,6 +342,7 @@ async def refresh_outputs_evidence(session: AsyncSession, goal: ManagedGoal, hea
                 ManagedGoalEvidence.scope_revision == goal.scope_revision,
                 ManagedGoalEvidence.result_commit == head,
             )
+            .order_by(ManagedGoalEvidence.id)
             .with_for_update()
         )
     )

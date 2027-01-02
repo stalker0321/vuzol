@@ -59,6 +59,8 @@ from vuzol.workflows.compiler import EXECUTION_CONTRACT_VERSION
 MATERIALIZER_PROFILE = "work_package_materializer"
 MATERIALIZER_MODEL = "deterministic"
 MATERIALIZER_PROMPT_VERSION = "work-package-materializer-v1"
+# Fresh attempts the lead may give one failed item of one plan revision.
+MAX_LEAD_ITEM_RETRIES = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +172,53 @@ async def item_was_skipped(
         .limit(1)
     )
     return skipped is not None
+
+
+async def lead_retryable_task(session: AsyncSession, package: object) -> Task | None:
+    """The failed task the lead may replace with a fresh attempt at the same approved item.
+
+    Live: a task failed in seconds, the paused package refused start_task as
+    package_still_live, and the goal waited on a package that would never move.
+    """
+    from vuzol.storage.models import Event, WorkPackage
+    from vuzol.storage.types import WorkPackagePauseReason
+
+    assert isinstance(package, WorkPackage)
+    if (
+        package.status is not WorkPackageStatus.PAUSED
+        or package.pause_reason is not WorkPackagePauseReason.ITEM_FAILED
+        or package.last_failure_task_id is None
+        or package.cursor_ordinal is None
+        or package.running_revision_id is None
+        or package.running_revision_id != package.head_revision_id
+        or package.running_revision_id != package.approved_revision_id
+    ):
+        return None
+    link = await session.scalar(
+        select(MaterializationLink.id).where(
+            MaterializationLink.work_package_id == package.id,
+            MaterializationLink.plan_revision_id == package.running_revision_id,
+            MaterializationLink.ordinal == package.cursor_ordinal,
+            MaterializationLink.task_id == package.last_failure_task_id,
+        )
+    )
+    task = await session.get(Task, package.last_failure_task_id)
+    # A cancelled task also pauses as ITEM_FAILED; stopping it was somebody's decision.
+    if link is None or task is None or task.status is not TaskStatus.FAILED:
+        return None
+    retries = await session.scalar(
+        select(func.count())
+        .select_from(Event)
+        .where(
+            Event.entity_type == "work_package",
+            Event.entity_id == package.id,
+            Event.event_type == WorkPackageEvent.PACKAGE_RETRIED.value,
+            Event.actor_type == "agent",
+            Event.payload["revision_id"].as_string() == str(package.running_revision_id),
+            Event.payload["ordinal"].as_integer() == package.cursor_ordinal,
+        )
+    )
+    return task if (retries or 0) < MAX_LEAD_ITEM_RETRIES else None
 
 
 class WorkPackageSequencer:
@@ -495,6 +544,41 @@ class WorkPackageSequencer:
         )
         if failed_step is None or not failed_item_is_rematerializable(failed_step):
             raise DomainError("item_not_safely_retryable")
+        return await self._rematerialize_failed(
+            package, revision, user_id=user_id, actor_type="user"
+        )
+
+    async def restart_failed_item(
+        self, *, package_id: uuid.UUID, user_id: int, actor_id: str
+    ) -> SequenceResult:
+        """The lead's start_task on a failed item: a fresh Task under the same approval.
+
+        The caller has already refused blocking unknown effects and a busy project.
+        """
+        assert self._uow.session is not None
+        await self._lock_managed_goal(package_id)
+        package = await self._uow.work_packages.get_package(package_id, for_update=True)
+        if await lead_retryable_task(self._uow.session, package) is None:
+            raise DomainError("item_not_safely_retryable")
+        assert package.running_revision_id is not None
+        revision = await self._uow.work_packages.get_revision(package.running_revision_id)
+        return await self._rematerialize_failed(
+            package, revision, user_id=user_id, actor_type="agent", actor_id=actor_id
+        )
+
+    async def _rematerialize_failed(
+        self,
+        package: object,
+        revision: PlanRevision,
+        *,
+        user_id: int,
+        actor_type: str,
+        actor_id: str | None = None,
+    ) -> SequenceResult:
+        from vuzol.storage.models import WorkPackage
+
+        assert isinstance(package, WorkPackage)
+        assert self._uow.session is not None
         link = await self._uow.session.scalar(
             select(MaterializationLink)
             .where(
@@ -578,10 +662,12 @@ class WorkPackageSequencer:
             entity_type="work_package",
             entity_id=package.id,
             event_type=WorkPackageEvent.PACKAGE_RETRIED.value,
-            actor_type="user",
+            actor_type=actor_type,
             previous_state=WorkPackageStatus.PAUSED.value,
             new_state=WorkPackageStatus.RUNNING.value,
             payload={
+                "revision_id": str(revision.id),
+                **({} if actor_id is None else {"requested_by": actor_id}),
                 "ordinal": link.ordinal,
                 "previous_task_id": str(previous_task_id),
                 "task_id": str(task.id),

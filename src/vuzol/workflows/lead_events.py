@@ -60,19 +60,17 @@ async def publish_task_event(session: AsyncSession, task: Task) -> None:
             if reason in {"failed", "blocked"} and await _superseded(session, link):
                 # A newer attempt at the same item took over; the old one asks nothing.
                 reason = None
-            if (
-                reason == "blocked"
-                and (
-                    await session.scalar(
-                        select(Step.id)
-                        .join(Run, Step.run_id == Run.id)
-                        .where(Run.task_id == task.id, Step.unknown_effects.is_(True))
-                        .limit(1)
-                    )
+            if reason == "blocked":
+                from vuzol.leadership.evidence import unknown_effects_block_work
+
+                rows = await session.execute(
+                    select(Run, Step)
+                    .join(Step, Step.run_id == Run.id)
+                    .where(Run.task_id == task.id, Step.unknown_effects.is_(True))
                 )
-                is not None
-            ):
-                reason = "unknown_effects_open"
+                # A confined sandbox step left nothing outside: the lead handles that block.
+                if any(unknown_effects_block_work(task, run, step) for run, step in rows):
+                    reason = "unknown_effects_open"
             detail = None
             if reason in {"failed", "blocked"}:
                 from vuzol.leadership.service import task_stop_text

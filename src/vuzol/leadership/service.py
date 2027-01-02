@@ -2365,6 +2365,8 @@ async def _settle_children(
                 WorkPackage.managed_goal_id == goal.id,
                 WorkPackage.status.in_(live),
             )
+            # All of them must be settled: wait for locks, in one order.
+            .order_by(WorkPackage.id)
             .with_for_update()
         )
     ).all()

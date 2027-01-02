@@ -61,11 +61,12 @@ async def start_spec(
     revision = await session.get(PlanRevision, package.head_revision_id)
     if revision is None:
         return None
-    from vuzol.discussion.sequencer import first_unfinished_ordinal
+    from vuzol.discussion.sequencer import first_unfinished_ordinal, lead_retryable_task
 
     ordinal = (
         package.cursor_ordinal
         if package.status is WorkPackageStatus.RUNNING
+        or await lead_retryable_task(session, package) is not None
         else await first_unfinished_ordinal(session, package.id, revision)
     )
     return {
@@ -98,11 +99,14 @@ async def start_blocker(
             "task_id": str(task.id),
             "task_status": task.status.value,
         }
-    if package.status not in {
+    from vuzol.discussion.sequencer import lead_retryable_task
+
+    startable = package.status in {
         WorkPackageStatus.RUNNING,
         WorkPackageStatus.DRAFT,
         WorkPackageStatus.APPROVED,
-    }:
+    }
+    if not startable and await lead_retryable_task(session, package) is None:
         return {"reason": "package_still_live", "package_status": package.status.value}
     reason = await proof_blocker(session, goal, package)
     return None if reason is None else {"reason": reason}

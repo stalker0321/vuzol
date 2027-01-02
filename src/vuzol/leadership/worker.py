@@ -1640,6 +1640,8 @@ class ProjectLeadWorker:
             select(ProjectTaskQueueItem.project_id)
             .where(ProjectTaskQueueItem.state == "queued")
             .distinct()
+            # Admission locks are held to commit, so every lane takes them in one order.
+            .order_by(ProjectTaskQueueItem.project_id)
         )
         for project_id in list(projects):
             async with session.begin_nested():
@@ -1660,7 +1662,10 @@ class ProjectLeadWorker:
             await session.scalars(
                 select(ManagedGoal)
                 .where(ManagedGoal.lifecycle.in_(("draft", "active", "waiting", "paused")))
-                .with_for_update()
+                # Concurrent lanes deadlocked here (DeadlockDetected killed the executor
+                # and its sandboxes). A goal another lane holds is reconciled next tick.
+                .order_by(ManagedGoal.id)
+                .with_for_update(skip_locked=True)
             )
         ).all()
         for goal in goals:

@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.discussion.domain import DomainError, PlanDraft, semantic_plan_hash
-from vuzol.discussion.sequencer import WorkPackageSequencer
+from vuzol.discussion.sequencer import WorkPackageSequencer, lead_retryable_task
 from vuzol.discussion.service import WorkPackageService
 from vuzol.execution.git import GitError, LocalGit
 from vuzol.leadership.actor import Actor
@@ -19,13 +19,15 @@ from vuzol.leadership.commands import CommandStatus, LeadCommand
 from vuzol.leadership.evidence import evidence_token, package_has_unknown_effects
 from vuzol.leadership.limits import check_batch_limits
 from vuzol.leadership.persistence import GoalDelegation, ManagedGoal, has_owner_mandate
-from vuzol.storage.models import PlanRevision, Task, WorkPackage
+from vuzol.storage.models import MaterializationLink, PlanRevision, Task, WorkPackage
 from vuzol.storage.types import (
     USER_TERMINAL_TASK_STATUSES,
     PlanRevisionCreatedBy,
+    TaskStatus,
     WorkPackageStatus,
 )
 from vuzol.storage.unit_of_work import UnitOfWork
+from vuzol.telegram.attention import sync_attention
 from vuzol.telegram.projections import retire_goal_status, retire_plan_cards
 
 
@@ -304,8 +306,33 @@ async def execute_batch(
     await check_batch_limits(
         uow.session, goal, items=len(revision.immutable_body["items"]), admitting=False
     )
+    sequencer = WorkPackageSequencer(uow)
     if package.status is WorkPackageStatus.RUNNING:
-        observed = await WorkPackageSequencer(uow).materialize_running(package_id=package.id)
+        # The lead may get here before the failure is observed; materializing would
+        # only hand back the failed task.
+        failed_id = await uow.session.scalar(
+            select(Task.id)
+            .join(MaterializationLink, MaterializationLink.task_id == Task.id)
+            .where(
+                MaterializationLink.work_package_id == package.id,
+                MaterializationLink.plan_revision_id == package.running_revision_id,
+                MaterializationLink.ordinal == package.cursor_ordinal,
+                Task.status == TaskStatus.FAILED,
+            )
+        )
+        if failed_id is not None:
+            await sequencer.observe_terminal(task_id=failed_id)
+    failed = await lead_retryable_task(uow.session, package)
+    if failed is not None:
+        observed = await sequencer.restart_failed_item(
+            package_id=package.id, user_id=delegation.owner_user_id, actor_id=actor.subject
+        )
+        # The replaced attempt loses its plan link, so nothing else would close its item.
+        await sync_attention(
+            uow.session, goal, None, scope=f"task:{failed.id}", version=failed.version
+        )
+    elif package.status is WorkPackageStatus.RUNNING:
+        observed = await sequencer.materialize_running(package_id=package.id)
     else:
         if package.status not in {WorkPackageStatus.DRAFT, WorkPackageStatus.APPROVED}:
             raise DomainError("package_still_live")
@@ -345,7 +372,7 @@ async def execute_batch(
             goal.repeat_fingerprint = fingerprint
         if goal.repeat_count > repeat_limit:
             raise DomainError("repeat_without_new_evidence")
-        observed = await WorkPackageSequencer(uow).start(
+        observed = await sequencer.start(
             package_id=package.id,
             revision_number=revision.revision_number,
             h8=revision.content_hash[:8],

@@ -12,6 +12,7 @@ import stat
 import tempfile
 import uuid
 import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,13 @@ _COMMIT_SHA_PATTERN = re.compile(r"^[0-9a-f]{40,64}$")
 _ALLOWED_PUSH_BRANCHES = frozenset({"main", "ci"})
 _COMPILED_SECRET_PATTERNS = tuple(re.compile(p) for p in REJECTED_SECRET_PATTERNS)
 _SAFE_SEGMENT = re.compile(r"[^A-Za-z0-9._-]+")
+_ISO_TIMESTAMP_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*")
+_POST_CLEANUP_MARKER = re.compile(
+    r"(?:Post job cleanup\.|##\[group\]Post |Post Run |Cleaning up orphan processes)"
+)
+_CI_ERROR_MARKER = re.compile(
+    r"(?:##\[error\]|FAILURE:\s*Build failed|>\s*Task\s+:.*FAILED|(?:Exception|Error):)"
+)
 _API_HEADERS = {
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
@@ -53,6 +61,40 @@ class ActionsSyncResult:
     summary: str
     artifacts: tuple[str, ...] = ()
     html_url: str | None = None
+
+
+def extract_ci_failure_excerpt(
+    raw_log: str, *, failed_steps: Sequence[str] = (), max_chars: int = 3000
+) -> str:
+    """Drop post-job cleanup noise and extract failing step and error context."""
+    cleaned = redact_text(raw_log)
+    lines: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = _ISO_TIMESTAMP_PREFIX.sub("", raw_line)
+        if _POST_CLEANUP_MARKER.search(line):
+            break
+        lines.append(line)
+
+    hits = [idx for idx, line in enumerate(lines) if _CI_ERROR_MARKER.search(line)]
+    if hits:
+        selected_indices: list[int] = []
+        seen: set[int] = set()
+        for hit in hits:
+            start = max(0, hit - 12)
+            end = min(len(lines), hit + 7)
+            for idx in range(start, end):
+                if idx not in seen:
+                    seen.add(idx)
+                    selected_indices.append(idx)
+        body = "\n".join(lines[idx] for idx in selected_indices)
+    else:
+        body = "\n".join(lines)
+
+    header = f"Failed step(s): {', '.join(failed_steps)}\n" if failed_steps else ""
+    budget = max(200, max_chars - len(header))
+    if len(body) > budget:
+        body = body[-budget:]
+    return (header + body).strip()
 
 
 def validate_repo_name(value: object) -> str:
@@ -490,6 +532,13 @@ class GitHubApiClient:
                 for job in failed_jobs[:2]:
                     job_id = job.get("id")
                     job_name = str(job.get("name") or "job")
+                    failed_steps = [
+                        str(step.get("name"))
+                        for step in (job.get("steps") or [])
+                        if isinstance(step, dict)
+                        and step.get("conclusion") not in {None, "success", "skipped"}
+                        and step.get("name")
+                    ]
                     if not job_id:
                         continue
                     logs_resp = await self._download_redirect_safe(
@@ -497,8 +546,18 @@ class GitHubApiClient:
                         f"{self._base_url}/repos/{owner}/{repo_name}/actions/jobs/{job_id}/logs",
                     )
                     if logs_resp.status_code == 200:
-                        tail = redact_text(logs_resp.text)[-3000:]
-                        log_snippets.append(f"[{job_name}]\n{tail}")
+                        excerpt = extract_ci_failure_excerpt(
+                            logs_resp.text, failed_steps=failed_steps
+                        )
+                        log_snippets.append(f"[{job_name}]\n{excerpt}")
+                    else:
+                        step_note = (
+                            f"Failed step(s): {', '.join(failed_steps)} · " if failed_steps else ""
+                        )
+                        log_snippets.append(
+                            f"[{job_name}]\n{step_note}"
+                            f"логи недоступны (HTTP {logs_resp.status_code})"
+                        )
             summary = "\n\n".join(log_snippets) or f"Сборка завершилась со статусом: {conclusion}"
             return ActionsSyncResult(
                 run_id=run_id,

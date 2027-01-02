@@ -209,6 +209,16 @@ async def check_github_ci(
     commit_sha = str(payload.get("commit_sha") or remote.last_pushed_commit or "").strip()
     if not commit_sha:
         raise DomainError("github_commit_missing", "No pushed commit recorded for CI sync")
+    if (
+        remote.last_ci_status == "completed"
+        and remote.last_pushed_commit == commit_sha
+        and remote.last_ci_summary
+    ):
+        raise DomainError(
+            "github_ci_already_synced",
+            "CI result for this commit is already in github_remote.last_ci_summary; "
+            "fix the code or workflow and push a new commit",
+        )
 
     sync_id = uuid.uuid4()
     await uow.outbox.enqueue(

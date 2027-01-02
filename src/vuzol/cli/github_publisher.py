@@ -450,6 +450,11 @@ class GitHubPublisherConsumer:
         final_status = sync.status if sync.status == "completed" else "timeout"
         async with self._factory.begin() as session:
             remote = await session.get(ProjectRemote, remote_id, with_for_update=True)
+            changed = remote is None or (
+                remote.last_ci_run_id,
+                remote.last_ci_status,
+                remote.last_ci_conclusion,
+            ) != (sync.run_id, final_status, sync.conclusion)
             if remote is not None:
                 remote.last_ci_run_id = sync.run_id
                 remote.last_ci_status = final_status
@@ -459,7 +464,8 @@ class GitHubPublisherConsumer:
             chat_id = payload.get("chat_id")
             thread_id = payload.get("thread_id")
             if (
-                chat_id
+                changed
+                and chat_id
                 and thread_id is not None
                 and (
                     sync.artifacts

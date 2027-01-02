@@ -1368,10 +1368,13 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "private repository for this project and push current code (name matches "
         "^[a-z][a-z0-9-]{1,79}$). Once remote exists, push_github_repo {branch:'ci'|'main'} "
         "scans secrets and pushes the goal's integration branch ('ci', default) or 'main' to "
-        "trigger GitHub Actions (e.g. Android Gradle APK builds in .github/workflows/). CI "
-        "results, failure logs and built artifacts under outputs/ci/<run_id>/... appear in "
-        "result_context.github_remote (or run check_github_ci {} to refresh), ready to send to "
-        "the owner with deliver_file {source:'outputs', path:<artifact_path>}.",
+        "trigger GitHub Actions (e.g. Android Gradle APK builds in .github/workflows/; note that "
+        "ubuntu-latest already has Android SDK preinstalled at ANDROID_HOME without needing older "
+        "setup-android actions). When result_context.github_remote already has "
+        "last_ci_status:'completed' for last_pushed_commit, do NOT call check_github_ci again: "
+        "read last_ci_summary, fix the code or workflow, and push_github_repo with a new commit. "
+        "Built artifacts under outputs/ci/<run_id>/... are delivered via "
+        "deliver_file {source:'outputs', path:<artifact_path>}.",
         _WORK_KIND_PROTOCOL,
         "remember {scope:'project'|'global', text, replaces:note_id|null} saves durable facts, "
         "conventions, constraints, owner preferences and lessons useful in future goals. "

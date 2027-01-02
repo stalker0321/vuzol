@@ -16,8 +16,11 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
+from vuzol.config.settings import GitHubPublisherSettings
+from vuzol.discussion.domain import DomainError
 from vuzol.leadership.actor import Actor
 from vuzol.leadership.commands import LeadCommandName
+from vuzol.leadership.github import check_github_ci
 from vuzol.leadership.persistence import POLICY_REVISION
 from vuzol.leadership.policy import authorize
 from vuzol.leadership.provider_model import parse_lead_response
@@ -25,10 +28,11 @@ from vuzol.ops.github_publisher import (
     GitHubApiClient,
     GitHubPublishError,
     GitHubRepoUnknownError,
+    extract_ci_failure_excerpt,
     scan_git_commits_for_secrets,
     validate_repo_name,
 )
-from vuzol.storage.models import GitHubRepoRequest
+from vuzol.storage.models import GitHubRepoRequest, ProjectRemote
 from vuzol.telegram import github_repos
 from vuzol.telegram.domain import ControlUpdate, IngressStatus
 
@@ -353,3 +357,59 @@ def test_github_repo_telegram_callback_approval(monkeypatch) -> None:
     assert "github_publish" in enqueued_dests
     assert "telegram" in enqueued_dests
     assert isinstance(SimpleNamespace(state=row.state).state, str)
+
+
+def test_extract_ci_failure_excerpt_strips_post_cleanup_and_keeps_error() -> None:
+    log = "\n".join(
+        [
+            "2027-01-02T05:14:10.000Z Setting up Java",
+            "2027-01-02T05:14:11.000Z > Task :app:compileDebugKotlin FAILED",
+            "2027-01-02T05:14:11.100Z e: MainActivity.kt:12:5 Unresolved reference: foo",
+            "2027-01-02T05:14:11.200Z ##[error]Process completed with exit code 1.",
+            "2027-01-02T05:14:54.000Z ##[group]Post Run actions/checkout@v4",
+            "2027-01-02T05:14:54.875Z Cleaning up orphan processes",
+            "2027-01-02T05:14:54.908Z ##[warning]Node.js 20 is deprecated.",
+        ]
+    )
+    excerpt = extract_ci_failure_excerpt(log, failed_steps=("Build APK",))
+    assert excerpt.startswith("Failed step(s): Build APK\n")
+    assert "Unresolved reference: foo" in excerpt
+    assert "Cleaning up orphan processes" not in excerpt
+    assert "Node.js 20 is deprecated" not in excerpt
+
+
+def test_check_github_ci_refuses_duplicate_completed_commit() -> None:
+    sha = "a" * 40
+    remote = ProjectRemote(
+        id=uuid.uuid4(),
+        project_id="codec-switch",
+        repo_owner="stalker0321",
+        repo_name="bluetooth-codec-switch",
+        url="https://github.com/stalker0321/bluetooth-codec-switch",
+        enabled=True,
+        last_pushed_commit=sha,
+        last_ci_status="completed",
+        last_ci_conclusion="failure",
+        last_ci_summary="Failed step(s): Build\nFAILURE: Build failed",
+    )
+    uow = MagicMock()
+    uow.session = AsyncMock()
+    uow.session.scalar.return_value = remote
+    uow.outbox = AsyncMock()
+    goal = SimpleNamespace(
+        id=uuid.uuid4(),
+        project_id="codec-switch",
+        source_chat_id=-100,
+        source_thread_id=2495,
+    )
+    with pytest.raises(DomainError) as exc_info:
+        asyncio.run(
+            check_github_ci(
+                uow,
+                goal,  # type: ignore[arg-type]
+                {"commit_sha": sha},
+                settings=GitHubPublisherSettings(enabled=True, owner="stalker0321"),
+            )
+        )
+    assert exc_info.value.code == "github_ci_already_synced"
+    uow.outbox.enqueue.assert_not_called()

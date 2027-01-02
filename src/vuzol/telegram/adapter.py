@@ -20,7 +20,7 @@ from telegram.ext import (
 )
 
 from vuzol.config import ScopedSecretResolver, Settings
-from vuzol.telegram import detached_runs, server_ops
+from vuzol.telegram import detached_runs, github_repos, server_ops
 from vuzol.telegram.deploy import (
     CANCELLED_TEXT,
     QUEUED_TEXT,
@@ -129,6 +129,10 @@ def _callback_answer(result: IngressResult | None) -> tuple[str | None, bool]:
         "server_op_decided": server_ops.DECIDED_TEXT,
         "server_op_unavailable": server_ops.UNAVAILABLE_TEXT,
         "server_op_expired": server_ops.EXPIRED_TEXT,
+        "github_repo_queued": github_repos.RUNNING_TEXT,
+        "github_repo_cancelled": github_repos.CANCELLED_TEXT,
+        "github_repo_decided": github_repos.DECIDED_TEXT,
+        "github_repo_expired": github_repos.EXPIRED_TEXT,
         "detached_run_stopping": detached_runs.STOPPING_TEXT,
         "detached_run_ended": detached_runs.STOPPED_TEXT,
         "compute_job_approved": detached_runs.APPROVED_TEXT,
@@ -759,6 +763,25 @@ def control_update(update: Update, bot_id: str) -> ControlUpdate | WorkPackageCo
             message_id=message_id,
             action_kind=action,
             server_op_id=server_op_id,
+        )
+    if parts[:2] == ["v3", "gh"]:
+        action = {"go": "github_repo_go", "no": "github_repo_cancel"}.get(":".join(parts[2:-1]))
+        if action is None:
+            return None
+        try:
+            github_repo_id = uuid.UUID(hex=parts[-1])
+        except ValueError:
+            return None
+        return ControlUpdate(
+            bot_id=bot_id,
+            update_id=update.update_id,
+            callback_query_id=query.id,
+            chat_id=query.message.chat.id,
+            user_id=user.id,
+            message_thread_id=message_thread_id,
+            message_id=message_id,
+            action_kind=action,
+            github_repo_id=github_repo_id,
         )
     # v3:dr stops any detached run; v3:cj decides on a proposed external job.
     run_action = {

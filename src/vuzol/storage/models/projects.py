@@ -497,3 +497,74 @@ class GoalDocument(IdentityMixin, Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
+
+
+class GitHubRepoRequest(IdentityMixin, Base):
+    """One owner-approved request to create a private GitHub repo and push main."""
+
+    __tablename__ = "github_repo_requests"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('proposed', 'approved', 'running', 'succeeded', 'failed', "
+            "'cancelled', 'unknown')",
+            name="github_repo_request_state",
+        ),
+        Index("ix_github_repo_requests_recent", "project_id", "created_at"),
+    )
+
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    goal_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    owner_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    thread_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    repo_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    approved_commit: Mapped[str] = mapped_column(String(64), nullable=False)
+    remote_id: Mapped[int | None] = mapped_column(BigInteger)
+    remote_url: Mapped[str | None] = mapped_column(String(300))
+    state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="proposed", server_default="proposed"
+    )
+    card_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    decided_by_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    output: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+
+class ProjectRemote(IdentityMixin, Base):
+    """Linked private GitHub remote for a project and its latest Actions CI status."""
+
+    __tablename__ = "project_remotes"
+
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
+    provider: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="github", server_default="github"
+    )
+    repo_owner: Mapped[str] = mapped_column(String(100), nullable=False)
+    repo_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    remote_id: Mapped[int | None] = mapped_column(BigInteger)
+    url: Mapped[str] = mapped_column(String(300), nullable=False)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    last_pushed_commit: Mapped[str | None] = mapped_column(String(64))
+    last_pushed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_ci_run_id: Mapped[int | None] = mapped_column(BigInteger)
+    last_ci_status: Mapped[str | None] = mapped_column(String(40))
+    last_ci_conclusion: Mapped[str | None] = mapped_column(String(40))
+    last_ci_summary: Mapped[str | None] = mapped_column(Text)
+    last_ci_artifacts: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=JSON_ARRAY
+    )
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()"), onupdate=func.now()
+    )

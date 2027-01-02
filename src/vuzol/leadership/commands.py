@@ -33,6 +33,9 @@ class LeadCommandName(StrEnum):
     DROP_QUEUED_TASK = "drop_queued_task"
     CANCEL_TASK = "cancel_task"
     PROPOSE_SERVER_OP = "propose_server_op"
+    PROPOSE_GITHUB_REPO = "propose_github_repo"
+    PUSH_GITHUB_REPO = "push_github_repo"
+    CHECK_GITHUB_CI = "check_github_ci"
     DELIVER_FILE = "deliver_file"
     START_JOB = "start_job"
     CANCEL_JOB = "cancel_job"
@@ -93,6 +96,13 @@ DETACHED_RUN_COMMANDS = frozenset(
 )
 # Owner 2026-11-09: a separate task waits its turn instead of being glued into the goal.
 QUEUE_COMMANDS = frozenset({LeadCommandName.QUEUE_TASK, LeadCommandName.DROP_QUEUED_TASK})
+GITHUB_COMMANDS = frozenset(
+    {
+        LeadCommandName.PROPOSE_GITHUB_REPO,
+        LeadCommandName.PUSH_GITHUB_REPO,
+        LeadCommandName.CHECK_GITHUB_CI,
+    }
+)
 
 
 OWNER_ONLY_COMMANDS = frozenset(
@@ -136,6 +146,9 @@ DELEGATED_ACTIONS = frozenset(
         LeadCommandName.PROPOSE_COMPLETION.value,
         LeadCommandName.PAUSE_GOAL.value,
         LeadCommandName.CANCEL_GOAL.value,
+        LeadCommandName.PROPOSE_GITHUB_REPO.value,
+        LeadCommandName.PUSH_GITHUB_REPO.value,
+        LeadCommandName.CHECK_GITHUB_CI.value,
         LeadCommandName.DELIVER_FILE.value,
         "apply_integration",
     }
@@ -154,6 +167,9 @@ DRAFT_ACTIONS = frozenset(c.value for c in READ_COMMANDS) | frozenset(
         "request_permission",
         "pause_goal",
         "cancel_goal",
+        "propose_github_repo",
+        "push_github_repo",
+        "check_github_ci",
         "deliver_file",
     }
 )

@@ -58,13 +58,15 @@ class ControlUpdate(TelegramModel):
             r"global_model_matrix_menu|global_model_matrix_slot|global_model_matrix_pick|"
             r"global_model_matrix_close|"
             r"project_model_select_worker|project_model_select_effort|secret_cancel|chat_retry|"
-            r"deploy_go|deploy_cancel|server_op_go|server_op_cancel|detached_run_stop|"
+            r"deploy_go|deploy_cancel|server_op_go|server_op_cancel|github_repo_go|github_repo_cancel|"
+            r"detached_run_stop|"
             r"compute_job_go|compute_job_cancel|"
             r"stats_close|stats_tab)$"
         )
     )
     deploy_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{12}$")
     server_op_id: uuid.UUID | None = None
+    github_repo_id: uuid.UUID | None = None
     detached_run_id: uuid.UUID | None = None
     task_id: uuid.UUID | None = None
     assistant_turn_id: uuid.UUID | None = None

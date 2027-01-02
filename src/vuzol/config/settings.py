@@ -902,6 +902,20 @@ class ChatSettings(BaseModel):
         return self
 
 
+class GitHubPublisherSettings(BaseModel):
+    """Isolated GitHub private-repository publisher and Actions CI sync."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = False
+    owner: str = ""
+    is_org: bool = False
+    token_file: Path = Path("/var/lib/vuzol/secrets/github-publisher.token")
+    api_base_url: str = "https://api.github.com"
+    poll_interval_seconds: float = Field(default=3.0, gt=0, le=60)
+    artifact_max_bytes: int = Field(default=250 * 1024 * 1024, ge=1)
+
+
 class Settings(BaseSettings):
     """Process settings loaded at the composition boundary."""
 
@@ -977,6 +991,7 @@ class Settings(BaseSettings):
     dependency_provisioning: DependencyProvisioningSettings = Field(
         default_factory=DependencyProvisioningSettings
     )
+    github_publisher: GitHubPublisherSettings = Field(default_factory=GitHubPublisherSettings)
 
     @field_validator(
         "repository_root",

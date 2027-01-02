@@ -114,6 +114,7 @@ def build_project_lead_worker(
         downloads_base_url=settings.downloads_base_url,
         telegram_file_max_bytes=settings.telegram_file_max_bytes,
         download_file_max_bytes=settings.download_file_max_bytes,
+        github_publisher=settings.github_publisher,
         job_runner=ResearchJobRunner(
             session_factory,
             owner=f"{owner}:jobs",

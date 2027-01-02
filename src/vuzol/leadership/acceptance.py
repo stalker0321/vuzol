@@ -182,8 +182,34 @@ async def accept_goal(session: AsyncSession, goal: ManagedGoal, *, user_id: int)
         )
     )
     from vuzol.leadership.retrospective import enqueue_retrospective
+    from vuzol.ops.github_publisher import GITHUB_PUBLISH_DESTINATION
+    from vuzol.storage.models import ProjectRemote, TransactionalOutbox
+    from vuzol.storage.types import DeliveryStatus
 
     await enqueue_retrospective(session, goal, outcome="accepted")
+    remote = await session.scalar(
+        select(ProjectRemote).where(ProjectRemote.project_id == goal.project_id)
+    )
+    if remote is not None and remote.enabled:
+        session.add(
+            TransactionalOutbox(
+                destination=GITHUB_PUBLISH_DESTINATION,
+                operation_type="push_repo",
+                entity_type="project_remote",
+                entity_id=remote.id,
+                idempotency_key=f"gh:accept:{goal.id}:{head}",
+                payload={
+                    "project_id": goal.project_id,
+                    "goal_id": str(goal.id),
+                    "remote_id": str(remote.id),
+                    "branch": "main",
+                    "commit_sha": head,
+                    "chat_id": goal.source_chat_id,
+                    "thread_id": goal.source_thread_id,
+                },
+                status=DeliveryStatus.PENDING,
+            )
+        )
     return "accepted"
 
 

@@ -301,6 +301,35 @@ class _DeliverFileCommand(_Command):
     payload: _DeliverFilePayload
 
 
+class _ProposeGitHubRepoPayload(_Payload):
+    name: str = Field(pattern=r"^[a-z][a-z0-9-]{1,79}$")
+    description: str = Field(default="", max_length=250)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class _ProposeGitHubRepoCommand(_Command):
+    name: Literal["propose_github_repo"]
+    payload: _ProposeGitHubRepoPayload
+
+
+class _PushGitHubRepoPayload(_Payload):
+    branch: Literal["ci", "main"] = "ci"
+
+
+class _PushGitHubRepoCommand(_Command):
+    name: Literal["push_github_repo"]
+    payload: _PushGitHubRepoPayload = Field(default_factory=_PushGitHubRepoPayload)
+
+
+class _CheckGitHubCiPayload(_Payload):
+    commit_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40,64}$")
+
+
+class _CheckGitHubCiCommand(_Command):
+    name: Literal["check_github_ci"]
+    payload: _CheckGitHubCiPayload = Field(default_factory=_CheckGitHubCiPayload)
+
+
 class _Response(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -330,6 +359,9 @@ class _Response(BaseModel):
         | _DetachedRunCommand
         | _ProposeComputeJobCommand
         | _DeliverFileCommand
+        | _ProposeGitHubRepoCommand
+        | _PushGitHubRepoCommand
+        | _CheckGitHubCiCommand
     ] = Field(default_factory=list, max_length=8)
 
 
@@ -1295,7 +1327,8 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "remember, forget, add_vocabulary, remove_vocabulary, skip_item, park_goal, close_goal, "
         "queue_task, drop_queued_task, "
         "start_job, "
-        "cancel_job, start_detached_run, resume_detached_run, cancel_detached_run, deliver_file.",
+        "cancel_job, start_detached_run, resume_detached_run, cancel_detached_run, "
+        "propose_github_repo, push_github_repo, check_github_ci, deliver_file.",
         (_NATIVE_TOOL_PROTOCOL if native_tools else _JSON_TOOL_PROTOCOL)
         + "read_node_inventory {} lists the connected servers; read_status {} reads this goal's "
         "project state; read_result {} reads its result; recall {query, project:'this'|'all', "
@@ -1328,6 +1361,15 @@ def _prompt(snapshot: LeadSnapshot, *, native_tools: bool = False) -> str:
         "a temporary 24-hour download link when larger (up to 500 MB). Never paste raw archives "
         "in reply; use deliver_file when the owner asks for a build, archive, extension, APK or "
         "output file.",
+        "GitHub & CI (private repos only, never public): when result_context.github_remote is "
+        "missing, propose_github_repo {name, description?, reason} asks the owner to create one "
+        "private repository for this project and push current code (name matches "
+        "^[a-z][a-z0-9-]{1,79}$). Once remote exists, push_github_repo {branch:'ci'|'main'} "
+        "scans secrets and pushes the goal's integration branch ('ci', default) or 'main' to "
+        "trigger GitHub Actions (e.g. Android Gradle APK builds in .github/workflows/). CI "
+        "results, failure logs and built artifacts under outputs/ci/<run_id>/... appear in "
+        "result_context.github_remote (or run check_github_ci {} to refresh), ready to send to "
+        "the owner with deliver_file {source:'outputs', path:<artifact_path>}.",
         _WORK_KIND_PROTOCOL,
         "remember {scope:'project'|'global', text, replaces:note_id|null} saves durable facts, "
         "conventions, constraints, owner preferences and lessons useful in future goals. "

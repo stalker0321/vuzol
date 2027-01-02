@@ -7,7 +7,7 @@ set -eu
 REPO=${VUZOL_SOURCE_REPO:-/srv/vuzol/repo}
 UV=${UV:-/usr/local/bin/uv}
 RELEASES=/opt/vuzol/releases
-UNITS="vuzol-executor.service vuzol-applier.service vuzol-static-publisher-worker.service vuzol-project-setup.service"
+UNITS="vuzol-executor.service vuzol-applier.service vuzol-static-publisher-worker.service vuzol-github-publisher.service vuzol-project-setup.service"
 TIMERS="vuzol-opencode-usage.timer vuzol-backup.timer vuzol-retention.timer vuzol-health-report.timer vuzol-health-alert.timer vuzol-deploy-runner.timer vuzol-download-cleanup.timer"
 KEEP=2
 

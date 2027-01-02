@@ -15,7 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from vuzol.config.settings import ComputeSettings, ExecutionNode
+from vuzol.config.settings import ComputeSettings, ExecutionNode, GitHubPublisherSettings
 from vuzol.discussion.domain import DomainError, PlanDraft
 from vuzol.execution.detached_runs import cancel_goal_runs, goal_has_active_run
 from vuzol.leadership.actor import Actor, ActorKind, ActorRejected
@@ -23,6 +23,7 @@ from vuzol.leadership.commands import (
     DELEGATED_ACTIONS,
     DETACHED_RUN_COMMANDS,
     DRAFT_ACTIONS,
+    GITHUB_COMMANDS,
     JOB_COMMANDS,
     MEMORY_COMMANDS,
     QUEUE_COMMANDS,
@@ -124,10 +125,12 @@ _PAUSED_ADMITTED = (
         LeadCommandName.PROPOSE_SERVER_OP,
         LeadCommandName.DELIVER_FILE,
     }
+    | GITHUB_COMMANDS
 )
 _SELF_CONFIRMING_COMMANDS = (
     READ_COMMANDS
     | MEMORY_COMMANDS
+    | GITHUB_COMMANDS
     | {LeadCommandName.PROPOSE_SERVER_OP, LeadCommandName.DELIVER_FILE}
 )
 _WORK_ADMISSION_COMMANDS = frozenset(
@@ -172,6 +175,7 @@ class LeadershipCommandService:
         downloads_base_url: str = "https://hryshyn.dev/download",
         telegram_file_max_bytes: int = 45 * 1024 * 1024,
         download_file_max_bytes: int = 500 * 1024 * 1024,
+        github_publisher: GitHubPublisherSettings | None = None,
     ) -> None:
         self._auto_start_plans = auto_start_plans
         self._data_root = data_root
@@ -180,6 +184,7 @@ class LeadershipCommandService:
         self._downloads_base_url = downloads_base_url
         self._telegram_file_max_bytes = telegram_file_max_bytes
         self._download_file_max_bytes = download_file_max_bytes
+        self._github_publisher = github_publisher or GitHubPublisherSettings()
         self._factory = session_factory
         self._enabled = enabled
         self._branch_prefix = branch_prefix
@@ -288,6 +293,7 @@ class LeadershipCommandService:
                     LeadCommandName.PROPOSE_SERVER_OP,
                     LeadCommandName.DELIVER_FILE,
                 }
+                | GITHUB_COMMANDS
             ):
                 return await store(
                     uow.session,
@@ -427,6 +433,8 @@ class LeadershipCommandService:
             return await self._apply_detached_run(ctx)
         if name is LeadCommandName.PROPOSE_SERVER_OP:
             return await _propose_server_op(ctx)
+        if name in GITHUB_COMMANDS:
+            return await self._apply_github(ctx)
         if name is LeadCommandName.DELIVER_FILE:
             return await self._deliver_file(ctx)
         if name is LeadCommandName.PARK_GOAL:
@@ -452,6 +460,46 @@ class LeadershipCommandService:
             downloads_base_url=self._downloads_base_url,
             telegram_file_max_bytes=self._telegram_file_max_bytes,
             download_file_max_bytes=self._download_file_max_bytes,
+        )
+        return _Outcome(CommandStatus.APPLIED, None, body, goal)
+
+    async def _apply_github(self, ctx: _CommandContext) -> _Outcome:
+        from vuzol.leadership.github import (
+            check_github_ci,
+            propose_github_repo,
+            push_github_repo,
+        )
+
+        goal = ctx.goal
+        repository = self._repository_paths.get(goal.project_id)
+        if ctx.name is LeadCommandName.PROPOSE_GITHUB_REPO:
+            req = await propose_github_repo(
+                ctx.uow,
+                goal,
+                ctx.command.payload,
+                repository=repository,
+                settings=self._github_publisher,
+            )
+            return _Outcome(
+                CommandStatus.APPLIED,
+                None,
+                {"github_repo_request_id": str(req.id), "state": req.state},
+                goal,
+            )
+        if ctx.name is LeadCommandName.PUSH_GITHUB_REPO:
+            body = await push_github_repo(
+                ctx.uow,
+                goal,
+                ctx.command.payload,
+                repository=repository,
+                settings=self._github_publisher,
+            )
+            return _Outcome(CommandStatus.APPLIED, None, body, goal)
+        body = await check_github_ci(
+            ctx.uow,
+            goal,
+            ctx.command.payload,
+            settings=self._github_publisher,
         )
         return _Outcome(CommandStatus.APPLIED, None, body, goal)
 
@@ -2009,7 +2057,7 @@ def _view(name: LeadCommandName, goal: ManagedGoal, delegation: GoalDelegation) 
         return {
             "actions": sorted(
                 set(delegation.allowed_actions)
-                | {c.value for c in MEMORY_COMMANDS | JOB_COMMANDS}
+                | {c.value for c in MEMORY_COMMANDS | JOB_COMMANDS | GITHUB_COMMANDS}
                 | {LeadCommandName.PROPOSE_SERVER_OP.value, LeadCommandName.DELIVER_FILE.value}
             ),
             "integration_branch": goal.integration_branch,

@@ -42,6 +42,7 @@ from vuzol.telegram.domain import (
     IngressStatus,
     WorkPackageControlUpdate,
 )
+from vuzol.telegram.github_repos import apply_github_repo_control
 from vuzol.telegram.layout import is_status_dashboard_topic
 from vuzol.telegram.limit_stats import apply_stats_close, apply_stats_tab
 from vuzol.telegram.model_command import ProjectModelController
@@ -129,6 +130,22 @@ class TelegramControlService:
                     raise TelegramPolicyError("outside_scope")
                 assert topic.project_id is not None
                 return await apply_server_op_control(
+                    self._session_factory, update, project_id=topic.project_id
+                )
+            if update.action_kind in {"github_repo_go", "github_repo_cancel"}:
+                if (
+                    update.message_id is None
+                    or update.message_thread_id is None
+                    or update.github_repo_id is None
+                ):
+                    raise TelegramPolicyError("control_binding_missing")
+                topic = self._runtime.registries.topics.resolve(
+                    update.chat_id, update.message_thread_id
+                )
+                if not topic.enabled or not is_server_ops_topic(topic):
+                    raise TelegramPolicyError("outside_scope")
+                assert topic.project_id is not None
+                return await apply_github_repo_control(
                     self._session_factory, update, project_id=topic.project_id
                 )
             if update.action_kind in {

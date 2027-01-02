@@ -15,7 +15,7 @@ from sqlalchemy import ColumnElement, and_, func, literal, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from vuzol.config.registries import ProfileRegistry
-from vuzol.config.settings import ComputeSettings, ExecutionNode
+from vuzol.config.settings import ComputeSettings, ExecutionNode, GitHubPublisherSettings
 from vuzol.execution.detached_runs import WAKEUP_KIND as DETACHED_RUN_WAKEUP
 from vuzol.execution.detached_runs import goal_has_active_run
 from vuzol.leadership.actor import server_agent_principal
@@ -23,6 +23,7 @@ from vuzol.leadership.amendments import apply_pending_amendment
 from vuzol.leadership.batches import execute_batch
 from vuzol.leadership.card import owner_answer_text
 from vuzol.leadership.commands import (
+    GITHUB_COMMANDS,
     MEMORY_COMMANDS,
     CommandStatus,
     LeadCommand,
@@ -100,11 +101,15 @@ _PROGRESS_WAKEUPS = frozenset(
 # and like one it leaves the goal's wait and any open question as they are.
 _SERVER_OP_WAKEUP = "server_op_finished"
 # These report about something outside the goal's own steps and answer in its topic.
-_STANDALONE_WAKEUPS = frozenset({_SERVER_OP_WAKEUP, DETACHED_RUN_WAKEUP})
+_STANDALONE_WAKEUPS = frozenset(
+    {_SERVER_OP_WAKEUP, DETACHED_RUN_WAKEUP, "github_publish_finished", "github_ci_finished"}
+)
 # Requests that are finished once the command itself is applied.
 _DONE_IN_PLACE = frozenset(
     name.value
-    for name in MEMORY_COMMANDS | {LeadCommandName.PROPOSE_SERVER_OP, LeadCommandName.DELIVER_FILE}
+    for name in MEMORY_COMMANDS
+    | GITHUB_COMMANDS
+    | {LeadCommandName.PROPOSE_SERVER_OP, LeadCommandName.DELIVER_FILE}
 )
 # Each redelivery follows a goal change; a goal that keeps moving answers the newest.
 _MAX_FENCE_REDELIVERIES = 3
@@ -203,6 +208,7 @@ class ProjectLeadWorker:
         downloads_base_url: str = "https://hryshyn.dev/download",
         telegram_file_max_bytes: int = 45 * 1024 * 1024,
         download_file_max_bytes: int = 500 * 1024 * 1024,
+        github_publisher: GitHubPublisherSettings | None = None,
     ) -> None:
         self._auto_start_plans = auto_start_plans
         self._artifact_root = artifact_root
@@ -210,6 +216,7 @@ class ProjectLeadWorker:
         self._downloads_base_url = downloads_base_url
         self._telegram_file_max_bytes = telegram_file_max_bytes
         self._download_file_max_bytes = download_file_max_bytes
+        self._github_publisher = github_publisher or GitHubPublisherSettings()
         self._profiles = profiles
         self._data_root = data_root
         self._nodes = tuple(nodes)
@@ -781,6 +788,7 @@ class ProjectLeadWorker:
             from vuzol.discussion.domain import DomainError
             from vuzol.execution.git import GitError
             from vuzol.leadership.detached_runs import runs_context
+            from vuzol.leadership.github import github_context
             from vuzol.leadership.jobs import list_jobs
             from vuzol.leadership.planning import source_commit
             from vuzol.leadership.server_ops import recent_server_ops
@@ -890,6 +898,7 @@ class ProjectLeadWorker:
                     ),
                     INVENTORY_KEY: inventory,
                     "server_ops": await recent_server_ops(uow.session, goal.project_id),
+                    "github_remote": await github_context(uow.session, goal.project_id),
                     **(
                         {
                             _SERVER_OP_WAKEUP: {
@@ -1100,7 +1109,7 @@ class ProjectLeadWorker:
                     is not None
                 ) or await goal_has_active_run(session, goal_id)
         if not commands:
-            if kind == _SERVER_OP_WAKEUP:
+            if kind in {_SERVER_OP_WAKEUP, "github_publish_finished", "github_ci_finished"}:
                 await self._close_done_in_place(project_id, goal_id, wakeup_id, claim=claim)
             if owner_event or keep_wait:
                 return
@@ -1172,13 +1181,16 @@ class ProjectLeadWorker:
         the next, unrelated request was folded into it. A draft that still waits for a server
         operation stays open: its result must come back to the lead that asked for it.
         """
+        from vuzol.leadership.github import has_open_github_request
         from vuzol.leadership.server_ops import has_open_server_op
 
         async with self._factory() as session:
             goal = await session.get(ManagedGoal, goal_id)
             if goal is None or goal.lifecycle != "draft" or goal.current_package_id is not None:
                 return
-            if await has_open_server_op(session, goal_id):
+            if await has_open_server_op(session, goal_id) or await has_open_github_request(
+                session, goal_id
+            ):
                 return
             version = goal.version
         await self._service().apply_agent(
@@ -1716,6 +1728,7 @@ class ProjectLeadWorker:
             downloads_base_url=self._downloads_base_url,
             telegram_file_max_bytes=self._telegram_file_max_bytes,
             download_file_max_bytes=self._download_file_max_bytes,
+            github_publisher=self._github_publisher,
         )
 
     async def _release_outbox(self, token: OutboxLeaseToken) -> None:

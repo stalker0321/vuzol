@@ -1,0 +1,36 @@
+# Managed by deploy/production. Do not add drop-ins; edit this file and redeploy.
+[Unit]
+Description=Vuzol isolated GitHub private-repo publisher and Actions CI sync
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vuzol-github
+Group=vuzol-github
+SupplementaryGroups=vuzol-executor
+EnvironmentFile=/etc/vuzol/vuzol.env
+EnvironmentFile=-/etc/vuzol/github-publisher.env
+EnvironmentFile=/etc/vuzol/secrets.env
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+ReadOnlyPaths=/srv/vuzol/repositories /etc/vuzol /var/lib/vuzol/registry -/var/lib/vuzol/secrets/github-publisher.token
+ReadWritePaths=/srv/vuzol/data
+WorkingDirectory=/opt/vuzol/current
+ExecStart=/opt/vuzol/current/.venv/bin/python -m vuzol.cli.github_publisher
+
+[Install]
+WantedBy=multi-user.target

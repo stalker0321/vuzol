@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from vuzol.leadership.actor import Actor, ActorKind
 from vuzol.leadership.commands import (
     DELEGATED_ACTIONS,
+    GITHUB_COMMANDS,
     JOB_COMMANDS,
     MEMORY_COMMANDS,
     OWNER_ONLY_COMMANDS,
@@ -86,7 +87,7 @@ def authorize(
     # Notes and read-only research are intrinsic to a valid lead delegation.
     # A server operation is only proposed here: propose_server_op keeps each project to its
     # own operations, and the owner's button decides.
-    if command in MEMORY_COMMANDS | JOB_COMMANDS | QUEUE_COMMANDS | {
+    if command in MEMORY_COMMANDS | JOB_COMMANDS | QUEUE_COMMANDS | GITHUB_COMMANDS | {
         LeadCommandName.PROPOSE_SERVER_OP,
         LeadCommandName.DELIVER_FILE,
     }:

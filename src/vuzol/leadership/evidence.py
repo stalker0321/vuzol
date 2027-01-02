@@ -617,7 +617,7 @@ def evidence_token(package: WorkPackage | None) -> str:
 
 
 # Explicit types: publication and installation can also be idempotent.
-# Cancellation never erases the unknown-effects history.
+# Stopping a task never erases the unknown-effects history.
 _CONFINED_STEPS = frozenset(
     {
         "prepare_context",
@@ -632,11 +632,18 @@ _CONFINED_STEPS = frozenset(
 )
 
 
+# A lost lease leaves a sandbox task BLOCKED, not cancelled: it may stop holding
+# the package too, as long as no executor still holds the step.
+_STOPPED_TASKS = frozenset({TaskStatus.CANCELLED, TaskStatus.BLOCKED, TaskStatus.FAILED})
+_HELD_STEPS = frozenset({StepStatus.LEASED, StepStatus.RUNNING})
+
+
 def unknown_effects_block_work(task: Task, run: Run, step: Step) -> bool:
     if not step.unknown_effects:
         return False
     confined = (
-        task.status is TaskStatus.CANCELLED
+        task.status in _STOPPED_TASKS
+        and step.status not in _HELD_STEPS
         # fixed_executor is the lead's task workflow (live pilot 2026-10-24).
         and run.workflow_type in {"coding", "architecture", "fixed_executor"}
         and step.step_type in _CONFINED_STEPS

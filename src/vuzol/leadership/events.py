@@ -11,10 +11,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vuzol.config import RuntimeConfiguration
+from vuzol.discussion.domain import DomainError
 from vuzol.discussion.memory_service import DiscussionMemoryService
 from vuzol.leadership.actor import server_agent_principal
 from vuzol.leadership.commands import DRAFT_ACTIONS, LeadCommand, payload_hash
 from vuzol.leadership.fence import lock_project_admission
+from vuzol.leadership.parking import PARKED, is_resume_request, resume_parked_goal
 from vuzol.leadership.persistence import (
     CONTRACT_VERSION,
     LIVE_GOAL_LIFECYCLES,
@@ -82,8 +84,13 @@ async def live_or_draft(
     constraints: dict[str, Any],
     branch_prefix: str,
     default_goal_max_cost: float | None = None,
+    resume_parked: bool = False,
 ) -> ManagedGoal:
-    """Caller holds project admission before locking goal or discussion rows."""
+    """Caller holds project admission before locking goal or discussion rows.
+
+    ``resume_parked`` is for a message the owner just sent: a bare "continue"
+    then returns to the parked goal instead of starting from an empty branch.
+    """
     goal = await session.scalar(
         select(ManagedGoal)
         .where(
@@ -96,6 +103,10 @@ async def live_or_draft(
         if goal.owner_user_id != owner_user_id:
             raise PermissionError("goal_not_available")
         return goal
+    if resume_parked and is_resume_request(text):
+        parked = await _resume_latest_parked(session, project_id, owner_user_id)
+        if parked is not None:
+            return parked
     from vuzol.leadership.limits import parse_work_limits
 
     limits = parse_work_limits(
@@ -132,6 +143,33 @@ async def live_or_draft(
     session.add(goal)
     await session.flush()
     return goal
+
+
+async def _resume_latest_parked(
+    session: AsyncSession, project_id: str, owner_user_id: int
+) -> ManagedGoal | None:
+    parked = await session.scalar(
+        select(ManagedGoal)
+        .where(
+            ManagedGoal.project_id == project_id,
+            ManagedGoal.owner_user_id == owner_user_id,
+            ManagedGoal.lifecycle == PARKED,
+        )
+        .order_by(ManagedGoal.updated_at.desc())
+        .limit(1)
+        .with_for_update()
+    )
+    if parked is None:
+        return None
+    try:
+        await resume_parked_goal(session, parked)
+    except DomainError:
+        # Refused before any change (another plan holds the topic): take a new draft.
+        return None
+    from vuzol.leadership.service import enqueue_goal_status
+
+    await enqueue_goal_status(session, parked)
+    return parked
 
 
 class ProjectEventService:
@@ -337,8 +375,10 @@ class ProjectEventService:
             },
             branch_prefix=settings.project_lead.integration_branch_prefix,
             default_goal_max_cost=settings.project_lead.default_goal_max_cost,
+            resume_parked=True,
         )
-        if preapproved and live is None:
+        # A resumed goal keeps the grant it was parked with.
+        if preapproved and live is None and goal.lifecycle == "draft":
             # A request joining a live goal is granted when the lead amends the goal to it.
             await grant_preapproval(session, goal, idempotency_key, auto_approve_plan=auto_plan)
         # Use one database clock across ingress nodes, after admission serialized them.

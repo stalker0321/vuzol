@@ -6,6 +6,7 @@ live, so the project accepts a new goal; returning restores where it stood.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -31,6 +32,31 @@ _LIVE_PACKAGE = {
     WorkPackageStatus.RUNNING,
     WorkPackageStatus.PAUSED,
 }
+
+# A resume request is a resume verb plus, at most, words pointing at the old work.
+# Any other word means new content, which must not be folded into a parked goal.
+_RESUME_VERB = re.compile(
+    r"продолж(ай(те)?|и(те|м|ть)?|а(ем|ть))"  # noqa: RUF001
+    r"|возобнов(и(те|м|ть)?|ля(й(те)?|ем|ть))"
+    r"|верн(и(те)?|ись|итесь|емся|уть(ся)?)"
+    r"|дальше|continue|resume|unpark"
+)
+_RESUME_FILLER = re.compile(
+    r"а|и|да|ну|ок|окей|хорошо|давай(те)?|пожалуйста|плиз|теперь|снова|опять|уже"  # noqa: RUF001
+    r"|к|с|со|по|над|ней|ним|нее|эту|этой|этим|той|тому|прошл\w+|предыдущ\w+|отложенн\w+"  # noqa: RUF001
+    r"|р[аы]бот\w*|цел(ь|и|ью)|задач(а|у|е|и|ей)|проект(а|у|ом)?|делать"  # noqa: RUF001
+    r"|please|ok|okay|let|lets|s|to|the|our|my|on|with|it|work|working|goal|task|now|again"
+)
+_RESUME_MAX_WORDS = 7
+
+
+def is_resume_request(text: str) -> bool:
+    """True for a short "continue the work" message carrying no new request."""
+    words = re.findall(r"[^\W_]+", text.lower().replace("ё", "е"))  # noqa: RUF001
+    if not 0 < len(words) <= _RESUME_MAX_WORDS:
+        return False
+    rest = [word for word in words if not _RESUME_VERB.fullmatch(word)]
+    return len(rest) < len(words) and all(_RESUME_FILLER.fullmatch(word) for word in rest)
 
 
 async def park_goal(uow: UnitOfWork, goal: ManagedGoal, *, actor_id: str | None) -> dict[str, Any]:
@@ -94,10 +120,14 @@ async def park_goal(uow: UnitOfWork, goal: ManagedGoal, *, actor_id: str | None)
 
 async def unpark_goal(uow: UnitOfWork, goal: ManagedGoal) -> dict[str, Any]:
     """Caller holds project admission and the goal lock."""
+    assert uow.session is not None
+    return await resume_parked_goal(uow.session, goal)
+
+
+async def resume_parked_goal(session: AsyncSession, goal: ManagedGoal) -> dict[str, Any]:
+    """``unpark_goal`` for callers that hold a session; refusals change nothing."""
     from vuzol.leadership.wakeups import enqueue_goal_wakeup
 
-    session = uow.session
-    assert session is not None
     if goal.lifecycle != PARKED:
         raise DomainError("goal_not_parked")
     other = await session.scalar(

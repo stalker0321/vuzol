@@ -82,6 +82,8 @@ from vuzol.storage.unit_of_work import UnitOfWork
 _NOT_YET_REASONS = frozenset({"result_not_ready", "project_task_running"})
 # The next item waits for its proof, which may be on its way.
 _PROOF_REASONS = frozenset({"ops_proof_missing", "detached_run_active", "model_idle"})
+# A skip with nothing to skip is the lead's slip, not a question for the owner.
+_NOTHING_TO_SKIP = frozenset({"no_active_package", "no_skippable_item"})
 # A bad answer is redone, up to the retry budget; later tries may go to a fallback model.
 _RETRIED_INVALID = frozenset({"lead_response_invalid", "goal_review_invalid"})
 _INFRASTRUCTURE_FAILURES = frozenset({"provider_unavailable", "rate_limited", "timeout"})
@@ -489,8 +491,14 @@ class ProjectLeadWorker:
                         },
                         branch_prefix=self._branch_prefix,
                         default_goal_max_cost=self._default_goal_max_cost,
+                        resume_parked=True,
                     )
-                    if joins_live is None and item.payload.get("request_preapproved"):
+                    if (
+                        joins_live is None
+                        # A resumed goal keeps the grant it was parked with.
+                        and goal.lifecycle == "draft"
+                        and item.payload.get("request_preapproved")
+                    ):
                         # The request outlived the goal it was sent to, with its approval:
                         # otherwise the owner is asked again for what they already sent.
                         await grant_preapproval(
@@ -508,7 +516,9 @@ class ProjectLeadWorker:
                         "scope_revision": goal.scope_revision,
                         "delegation_id": str(goal.delegation_id),
                     }
-                    if previous_turn is not None:
+                    # A resumed goal may be the one already addressed: keep its turn,
+                    # or the owner's message would be dropped as consumed.
+                    if previous_turn is not None and goal.id != old_id:
                         previous_turn.status = "superseded"
             planning_event = item.payload.get("wakeup_kind") in {*PLAN_EVENTS, "planning_requested"}
             if not owner_event and item.payload.get("task_id"):
@@ -1151,6 +1161,9 @@ class ProjectLeadWorker:
                 if result.reason == "planner_request_pending":
                     # The plan already requested will wake the lead. Live 2026-11-03: a
                     # second request_plan showed the owner «СБОЙ МОДЕЛИ» mid-planning.
+                    return
+                if result.reason in _NOTHING_TO_SKIP:
+                    # The ack's bounded continuation lets the lead correct itself.
                     return
                 if not owner_event:
                     await self._mark_waiting(

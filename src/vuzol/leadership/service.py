@@ -1215,6 +1215,21 @@ async def _close_goal(ctx: _CommandContext) -> _Outcome:
 async def _skip_item(ctx: _CommandContext) -> _Outcome:
     from vuzol.leadership.skip import skip_goal_item
 
+    goal = ctx.goal
+    # With nothing to skip there is nothing to ask the owner about.
+    package = (
+        await ctx.session.get(WorkPackage, goal.current_package_id)
+        if goal.current_package_id
+        else None
+    )
+    if package is None or package.managed_goal_id != goal.id:
+        return _Outcome(CommandStatus.DENIED, "no_active_package", {}, goal)
+    if (
+        package.status not in {WorkPackageStatus.RUNNING, WorkPackageStatus.PAUSED}
+        or package.cursor_ordinal is None
+        or package.running_revision_id is None
+    ):
+        return _Outcome(CommandStatus.DENIED, "no_skippable_item", {}, goal)
     # Leaving work undone is the owner's call, never the lead's own.
     denied = await _owner_request_denied(ctx)
     if denied is not None:
